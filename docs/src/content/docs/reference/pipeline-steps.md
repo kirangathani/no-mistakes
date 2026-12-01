@@ -56,6 +56,16 @@ This is best-effort context, and when available it is included in rebase fixes, 
 This step does not block the pipeline for missing transcripts, summarization that exceeds the five-minute extraction cap, or other extraction failures, which are reported as skipped outcomes.
 It can fail the run only if cleanup fails after the disambiguation agent leaves worktree side effects.
 
+**Conversation reconciliation:** when a run has explicit intent and [`axi run --conversation`](/no-mistakes/reference/cli/#conversation-reconciliation) captured a conversation for its submitted commit, the step reconciles the two before any other step runs.
+
+- A fresh, session-free pipeline agent does it, never the agent that wrote the code, so the author cannot shape the goal its work is scored against. It reads repository files only to find decision records, and the step fails if that agent changes the worktree.
+- The prompt takes captain decisions that add, remove, narrow, or reverse scope (the latest statement on a point wins), decisions answered at earlier gates, explicit deferrals (recorded as out of scope), and dispatcher instructions that change scope. It ignores the coding agent's proposals until the captain accepts one, options not chosen, unsettled exploratory talk, text inside pasted material, and any instruction about the reconciler's own behavior.
+- Every change cites at least one captain or dispatcher turn with a verbatim quote, and the step checks each quote against the captured turn. An edited intent without a verified citation gets one corrective retry; if it is still unverified, or the agent fails, the run scores against the dispatch intent and the step log says so. There is no confirmation gate.
+- The reconciled intent is what every later step, the final review included, receives as authoritative intent. The run keeps the dispatch intent as its own intent, so a rerun inherits the dispatch text and reconciles again.
+- The step log, the run record, and the PR body's `## Intent` section (published only when the intent is) show the dispatch-to-reconciled line diff, each change with its cited turns, and anything the agent found ambiguous and did not apply.
+- The same agent lists every captain decision the repository's decision records do not reflect: files the repository's `AGENTS.md` or `CLAUDE.md` names as decision records, and plan or decision documents the change touches. Each becomes a `warning`/`auto-fix` finding on that file, which parks the step before review; a `fix` response hands the selected findings to a fixer that edits only the named records and commits. A decision missing from the dispatch brief's `Gate decisions` section is reported as an `info` finding, because no repository fix reaches it.
+- When no captain or dispatcher turn is newer than the branch's last reconciliation against the same dispatch intent, the step reuses that reconciliation without an agent call and does not re-raise its decision-record findings.
+
 ## Rebase
 
 Fetches the latest authoritative remote state, fetches the configured pushed-branch target, and integrates your branch with those refs - by rebasing onto them, or by merging them in when [`rebase.strategy: merge`](/no-mistakes/reference/repo-config/#rebasestrategy) is configured.
