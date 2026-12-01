@@ -435,7 +435,9 @@ func baselineForRound(invocations []db.AgentInvocation, round int) BaselineMetri
 		if inv.StepName != string(types.StepReview) || inv.Round != round {
 			continue
 		}
-		if inv.Purpose != "review" && inv.Purpose != "review-coverage" {
+		switch inv.Purpose {
+		case "review", "review-coverage", "review-plan", "review-assignment", "review-reconcile":
+		default:
 			continue
 		}
 		seen = true
