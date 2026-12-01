@@ -37,6 +37,12 @@ type StepContext struct {
 	// agent invocation the captured baseline does not charge, doubling the
 	// candidate's recorded cost. Production never sets it.
 	EvalReplay bool
+	// FirstReviewRound is set by the executor only on the review step's first
+	// round of a run that is executing live: no earlier round, not a fix or
+	// answer round, and not re-entered through crash recovery. It is the only
+	// round eligible for the deep first review (review.deep), so every later
+	// round, every resumed run, and eval replay keep the single-review contract.
+	FirstReviewRound bool
 	// FinalizingAnswers is true when re-executing after a types.ActionAnswer
 	// response: every question the reviewer left open has been answered, and
 	// the step resumes the SAME reviewer session with those answers so it can

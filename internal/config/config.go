@@ -397,6 +397,23 @@ type ReviewRaw struct {
 	// at least one changed file; a run that touches nothing matching leaves
 	// the review prompt exactly as it is without this setting.
 	PathInstructions []PathInstruction `yaml:"path_instructions"`
+	// Deep shapes the deeper first review of a large change: a planner turn
+	// derives end-to-end behavior assignments from the intent and the diff,
+	// independent reviewers follow one behavior each in parallel, and a lead
+	// turn reconciles their findings and checks the gaps between assignments.
+	// Trusted-only with the rest of this block, because it decides how hard
+	// the pushed branch is reviewed.
+	Deep ReviewDeepRaw `yaml:"deep"`
+}
+
+// ReviewDeepRaw is the YAML form of review.deep. Every field is optional; an
+// absent one takes the default named on the resolved ReviewDeep.
+type ReviewDeepRaw struct {
+	Enabled      *bool `yaml:"enabled"`
+	MinFiles     *int  `yaml:"min_files"`
+	MinLines     *int  `yaml:"min_lines"`
+	MaxReviewers *int  `yaml:"max_reviewers"`
+	MaxParallel  *int  `yaml:"max_parallel"`
 }
 
 // PRRaw is the YAML representation of pull-request settings.
@@ -840,6 +857,61 @@ type Review struct {
 	// reviewer session a finalize turn resumes, and `no-mistakes axi answer`.
 	Conversation     bool
 	PathInstructions []PathInstruction
+	Deep             ReviewDeep
+}
+
+// ReviewDeep is the resolved review.deep block. A run's first review round
+// takes the deep path only when Enabled and the change has at least MinFiles
+// reviewable files or MinLines changed lines; every other round, and every
+// smaller change, keeps the single-review contract.
+type ReviewDeep struct {
+	Enabled bool
+	// MinFiles and MinLines are the "large change" threshold; either suffices.
+	MinFiles int
+	MinLines int
+	// MaxReviewers bounds the planner's assignments; MaxParallel bounds how
+	// many reviewer agents run at once.
+	MaxReviewers int
+	MaxParallel  int
+}
+
+// Defaults for review.deep.
+const (
+	DefaultReviewDeepMinFiles     = 25
+	DefaultReviewDeepMinLines     = 1500
+	DefaultReviewDeepMaxReviewers = 4
+	DefaultReviewDeepMaxParallel  = 3
+	// MaxReviewDeepReviewers caps max_reviewers (and so max_parallel).
+	MaxReviewDeepReviewers = 8
+)
+
+func resolveReviewDeep(raw ReviewDeepRaw) ReviewDeep {
+	deep := ReviewDeep{
+		Enabled:      true,
+		MinFiles:     DefaultReviewDeepMinFiles,
+		MinLines:     DefaultReviewDeepMinLines,
+		MaxReviewers: DefaultReviewDeepMaxReviewers,
+		MaxParallel:  DefaultReviewDeepMaxParallel,
+	}
+	if raw.Enabled != nil {
+		deep.Enabled = *raw.Enabled
+	}
+	if raw.MinFiles != nil {
+		deep.MinFiles = *raw.MinFiles
+	}
+	if raw.MinLines != nil {
+		deep.MinLines = *raw.MinLines
+	}
+	if raw.MaxReviewers != nil {
+		deep.MaxReviewers = *raw.MaxReviewers
+	}
+	if raw.MaxParallel != nil {
+		deep.MaxParallel = *raw.MaxParallel
+	}
+	if deep.MaxParallel > deep.MaxReviewers {
+		deep.MaxParallel = deep.MaxReviewers
+	}
+	return deep
 }
 
 // TestRaw is the YAML representation of test-step settings.
@@ -2610,6 +2682,28 @@ func validateReviewRaw(review ReviewRaw) error {
 	if total := ReviewPathInstructionsBytes(review.PathInstructions); total > MaxReviewPathInstructionsBytes {
 		return fmt.Errorf("review.path_instructions would add up to %d bytes to the review prompt, at most %d are allowed so the prompt stays within budget", total, MaxReviewPathInstructionsBytes)
 	}
+	deep := review.Deep
+	for _, bound := range []struct {
+		name  string
+		value *int
+		min   int
+		max   int
+	}{
+		{"min_files", deep.MinFiles, 1, 0},
+		{"min_lines", deep.MinLines, 1, 0},
+		{"max_reviewers", deep.MaxReviewers, 2, MaxReviewDeepReviewers},
+		{"max_parallel", deep.MaxParallel, 1, MaxReviewDeepReviewers},
+	} {
+		if bound.value == nil {
+			continue
+		}
+		if *bound.value < bound.min || (bound.max > 0 && *bound.value > bound.max) {
+			if bound.max > 0 {
+				return fmt.Errorf("review.deep.%s must be between %d and %d, got %d", bound.name, bound.min, bound.max, *bound.value)
+			}
+			return fmt.Errorf("review.deep.%s must be at least %d, got %d", bound.name, bound.min, *bound.value)
+		}
+	}
 	return nil
 }
 
@@ -3353,6 +3447,7 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		Review: Review{
 			Conversation:     repo.Review.Conversation,
 			PathInstructions: resolvePathInstructions(repo.Review.PathInstructions),
+			Deep:             resolveReviewDeep(repo.Review.Deep),
 		},
 		PR:            pr,
 		ForgeProfiles: global.ForgeProfiles,

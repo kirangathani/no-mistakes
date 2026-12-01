@@ -469,7 +469,23 @@ Risk assessment (after listing all findings):
 		Workload:   workload,
 	}
 	var findings Findings
-	for attempt := 1; ; attempt++ {
+	// A large change's first round takes the deep review (review_deep.go),
+	// which returns an ordinary review payload or falls back here.
+	deepDone := false
+	if deepReviewApplies(sctx, reviewable, workload, convDir) {
+		deep, ok, err := s.deepReview(sctx, deepReviewInput{
+			baseSHA:        baseSHA,
+			reviewable:     reviewable,
+			historySection: historySection,
+			reviewPrompt:   turnPrompt,
+			opts:           opts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		findings, deepDone = deep, ok
+	}
+	for attempt := 1; !deepDone; attempt++ {
 		result, err := s.runReviewAgent(sctx, "agent review", sessionRole, opts)
 		if err == nil {
 			findings, err = parseReviewAnalyzerOutput(result)
