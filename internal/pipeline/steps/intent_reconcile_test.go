@@ -323,9 +323,13 @@ func TestIntentReconcile_PRSectionShowsTheChangesWithTheirCitations(t *testing.T
 	}
 }
 
-func TestRenderLineDiffShowsOnlyChangedLines(t *testing.T) {
-	got := renderLineDiff("a\nb\nc", "a\nB\nc\nd")
-	if got != "- b\n+ B\n+ d" {
-		t.Fatalf("diff = %q", got)
+func TestRenderLineDiffShowsOnlyChangedSentences(t *testing.T) {
+	if got := renderLineDiff("a\nb\nc", "a\nB\nc\nd"); got != "- b\n+ B\n+ d" {
+		t.Fatalf("line diff = %q", got)
+	}
+	// A whitespace-collapsed one-line intent still diffs by sentence.
+	got := renderLineDiff("# Task Build X. Mark from the web only. Ship it.", "# Task Build X. Mark from the web or the CLI. Ship it.")
+	if got != "- Mark from the web only.\n+ Mark from the web or the CLI." {
+		t.Fatalf("sentence diff = %q", got)
 	}
 }
