@@ -343,7 +343,9 @@ func TestDeepReview_IncompleteAssignmentIsRetriedThenHandedToTheLead(t *testing.
 	if !strings.Contains(parsed.Summary, "Incomplete, reviewed by the lead instead: a2 after 2 attempt(s)") {
 		t.Fatalf("summary = %q, want the incomplete assignment named", parsed.Summary)
 	}
-	if !slices.ContainsFunc(logs(), func(s string) bool { return strings.Contains(s, "a2 failed (agent review a2: claude exited 1); retrying (attempt 2 of 2)") }) {
+	if !slices.ContainsFunc(logs(), func(s string) bool {
+		return strings.Contains(s, "a2 failed (agent review a2: claude exited 1); retrying (attempt 2 of 2)")
+	}) {
 		t.Fatalf("logs = %q, want the retry logged", logs())
 	}
 }
@@ -362,8 +364,10 @@ func TestDeepReview_FailuresFallBackToTheSingleReview(t *testing.T) {
 			logPart: "planning failed after 2 attempt(s)",
 		},
 		{
-			name:    "planner finds one behavior",
-			plan:    func(int) (*agent.Result, error) { return output(`{"assignments":[{"behavior":"one thing","files":["a.go"]}]}`) },
+			name: "planner finds one behavior",
+			plan: func(int) (*agent.Result, error) {
+				return output(`{"assignments":[{"behavior":"one thing","files":["a.go"]}]}`)
+			},
 			logPart: "the planner found a single behavior",
 		},
 		{
