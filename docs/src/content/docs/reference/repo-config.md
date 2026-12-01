@@ -8,7 +8,7 @@ Per-repo configuration lives in `.no-mistakes.yaml` at the root of your reposito
 :::caution[Security: gate-control fields are read from the default branch]
 `commands.*` and `gates[].command` execute arbitrary shell on the daemon host via `sh -c` / `cmd.exe /c`, and `agent` selects which process launches there (including ordered fallback lists, ACP aliases such as `cursor` and `devin`, and `acp:` targets) with the maintainer's credentials.
 To prevent a supply-chain attack where a contributor lands a hostile value on a gated branch, the daemon always reads **`commands` and `agent` from your default branch** (e.g. `origin/main`), never from the pushed SHA, and reads them at the exact commit a fresh fetch resolved (so a stale `origin/<default>` ref cannot serve a value the live default branch removed).
-The daemon also reads `document.instructions`, `review.conversation`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `ci.revalidate_repairs`, `rebase.strategy`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
+The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `ci.revalidate_repairs`, `rebase.strategy`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
 `pr.base_branch` is trusted-default-branch-only as well, but unlike those fields it follows the same `allow_repo_commands: true` opt-in exception as `commands`/`agent` (see [`pr.base_branch`](#prbase_branch) below).
 If the default branch cannot be fetched and resolved to a readable commit, or its present `.no-mistakes.yaml` cannot be read and parsed, the run aborts before launching an agent.
 A readable default-branch tree with no `.no-mistakes.yaml` is valid and uses defaults.
@@ -453,6 +453,28 @@ review:
 **Off (the default)**, the review step is the monologue it has always been: the reviewer is told nothing about a channel, no conversation files are written, no question findings are produced, and the PR body grows no conversation group. A repository that never opted in cannot have a conversation on disk, so for it every review turn also runs session-free and `no-mistakes axi answer` refuses and names this setting. A question asked while the setting was on stays answerable if you turn it off mid-run - see [Turning the setting off does not strand a question already asked](/no-mistakes/concepts/review-conversation/). Upgrading no-mistakes never starts a conversation under a repository that did not ask for one.
 
 The trade-off is latency against precision. A question costs the run a park - tens of minutes to hours of wall clock, waiting on you - and buys a review that decided the point instead of handing you a finding to rule on. Repositories whose changes rarely turn on product intent will not get much for that wait; repositories where the reviewer regularly cannot tell deliberate from accidental will.
+
+### review.deep
+
+How the first review of a large change is run. A large change is reviewed by behavior instead of by file: a planner turn derives end-to-end behavior assignments from the pinned intent and the branch diff, one independent reviewer per assignment follows its behavior across files, callers and subsystem boundaries, and a lead turn reconciles their findings. [Pipeline steps](/no-mistakes/reference/pipeline-steps/#review) owns the step behavior.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Use the deep first review for large changes. `false` keeps the single review for every round. |
+| `min_files` | integer, at least 1 | `25` | A change with at least this many reviewable changed files is large. |
+| `min_lines` | integer, at least 1 | `1500` | A change with at least this many changed lines (added plus deleted) is large. Either threshold suffices. |
+| `max_reviewers` | integer, 2 to 8 | `4` | The most behavior assignments the planner may return. |
+| `max_parallel` | integer, 1 to 8 | `3` | The most reviewer agents running at once; capped at `max_reviewers`. Lower it on machines short of memory. |
+
+```yaml
+review:
+  deep:
+    max_parallel: 2
+```
+
+Only a run's **first** review round of a large change takes this path. Fix rounds, rereviews, answer rounds, a revalidation after a CI repair, every run resumed after a daemon restart, a repository with [`review.conversation`](#reviewconversation) on, and every smaller change keep the single review. The deep pass costs more agent time than one review: one planner turn, one turn per assignment, and one lead turn.
+
+An out-of-range value fails the config when it is parsed. Like the rest of the `review` block, `review.deep` is read **only from the trusted default-branch copy**: a pushed branch can neither turn it off nor raise its own thresholds.
 
 ### review.path_instructions
 
