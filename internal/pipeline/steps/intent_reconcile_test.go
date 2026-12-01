@@ -25,9 +25,10 @@ const reconcileDispatch = "# Task\nAdd a weekly email digest.\nMark entries from
 // marking door, turn 3 captain defers a feature, turn 4 captain pastes a token.
 var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","session":"00000000-0000-0000-0000-000000000000"}
 {"kind":"turn","role":"dispatcher","text":"Implement the brief."}
-{"kind":"turn","role":"captain","text":"We still definitely need the CLI command for marking."}
+{"kind":"turn","role":"captain","text":"We still definitely need the CLI command for marking.","basis":"origin=human; unverified: no send ledger"}
 {"kind":"turn","role":"captain","text":"Attachments as objects is a follow-up PR, not now."}
 {"kind":"turn","role":"captain","text":"here is the bot token ` + slackToken + ` use it"}
+{"kind":"turn","role":"captain","text":"Planning done, marked done and signed","context":"At which moments should an experiment pin a snapshot?"}
 `
 
 const reconcileReconciled = "# Task\nAdd a weekly email digest.\nMark entries from the web ELN or the CLI.\n\n## Out of scope (deferred)\n- Attachments as objects (follow-up PR)."
@@ -123,6 +124,9 @@ func TestIntentReconcile_RecordsTheCitedReconciliationAndRaisesRecordGaps(t *tes
 	if strings.Contains(prompt, "xoxb-") || !strings.Contains(prompt, "[REDACTED]") {
 		t.Fatal("the reconcile agent saw an unredacted credential")
 	}
+	if !strings.Contains(prompt, "[turn 2] captain (attribution unverified):") {
+		t.Fatal("an unverified attribution must reach the reconciler so it can flag it")
+	}
 	if f.agent.calls[0].Session != nil {
 		t.Fatal("reconciliation must run session-free, never in the coding agent's session")
 	}
@@ -184,6 +188,29 @@ func TestIntentReconcile_UncitedOrMisquotedChangesFallBackToTheDispatchIntent(t 
 	}
 	if !strings.Contains(f.log(), "scoring against the dispatch intent") {
 		t.Fatalf("the fallback must be visible:\n%s", f.log())
+	}
+}
+
+func TestIntentReconcile_TheQuestionAnAnswerRespondsToIsNotQuotable(t *testing.T) {
+	quotesQuestion := reconcileOutput{ReconciledIntent: reconcileReconciled + "\nSnapshots at planning done.", Changes: []reconcileChange{
+		{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "At which moments should an experiment pin a snapshot?"}}},
+	}, DecisionRecordGaps: []reconcileGap{}, Ambiguities: []string{}}
+	quotesAnswer := quotesQuestion
+	quotesAnswer.Changes = []reconcileChange{{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "Planning done, marked done and signed"}}}}
+	a, _ := json.Marshal(quotesQuestion)
+	b, _ := json.Marshal(quotesAnswer)
+	f := newReconcileFixture(t, reconcileConversation, a, b)
+	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.agent.calls[0].Prompt, "(answering the coding agent's question, which is context and not the captain's words: At which moments") {
+		t.Fatal("the question an answer responds to must reach the reconciler as context")
+	}
+	if !strings.Contains(f.agent.calls[1].Prompt, "is not verbatim text of turn 5") {
+		t.Fatal("a quote of the coding agent's question was accepted as the captain's words")
+	}
+	if rec, _ := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID); rec == nil {
+		t.Fatal("a change citing the captain's own answer must be recorded")
 	}
 }
 

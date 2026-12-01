@@ -5,12 +5,16 @@
 // it from a crewmate's session transcript), so the format stays agent-agnostic:
 //
 //	{"kind":"provenance", ...string fields...}   optional, at most one
-//	{"kind":"turn","role":"captain"|"dispatcher","at":"RFC3339","text":"...","basis":"..."}
+//	{"kind":"turn","role":"captain"|"dispatcher","at":"RFC3339","text":"...","basis":"...","context":"..."}
 //
 // Only captain and dispatcher turns are accepted. Assistant turns, tool output,
 // and every other role are the producer's job to drop, and a line naming any
 // other role or kind is refused rather than skipped, so a producer bug is loud.
 // `at` and `basis` (how the producer attributed the turn) are optional.
+// `context`, also optional, is what the turn answers when the captain replied
+// to the coding agent's own question (an option picker, say): it is shown to
+// the reconciler for meaning but is never the captain's words, so it can never
+// be quoted as a citation.
 //
 // Every turn's text is credential-redacted at capture time, before anything is
 // written to disk, so no later reader (the reconcile agent, the run record, a
@@ -55,10 +59,11 @@ const (
 
 // Turn is one captain or dispatcher message.
 type Turn struct {
-	Role  string `json:"role"`
-	At    string `json:"at,omitempty"`
-	Text  string `json:"text"`
-	Basis string `json:"basis,omitempty"`
+	Role    string `json:"role"`
+	At      string `json:"at,omitempty"`
+	Text    string `json:"text"`
+	Basis   string `json:"basis,omitempty"`
+	Context string `json:"context,omitempty"`
 }
 
 // Digest identifies a turn by its role and redacted text. The skip rule
@@ -76,11 +81,12 @@ type Conversation struct {
 }
 
 type line struct {
-	Kind  string `json:"kind"`
-	Role  string `json:"role"`
-	At    string `json:"at"`
-	Text  string `json:"text"`
-	Basis string `json:"basis"`
+	Kind    string `json:"kind"`
+	Role    string `json:"role"`
+	At      string `json:"at"`
+	Text    string `json:"text"`
+	Basis   string `json:"basis"`
+	Context string `json:"context"`
 }
 
 // Parse reads and redacts a conversation file's bytes.
@@ -147,12 +153,13 @@ func Parse(data []byte) (*Conversation, error) {
 			if len(c.Turns) == maxTurns {
 				return nil, fmt.Errorf("conversation has more than %d turns", maxTurns)
 			}
-			c.Redactions += intent.CountRedactions(l.Text)
+			c.Redactions += intent.CountRedactions(l.Text) + intent.CountRedactions(l.Context)
 			c.Turns = append(c.Turns, Turn{
-				Role:  l.Role,
-				At:    l.At,
-				Text:  intent.RedactSecrets(l.Text),
-				Basis: intent.RedactSecrets(l.Basis),
+				Role:    l.Role,
+				At:      l.At,
+				Text:    intent.RedactSecrets(l.Text),
+				Basis:   intent.RedactSecrets(l.Basis),
+				Context: intent.RedactSecrets(l.Context),
 			})
 		default:
 			return nil, fmt.Errorf("conversation line %d: kind %q is not provenance or turn", n, kind.Kind)

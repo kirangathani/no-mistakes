@@ -179,6 +179,7 @@ no-mistakes axi run --intent "the dispatch brief" --conversation /path/to/conver
 
 - `role` is `captain` (the human who owns the work) or `dispatcher` (whoever assigned it). Any other role or kind, invalid JSON, non-UTF-8 text, or a file over 1 MiB is refused before the push. Dropping assistant turns, tool output, and pasted material is the producer's job; no-mistakes refuses rather than filters them.
 - `provenance` is optional, must be the first line, and is recorded with the capture (at most 4 KiB). `at` and `basis` (how the producer attributed the turn) are optional.
+- `context`, also optional, is the question a turn answers when the captain replied to the coding agent's own question, such as an option picker. The reconciler sees it for meaning, but it is not the captain's words and can never be cited.
 - Every turn is credential-redacted before it is written to disk, using the same patterns that guard intent text (Slack `xox*-`/`xapp-` tokens, `sk-` keys, GitHub tokens, JWTs, private-key blocks, and passwords among them).
 - The capture is private, under `<NM_HOME>/run-inputs/conversations/`, bound to the repository, branch, and submitted commit, and pruned after 14 days. A run on that commit, including a rerun of it, reconciles against the newest capture; a run on any other commit does not. Reattaching to an active run ignores the flag with a note, because that run reconciled at its start.
 
