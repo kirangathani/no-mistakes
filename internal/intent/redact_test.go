@@ -224,3 +224,44 @@ func TestStripAdversarial(t *testing.T) {
 		t.Errorf("not stripped: %q", out)
 	}
 }
+
+// TestRedactSecretsConversationShapes covers the credential shapes a pasted
+// captain turn has carried in practice. Every fixture is split so no
+// credential-shaped literal sits in the source tree.
+func TestRedactSecretsConversationShapes(t *testing.T) {
+	for name, in := range map[string]string{
+		"slack bot":       "token " + "xoxb-" + "1234567890-abcdefghij",
+		"slack user":      "xoxp-" + "1234567890-abcdefghij",
+		"slack app":       "xapp-" + "1-A0123456789-abcdef",
+		"slack refresh":   "xoxe-" + "1-abcdefghijklmnop",
+		"anthropic":       "sk-" + "ant-api03-abcdefghijklmnopqrstuv",
+		"github oauth":    "gho_" + "abcdefghijklmnopqrstuvwx12",
+		"github fine pat": "github_pat_" + "11ABCDEFG0123456789_abcdefghij",
+		"short password":  "password: " + "hunter2",
+		"quoted password": "the password is '" + "hunter22'",
+		"bearer":          "Authorization header Bearer " + "abcdefghijklmnopqrstuvwxyz012",
+		"url credential":  "https://bot:" + "s3cretvalue@example.com/x",
+		"private key":     "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----",
+		"cut private key": "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := RedactSecrets(in)
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("not redacted: %q", got)
+			}
+			for _, leak := range []string{"abcdefghij", "hunter2", "s3cretvalue", "b3BlbnNz", "MIIEow", "api03"} {
+				if strings.Contains(in, leak) && strings.Contains(got, leak) {
+					t.Fatalf("redacted %q still carries %q", got, leak)
+				}
+			}
+			if CountRedactions(in) == 0 {
+				t.Fatalf("CountRedactions(%q) = 0", in)
+			}
+		})
+	}
+	for _, prose := range []string{"the risk-assessment-section-of-the-report stays", "password reset is out of scope", "eln-emailer-bot@general.bio is the Cc mailbox"} {
+		if got := RedactSecrets(prose); got != prose {
+			t.Errorf("prose was redacted: %q -> %q", prose, got)
+		}
+	}
+}

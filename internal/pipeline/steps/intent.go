@@ -49,14 +49,21 @@ func (s *IntentStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.Step
 		}
 	}()
 
+	// The only findings this step raises are decision-record gaps, so its fix
+	// round updates those records (intent_reconcile.go).
+	if sctx != nil && sctx.Fixing {
+		return fixDecisionRecords(sctx)
+	}
+
 	// An agent-supplied intent is authoritative: the run already carries it,
 	// so use it verbatim and skip transcript-based inference (which is slower
 	// and flakier). This applies even when extraction is disabled in config.
+	// A conversation captured for this submission is reconciled into it.
 	if sctx != nil && sctx.Run != nil && sctx.Run.Intent != nil && strings.TrimSpace(*sctx.Run.Intent) != "" {
 		if sctx.Log != nil {
 			sctx.Log("using intent supplied by the agent")
 		}
-		return &pipeline.StepOutcome{}, nil
+		return reconcileIntentWithConversation(sctx)
 	}
 
 	if sctx == nil || sctx.Config == nil || !sctx.Config.Intent.Enabled {

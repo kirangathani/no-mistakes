@@ -8,14 +8,30 @@ import (
 // secretPatterns redacts common credential shapes before transcript text
 // reaches the summarizer. Matching is intentionally loose - we'd rather
 // redact a few innocent strings than leak a real key.
+//
+// Order matters: a private-key block is removed whole before any line-level
+// pattern can split it, and a terminated block before an unterminated one.
 var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+	// A pasted key cut off before its END line is still a key.
+	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*`),
 	regexp.MustCompile(`(?i)(api[_-]?key|access[_-]?token|secret[_-]?(?:key|token)?|password|passwd|bearer|authorization)\s*[:=]\s*['"]?([A-Za-z0-9_\-./+=]{12,})`),
+	// Short passwords: the generic rule above needs 12 characters.
+	regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase)\s*[:=]\s*['"]?[^\s'"]{4,}`),
+	regexp.MustCompile(`(?i)\bpassword\s+is\s+['"][^'"\s]{4,}['"]`),
+	regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}`),
+	// sk-ant-..., sk-proj-...: hyphens inside the key. \b keeps "risk-..." prose out.
+	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`gho_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`xox[abprs]-[A-Za-z0-9-]{10,}`),
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
+	regexp.MustCompile(`xox[abeprs]-[A-Za-z0-9-]{10,}`),
+	regexp.MustCompile(`xapp-[A-Za-z0-9-]{10,}`),
+	regexp.MustCompile(`https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+`),
 	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
 	regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`),
+	// Credentials embedded in a URL: scheme://user:secret@host.
+	regexp.MustCompile(`([a-z][a-z0-9+.-]*://)[^\s/:@]+:[^\s/@]+@`),
 }
 
 // RedactSecrets returns text with likely credentials replaced by [REDACTED].
@@ -27,6 +43,18 @@ func RedactSecrets(text string) string {
 		text = pat.ReplaceAllString(text, "[REDACTED]")
 	}
 	return text
+}
+
+// CountRedactions reports how many credential matches RedactSecrets would
+// replace in text, so a caller can record that redaction happened without
+// keeping what was redacted.
+func CountRedactions(text string) int {
+	n := 0
+	for _, pat := range secretPatterns {
+		n += len(pat.FindAllStringIndex(text, -1))
+		text = pat.ReplaceAllString(text, "[REDACTED]")
+	}
+	return n
 }
 
 // redactSecrets is the unexported shim retained for in-package callers

@@ -130,6 +130,7 @@ no-mistakes axi run --intent "the user's goal" --no-publish-intent
 | --------------- | -------- | ------- | ---------------------------------------------------------------------------------------------------- |
 | `--intent`      | `string` | (none)  | What the user set out to accomplish; required to start a new run                                     |
 | `--verification-plan` | `string` | (none) | Path to a nonempty UTF-8 verification plan, at most 64 KiB (65,536 bytes), captured as separate evidence for a new run only |
+| `--conversation` | `string` | (none) | JSON Lines file of captain and dispatcher turns the Intent step reconciles `--intent` with; see [Conversation reconciliation](#conversation-reconciliation) |
 | `-y`, `--yes`   | `bool`   | `false` | Auto-resolve eligible gates until a decision point or outcome                                       |
 | `--skip`        | `string` | (none)  | Comma-separated pipeline steps to skip                                                               |
 | `--base-branch` | `string` | (none)  | Integration branch for this run only; overrides [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) |
@@ -161,6 +162,26 @@ The captured bytes live privately at `<NM_HOME>/run-inputs/<run-id>/verification
 Review and Test, including their fix turns, receive the same digest-checked snapshot as labeled evidence. Editing or deleting the original source cannot change it; a missing or altered snapshot fails closed when consumed. Reattach with `no-mistakes axi run` **without** `--verification-plan`; providing the flag for an existing run is refused, including strict-launch replay. A new run without the flag does not inherit a prior run's plan. Capture time records when no-mistakes read the file, not proof that its author wrote it before implementation.
 
 Only attached runs receive plan-aware guidance. Review and Test assess the proposed scenarios and independent expected results against actual evidence; the attachment does not direct Review to execute verification. Test receives the execution guidance: when no existing check drives a scenario, perform repeatable product verification with a retained artifact, or name the missing capability and how to provide it and mark the scenario untested. Both steps must follow repository testing rules before changing permanent tests; an attached plan alone is not a reason to add tests. A missing-test finding must identify the observable failure, why existing checks and product evidence do not cover it, and the independent expected result. Runs without a plan retain their existing Review and Test guidance.
+
+### Conversation reconciliation
+
+```sh
+no-mistakes axi run --intent "the dispatch brief" --conversation /path/to/conversation.jsonl
+```
+
+`--intent` is a summary somebody wrote at dispatch, and the person who owns the work usually refines it afterwards. `--conversation` hands no-mistakes that refinement so the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) can reconcile the two before anything is scored. The file is JSON Lines, one object per line:
+
+```json
+{"kind":"provenance","task":"...","session":"..."}
+{"kind":"turn","role":"captain","at":"2026-12-01T10:00:00Z","text":"...","basis":"..."}
+{"kind":"turn","role":"dispatcher","text":"..."}
+```
+
+- `role` is `captain` (the human who owns the work) or `dispatcher` (whoever assigned it). Any other role or kind, invalid JSON, non-UTF-8 text, or a file over 1 MiB is refused before the push. Dropping assistant turns, tool output, and pasted material is the producer's job; no-mistakes refuses rather than filters them.
+- `provenance` is optional, must be the first line, and is recorded with the capture (at most 4 KiB). `at` and `basis` (how the producer attributed the turn) are optional.
+- `context`, also optional, is the question a turn answers when the captain replied to the coding agent's own question, such as an option picker. The reconciler sees it for meaning, but it is not the captain's words and can never be cited.
+- Every turn is credential-redacted before it is written to disk, using the same patterns that guard intent text (Slack `xox*-`/`xapp-` tokens, `sk-` keys, GitHub tokens, JWTs, private-key blocks, and passwords among them).
+- The capture is private, under `<NM_HOME>/run-inputs/conversations/`, bound to the repository, branch, and submitted commit, and pruned after 14 days. A run on that commit, including a rerun of it, reconciles against the newest capture; a run on any other commit does not. Reattaching to an active run ignores the flag with a note, because that run reconciled at its start.
 
 ### Other run options
 

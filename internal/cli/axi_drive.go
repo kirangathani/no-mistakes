@@ -17,6 +17,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/agentcfg"
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
 	"github.com/kunchenguid/no-mistakes/internal/cimonitor"
+	"github.com/kunchenguid/no-mistakes/internal/conversation"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/gate"
@@ -157,6 +158,11 @@ func newAxiRunCmd() *cobra.Command {
 			"draft from the diff and commit messages only. It is persisted on the run;\n" +
 			"the global intent.publish_intent: false default applies to runs started\n" +
 			"without it. The running daemon must honor it; an older daemon is refused.\n\n" +
+			"--conversation <file> supplies the captain/dispatcher conversation in which\n" +
+			"the goal was refined after --intent was written (JSON Lines; see the intent\n" +
+			"step docs). It is credential-redacted and captured for this commit before the\n" +
+			"push, and the intent step reconciles --intent with it in a separate agent.\n" +
+			"Ignored when reattaching to a run already past that point.\n\n" +
 			"--model and/or --effort opt into an immutable Pi profile for a new run.\n" +
 			"An omitted field comes from agent_config.pi; both must resolve. Requires\n" +
 			"Pi-only agents; raw native selection flags conflict. The pin outranks\n" +
@@ -200,6 +206,7 @@ func newAxiRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&baseBranch, "base-branch", "", "integration branch to open the PR against for this run only (overrides pr.base_branch)")
 	cmd.Flags().BoolVar(&noPublishIntent, "no-publish-intent", false, "keep the generated Intent section out of the PR body for this run (tighten-only; full intent still reaches every step prompt except PR drafting)")
 	cmd.Flags().String("verification-plan", "", "capture a nonempty UTF-8 verification plan as separate run evidence (new runs only)")
+	cmd.Flags().String("conversation", "", "JSON Lines file of captain/dispatcher turns the intent step reconciles --intent with (new runs only)")
 	bindAxiWaitFlag(cmd, &wait)
 	bindPiProfileFlags(cmd, &model, &effort)
 	return cmd
@@ -216,6 +223,13 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	}
 	if err := validateAxiWait(wait); err != nil {
 		return emitError(cmd, 2, err.Error(), "Pass a positive duration such as --wait 8m")
+	}
+	conversationPath := ""
+	if cmd.Flags().Lookup("conversation") != nil && cmd.Flags().Changed("conversation") {
+		conversationPath, _ = cmd.Flags().GetString("conversation")
+		if strings.TrimSpace(conversationPath) == "" {
+			return emitError(cmd, 2, "--conversation requires a file path")
+		}
 	}
 	planPath := ""
 	planRequested := cmd.Flags().Changed("verification-plan")
@@ -311,6 +325,12 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	if runID != "" && planRequested {
 		return emitError(cmd, 2, "--verification-plan is accepted only when starting a new run; omit it to reattach")
 	}
+	// Unlike a verification plan, a conversation is refused nowhere: a driver
+	// that always passes it (firstmate's attach owner) must still be able to
+	// reattach, and the active run already reconciled at its own start.
+	if runID != "" && conversationPath != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), "note: --conversation ignored: reattaching to an active run")
+	}
 	if runID == "" {
 		if err := configErrorForFreshAxiRun(env, runID); err != nil {
 			return emitError(cmd, 1, err.Error(), repoInitHelp(err)...)
@@ -344,6 +364,17 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		// validated incorrectly or not at all.
 		if guard := preflightGuard(ctx, env, branch); guard != nil {
 			return guard(cmd)
+		}
+		if conversationPath != "" {
+			source, err := filepath.Abs(conversationPath)
+			if err != nil {
+				return emitError(cmd, 2, err.Error())
+			}
+			snap, err := conversation.Capture(env.p.ConversationsDir(), source, env.repo.ID, branch, strings.TrimSpace(headSHA))
+			if err != nil {
+				return emitError(cmd, 2, fmt.Sprintf("--conversation: %v", err), "Refusing to push; fix or omit the conversation file")
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "captured conversation: %d turn(s), %d credential(s) redacted\n", snap.Turns, snap.Redactions)
 		}
 		planID := ""
 		if planRequested {
