@@ -82,6 +82,10 @@ type StepContext struct {
 	// authoritative acceptance criteria; an agent name ("claude", "codex", ...)
 	// means it was inferred from a transcript (a hint). Empty when no intent exists.
 	IntentSource string
+	// ConversationDir is where `axi run --conversation` captures live; the
+	// intent step reconciles the dispatch intent against the one captured for
+	// this run's submission (internal/conversation).
+	ConversationDir string
 	// UncertifiedFromSHA/ToSHA/SourceRunID name a previous run's fixer
 	// commits on this branch whose re-review did not complete. They are set
 	// on a later run's initial review (Fixing==false) so that review still

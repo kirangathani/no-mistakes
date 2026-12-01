@@ -34,7 +34,11 @@ func publicPRIntent(sctx *pipeline.StepContext) string {
 	if runOmitsIntent(sctx) {
 		return ""
 	}
-	return cleanedUserIntent(sctx)
+	cleaned := cleanedUserIntent(sctx)
+	if cleaned == "" {
+		return ""
+	}
+	return cleaned + intentReconciliationPRSection(sctx)
 }
 
 // runOmitsIntent reports whether this run was started with the caller-side,

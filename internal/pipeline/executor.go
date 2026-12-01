@@ -129,6 +129,13 @@ func NewExecutor(database *db.DB, p *paths.Paths, cfg *config.Config, ag agent.A
 // from StepContext rather than recomputing a path, which is what let the
 // steering preamble and the test step drift apart while both hardcoded the
 // system temp directory.
+func (e *Executor) conversationDir() string {
+	if e.paths == nil {
+		return ""
+	}
+	return e.paths.ConversationsDir()
+}
+
 func (e *Executor) runEvidenceDir(runID string) string {
 	if e.paths == nil {
 		return ""
@@ -885,6 +892,16 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		if run.IntentSource != nil {
 			userIntentSource = *run.IntentSource
 		}
+		// The intent step's reconciliation with the captured conversation
+		// supersedes the dispatch text for every later step. runs.intent keeps
+		// the dispatch text, so a rerun inherits that and reconciles again.
+		if userIntent != "" {
+			if rec, err := e.db.GetIntentReconciliation(run.ID); err != nil {
+				slog.Warn("failed to read intent reconciliation", "run_id", run.ID, "error", err)
+			} else if rec != nil && strings.TrimSpace(rec.ReconciledIntent) != "" {
+				userIntent = rec.ReconciledIntent
+			}
+		}
 	}
 	lastLogActivityAt := time.Time{}
 	touchLogActivity := func(text string, force bool) {
@@ -1046,6 +1063,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		Sessions:          e.sessions,
 		Shared:            e.shared,
 		EvidenceDir:       e.runEvidenceDir(run.ID),
+		ConversationDir:   e.conversationDir(),
 		Fixing:            state.fixing,
 		SkipFixExecution:  state.skipFixExecution,
 		FinalizingAnswers: state.answering,
