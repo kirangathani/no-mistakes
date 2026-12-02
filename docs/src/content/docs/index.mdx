@@ -37,7 +37,7 @@ flowchart LR
   subgraph after[" With no-mistakes "]
     direction TB
     E["Local branch"] -->|"git push no-mistakes"| F["Local gate"]
-    F --> G["Rebase, review, test, docs, lint"]
+    F --> G["Base check, lint, test, review, docs"]
     G --> H["Push branch + open PR"]
     H --> I["Watch CI"]
   end
@@ -51,7 +51,7 @@ A gated push turns a rough branch into a clean PR:
 
 | Before the gate | After the gate |
 |---|---|
-| Raw branch diff | Rebases onto fresh upstream and pushed branch |
+| Raw branch diff | Checked to merge cleanly with the fresh base |
 | Bugs and tech debt | AI review catches problems early |
 | Uneven test coverage | Regression + new tests executed |
 | Missing docs | Documentation kept up to date |

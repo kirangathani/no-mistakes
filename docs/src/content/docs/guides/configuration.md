@@ -45,7 +45,7 @@ local.
 
 If you are not sure where to start, configure these in this order:
 
-1. Set `commands.lint` (and a **targeted** `commands.test` only when you want a deterministic local baseline - not a full CI suite) so the gate runs the exact local checks your repo expects. Without `commands.lint`, the Lint step is skipped.
+1. Set `commands.lint_program` and `commands.lint` (and a **targeted** `commands.test` only when you want a deterministic local baseline - not a full CI suite) so the gate runs the exact local checks your repo expects. Without either lint command, the Lint step is skipped.
 2. Override `agent` per repo only when one codebase clearly works better with a different tool or fallback order.
 
 Everything else can usually wait.
@@ -69,7 +69,7 @@ These blocks steer a gate agent, so they are read from your default branch rathe
 
 ## Explicit commands
 
-Explicit `commands.test` and `commands.lint` give you deterministic local baseline behavior. Test always follows its optional command with agent-driven end-user scenarios; Lint runs only its configured command and is skipped when `commands.lint` is empty.
+Explicit `commands.test`, `commands.lint_program`, and `commands.lint` give you deterministic local baseline behavior. Test always follows its optional command with agent-driven end-user scenarios; Lint runs only its configured commands and is skipped when both are empty.
 When a clean run worktree needs ignored dependencies, configure `commands.prepare` once instead of repeating installation. Its [repository reference](/no-mistakes/reference/repo-config/#commandsprepare) owns sharing across configured commands and the trusted agent-only Test opt-in.
 An empty `commands.format` runs no formatter, so configure it explicitly when the Push step must format the worktree before it commits leftover changes.
 Test evidence is collected locally; GitHub.com/GHEC PRs also upload supported screenshots and recordings unless that is turned off. The [Test step reference](/no-mistakes/reference/pipeline-steps/#test) owns the live-validation behavior, and the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns evidence location, cleanup, GitHub attachments, orphan-branch publication, and fail-closed behavior.

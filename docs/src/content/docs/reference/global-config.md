@@ -72,9 +72,6 @@ forge_profiles:
 ci:
   rerun_transient: 0
 
-rebase:
-  strategy: rebase # or: merge
-
 commit:
   fix_message: "chore(no-mistakes-{{.Step}}): {{.Summary}}"
   # branch_pattern: '^PROJ/([0-9]+)$'
@@ -734,19 +731,8 @@ The key remains a parse-only tombstone so an existing config still loads. A set 
 
 ### rebase.strategy
 
-The operator-level default for [`rebase.strategy`](/no-mistakes/reference/repo-config/#rebasestrategy), whose per-repository reference owns the semantics, the trade-off, and the trust boundary.
-
-| | |
-|---|---|
-| Type | `string` (`rebase` or `merge`) |
-| Default | `rebase` |
-
-```yaml
-rebase:
-  strategy: merge
-```
-
-A value in the trusted repository config overrides this global value in both directions. When the trusted repository config omits the key, this global value applies. An unrecognized value fails the config closed rather than falling back to the default, so a typo cannot quietly keep rewriting history a maintainer asked to stop rewriting.
+Retired with the integration it configured: the [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) is a base check that never rebases or merges anything into the change.
+The key remains a parse-only tombstone so an existing config still loads. A set value logs `rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect` at load, and has no effect. Remove it from your config.
 
 ### commit.fix_message
 
@@ -773,7 +759,7 @@ Template functions, control actions, named templates, unknown placeholders, malf
 The blocked format set includes every Unicode `Bidi_Control` code point plus `U+00AD`, `U+180E`, `U+200B`, `U+2060` through `U+2064`, the deprecated bidi controls `U+206A` through `U+206F`, `U+FEFF`, `U+FFF9` through `U+FFFB`, and Unicode tag characters in `U+E0000` through `U+E007F`.
 Legitimate `U+200C` zero-width non-joiner and `U+200D` zero-width joiner text shaping remains allowed.
 The final rendered subject is validated again, so unsafe characters in an agent-provided summary are also rejected.
-The setting does not change commit subjects created by the Rebase or Push steps; the Push step commits any leftover uncommitted changes with the fixed subject `no-mistakes: apply agent fixes`.
+The setting does not change the Push step's commit of leftover uncommitted changes, which uses the fixed subject `no-mistakes: commit formatter output`.
 A per-repo [`commit.fix_message`](/no-mistakes/reference/repo-config/#commitfix_message) value overrides this global setting.
 
 ### commit.branch_pattern

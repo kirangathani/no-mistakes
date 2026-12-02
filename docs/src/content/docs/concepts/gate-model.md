@@ -19,7 +19,7 @@ flowchart TD
   admission --> daemon["Daemon"]
   hook --> daemon
   daemon --> worktree["Disposable worktree"]
-  worktree --> pipeline["intent -> rebase -> review -> test -> document -> lint -> push -> pr -> ci"]
+  worktree --> pipeline["intent -> rebase -> lint -> test -> review -> document -> push -> pr -> ci"]
   pipeline --> target["Push target"]
   daemon --> db["SQLite state"]
   daemon --> ipc["IPC socket"]
@@ -53,11 +53,11 @@ That is a core design choice, not an implementation detail.
 ## How a push flows
 
 1. You run `git push no-mistakes <branch>`.
-2. The gate repo's `pre-receive` hook asks the daemon to admit the update before Git changes any gate ref. An active validation-step descendant is refused, including a direct push that bypasses the CLI.
+2. The gate repo's `pre-receive` hook asks the daemon to admit the update before Git changes any gate ref. An active validation-step descendant is refused, including a direct push that bypasses the CLI, and so is a push to a branch whose active run holds pipeline commits it has not published yet (see [Receive hooks](#receive-hooks)).
 3. Git writes an admitted push into the local bare gate repo.
 4. The gate repo's `post-receive` hook notifies the daemon.
 5. The daemon creates a detached worktree for this run.
-6. The nine core steps run in order: `intent -> rebase -> review -> test -> document -> lint -> push -> pr -> ci`. Repository gates, when configured, run immediately after their anchors.
+6. The nine core steps run in [their fixed order](/no-mistakes/concepts/pipeline/). Repository gates, when configured, run immediately after their anchors.
 7. If a step pauses with findings, the coding agent fixes them in its own worktree, commits, and re-attaches, which starts a new run on the new head (see [Who fixes findings](#who-fixes-findings)).
    To accept or skip the step instead, attach with the TUI or use `no-mistakes axi respond`.
    Use `no-mistakes axi abort` only when you mean to cancel the whole run.
@@ -73,7 +73,7 @@ That is a core design choice, not an implementation detail.
 - **Named remote** - `origin` is never hijacked. You push to `no-mistakes` on purpose, so regular `git push` still works normally.
 - **Recursive-run containment** - managed gate identity and authenticated daemon peer ancestry prevent active validation steps from starting or controlling another pipeline. `NO_MISTAKES_GATE` is diagnostic evidence only, not authorization.
 - **Disposable worktrees** - each run happens in its own detached worktree, under `~/.no-mistakes/worktrees/` by default or under the directory [`worktree_roots`](/no-mistakes/reference/global-config/#worktree_roots) names for that repository. The daemon can run commands and commit the Document step's edits without touching your working directory.
-- **Fixed pipeline** - the step order is opinionated and not configurable: `intent → rebase → review → test → document → lint → push → pr → ci`. What you _can_ configure is the commands each step runs, whether transcript-based intent extraction is used when intent is not supplied directly, and extra [`gates`](/no-mistakes/reference/repo-config/#gates) that run after a core step - additions only, never a removal or a reordering.
+- **Fixed pipeline** - the [step order](/no-mistakes/concepts/pipeline/) is opinionated and not configurable, and no step can send a run back to an earlier one. What you _can_ configure is the commands each step runs, whether transcript-based intent extraction is used when intent is not supplied directly, and extra [`gates`](/no-mistakes/reference/repo-config/#gates) that run after a core step - additions only, never a removal or a reordering.
 - **Remote data-loss guard** - force-pushes are checked against the live push target and refused when they would discard commits the run did not incorporate.
 - **No fixer** - the pipeline reports findings and never repairs the change. The coding agent that wrote it fixes every finding.
 
@@ -90,12 +90,20 @@ worktree: it updates documentation and comments for the change and commits
 them. Every other agent turn must leave `HEAD` and the worktree exactly as it
 found them, or its step fails; [Read-only agent
 turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) owns that
-guard. Configured commands for Test, Lint, and repository gates still run, and
-a failure parks for the coding agent. A rebase or merge conflict and a failing
-CI check park the same way.
+guard. The Document agent's own edits are limited and checked mechanically
+([Document](/no-mistakes/reference/pipeline-steps/#document)).
+Configured commands for Test, Lint, and repository gates still run, and a
+failure parks for the coding agent, except a failing whole-program lint, which
+fails the run. A failing CI check parks the same way. No Mistakes never merges
+the base into the change: a conflict with the base fails the run at the
+[base check](/no-mistakes/reference/pipeline-steps/#rebase), or again just
+before Push, and the coding agent merges the base itself, commits, and
+re-attaches.
 
 Once the pipeline has committed on the run (the Document step's edits), a fresh
-`axi run` refuses because the pipeline still owns the branch. The coding agent
+`axi run` refuses because the pipeline still owns the branch, and while that
+run is active and Push has not published those commits, the gate's admission
+hook refuses any push to that branch. The coding agent
 then runs `no-mistakes axi sync` to take those commits before its own commit, so
 they stay on the branch, and follows `branch_sync.next_action.command` when AXI
 reports one. AXI lists those commits in its `pipeline_commits` result field.
@@ -249,8 +257,8 @@ CLI would need to stay attached to every run.
 
 ### Disposable worktrees
 
-The worktree is where `no-mistakes` can safely rebase, run commands, and let
-the Document step's agent edit and commit documentation. Your day-to-day
+The worktree is where `no-mistakes` can safely run commands, dry-merge against
+the base, and let the Document step's agent edit and commit documentation. Your day-to-day
 working tree stays clean.
 
 ## Component overview
@@ -261,7 +269,15 @@ Before Git changes a managed gate ref, the `pre-receive` hook asks the daemon
 to authorize the pushing process. The daemon refuses descendants of an active
 validation step before mutation, including direct pushes, and safely omits run
 or phase details when authenticated ancestry cannot identify them uniquely.
-An existing custom `pre-receive` hook is preserved and runs after admission.
+The hook also hands the daemon its `<old> <new> <ref>` update lines, and the
+daemon refuses an update to any branch whose active (pending or running) run
+holds pipeline commits it has not published yet: the run's head has moved past
+its submitted head and is not the head it last pushed. That window runs from
+the Document step's commit until Push publishes it; a push inside it would
+supersede the run and drop those edits, so the refusal names the run and
+tells you to wait for it to publish or run `no-mistakes axi abort`.
+An existing custom `pre-receive` hook is preserved and runs after admission,
+reading the same update lines unchanged.
 
 When `git push no-mistakes <branch>` lands, the bare repo's `post-receive` hook
 fires. It resolves the gate to an absolute bare-repo path using Git's own view
@@ -313,7 +329,10 @@ branch, marking the remaining steps as skipped.
 3. Otherwise complete the step. `action: no-op` findings are informational only.
 
 No step is ever re-executed to fix its own findings. A step runs again only on
-`retry` or after the daemon delivers a review answer.
+`retry` or after the daemon delivers a review answer. There is no restart
+mechanism: no step can send a run back to an earlier step, so nothing after
+the Document step can re-open validation, and the admission refusal above
+closes the one remaining way back, a push that supersedes the run.
 
 While the executor is paused at an approval gate, it persists a run-level awaiting-agent timestamp that AXI renders as `awaiting_agent: parked <duration>`.
 That timestamp is observability only and does not alter approval behavior.

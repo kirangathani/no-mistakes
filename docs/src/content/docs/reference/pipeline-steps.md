@@ -6,10 +6,10 @@ description: Reference for each step in the validation pipeline.
 This is the per-step reference. For the overview and rationale, see [Pipeline](/no-mistakes/concepts/pipeline/). For who fixes findings and which gate actions exist, see [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings).
 
 ```text
-intent → rebase → review → test → document → lint → push → pr → ci
+intent → rebase → lint → test → review → document → push → pr → ci
 ```
 
-Each step can complete, produce findings, park for a decision, or be skipped. Apart from the Document step's documentation edits, no step changes the code under validation. When a step parks with findings, the coding agent that wrote the change fixes them, commits, and re-attaches, which starts a new run. Steps that encounter fatal errors stop the pipeline. Every step that scopes its work to the branch's changes (Review, Test, Document, and PR drafting) first fetches the base branch's live remote tip and computes the branch base against it; if that fetch fails, the step fails instead of falling back to a possibly stale cached base ref. Steps can also be pre-skipped when starting a run, skipped by the user, or skipped automatically by the pipeline.
+Each step can complete, produce findings, park for a decision, or be skipped. Apart from the Document step's documentation edits, no step changes the code under validation. When a step parks with findings, the coding agent that wrote the change fixes them, commits, and re-attaches, which starts a new run. Steps that encounter fatal errors stop the pipeline. No step can send a run back to an earlier step; [the pipeline executor](/no-mistakes/concepts/gate-model/#pipeline-executor) owns that rule. Every step that scopes its work to the branch's changes (Lint's `{files}` expansion, Review, Test, Document, and PR drafting) first fetches the base branch's live remote tip and computes the branch base against it; if that fetch fails, the step fails instead of falling back to a possibly stale cached base ref. Steps can also be pre-skipped when starting a run, skipped by the user, or skipped automatically by the pipeline.
 Pipeline steps do not treat missing, malformed, or semantically incomplete structured analyzer output as a clean result. Such output never creates a gate that unattended AXI mode can accept.
 The Test evidence analyzer first returns the validation errors to the agent for a bounded correction, and Review runs a fresh review up to three times in total when no-mistakes rejects the reviewer's final output; exhausting either bound, and every other step's invalid analyzer output, still stops the affected step.
 Beyond these core steps, a repository can declare extra checks that run immediately after one of them. [`gates`](/no-mistakes/reference/repo-config/#gates) owns their placement, failure handling, and limits.
@@ -31,7 +31,7 @@ Review flags every newly added violation and requires same-pattern tests encount
 
 ## Read-only agent turns
 
-No Mistakes runs no fixer. The Document step is the only step whose agent may edit the run worktree, and it commits what it edits with [`commit.fix_message`](/no-mistakes/reference/global-config/#commitfix_message). Every agent turn in every other step must leave the run worktree and `HEAD` exactly as it found them.
+No Mistakes runs no fixer. The Document step is the only step whose agent may edit the run worktree, within the limits [Document](#document) checks, and it commits what it edits with [`commit.fix_message`](/no-mistakes/reference/global-config/#commitfix_message). Every agent turn in every other step must leave the run worktree and `HEAD` exactly as it found them.
 
 The executor enforces this around each such turn:
 
@@ -79,25 +79,22 @@ It can fail the run only if cleanup fails after the disambiguation agent leaves 
 
 ## Rebase
 
-Fetches the latest authoritative remote state, fetches the configured pushed-branch target, and integrates your branch with those refs - by rebasing onto them, or by merging them in when [`rebase.strategy: merge`](/no-mistakes/reference/repo-config/#rebasestrategy) is configured.
+The base check. The step keeps its historical name (in step lists, `--skip`, and gate anchors) but integrates nothing: No Mistakes never merges or rebases the base, or anything else, into the change. It checks that the pushed head already contains the pushed branch's remote tip and that it merges cleanly with the latest base, and fails the run when either check fails, naming what the coding agent must do.
 
-The integration branch used below is the [PR base branch](/no-mistakes/reference/repo-config/#prbase_branch): the repository's forge default branch, or the trusted [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) when configured.
+The base used below is the [PR base branch](/no-mistakes/reference/repo-config/#prbase_branch): the repository's forge default branch, or the trusted [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) when configured.
 
 **Behavior:**
-- Fetches `origin/<PR base branch>` from the remote into the worktree, and also fetches the pushed branch for non-base branches unless the push rewrote branch history. A failed base-branch fetch fails the step before any rebase or head update, rather than integrating against a possibly stale cached `origin/<PR base branch>`; the post-integration empty-diff check reuses that same fetched ref
+- Fetches `origin/<PR base branch>` from the remote into the worktree, and also fetches the pushed branch for non-base branches unless the push rewrote branch history. A failed base-branch fetch fails the step before any check or head update, rather than checking against a possibly stale cached `origin/<PR base branch>`; the empty-diff check below reuses that same fetched ref. A failed pushed-branch fetch is logged and the step continues
 - Without fork routing, the pushed-branch target is `origin/<branch>`
 - With GitHub fork routing, the pushed-branch target is the fork branch fetched into `refs/remotes/no-mistakes-push/<branch>`
-- If the branch is not the PR base branch, tries rebasing onto the pushed-branch target first, then `origin/<PR base branch>`
-- If the push rewrote branch history, skips the pushed-branch rebase target so commits the rewrite dropped from the remote branch do not get reintroduced
 - If the push rewrote the PR base branch and `origin/<PR base branch>` advanced after that rewrite, pauses for manual approval before updating the branch
 - If the local default tip equals the branch `HEAD`, treats those local-only commits as the intended delivery work and continues
 - If the local default tip is a strict ancestor of the branch `HEAD`, pauses with an `ask-user` finding instead of silently bundling potentially unrelated local work into the PR
 - The local-default check is best-effort and only fires when the local default tip is ahead of `origin/<PR base branch>` and a strict ancestor of the branch `HEAD`
-- Skips targets that don't exist or are already ancestors
-- If a fast-forward is possible, does a hard-reset instead of a rebase
-- If the diff against the PR base branch is empty after rebase, completes rebase and skips all remaining pipeline steps
-- On conflict: records the conflicting files, aborts the rebase or merge, and parks with one `warning` finding per conflicted file. No agent resolves a conflict. Each finding tells the coding agent to merge the target into its branch, resolve the conflict, commit, and re-attach, which starts a new run
-- Under [`rebase.strategy: merge`](/no-mistakes/reference/repo-config/#rebasestrategy), every step above is unchanged except the integration itself: each target is merged with `git merge --no-ff` rather than rebased onto, so the head the pipeline reviewed stays on the branch as the merge commit's first parent, publication is a fast-forward rather than a force-push, and the merge commit's two parents keep the integration auditable afterwards. The skip, fast-forward, force-push and bundled-local-commit rules are the same in both strategies. A clean merge keeps Git's own `Merge remote-tracking branch ...` message
+- **Pushed-branch containment** (a branch other than the PR base branch, when the push did not rewrite history): passes when the pushed-branch target does not exist or is already contained in the head. A head strictly behind the target is fast-forwarded to it, which adds nothing the published branch does not already carry. A head that has diverged from the target fails the run: the target carries commits the head lacks (typically an earlier run's Document edits that were never synced), and the error tells the coding agent to run `no-mistakes axi sync`, bring those commits into its branch itself, commit, and re-attach. After a history rewrite the check is skipped, so commits the rewrite dropped from the remote branch are not demanded back
+- **Dry merge with the base** (a branch other than the PR base branch): passes when `origin/<PR base branch>` does not exist or is already contained in the head. Otherwise it merges the head with that base in memory (`git merge-tree --write-tree`), without touching the worktree, the index, or any ref. A conflict fails the run with `merge conflict with origin/<base> in <files>: merge origin/<base> into your branch, resolve the conflict, commit, and re-attach`; a base that moved without conflicting leaves the head exactly as pushed
+- The [Push](#push) step repeats the dry merge against a freshly fetched base immediately before publishing
+- If the diff against the PR base branch is empty, completes the step and skips all remaining pipeline steps
 
 ## Review
 
@@ -149,7 +146,7 @@ AI code review of your diff. This is probabilistic evidence, not a security or c
 - Emits a single `ask-user` warning (`review-questions-unreadable`) INSTEAD of any per-question row when the reviewer's question history could not be read in full, whatever remains open, because answers are refused for such a conversation and every per-question row would instruct an `axi answer` the daemon is guaranteed to refuse; the warning names the ids and count of the questions that were still open in the part of the history that was read and points at the run's `questions.ndjson` as the full record. It deliberately carries no review-question category, so nothing resumes a reviewer off a history it could not read, and both automatic resolvers (`axi --yes` and the TUI's yolo) stand aside on it by finding ID while a human's own approve or skip stays allowed
 - Records every answered question per branch, so a later cold reviewer - including one in the run the coding agent's re-attach started - receives them as a settled-questions section it must not re-raise, rendered separately from the acceptance criteria
 - Receives the most recent other run's review rounds on the same branch as a superseded-rounds section, so a run that replaced a parked one still sees what was found and answered; that section carries no pipeline-authored provenance framing and does not characterise who wrote those commits
-- Reads, but never writes, an uncertified commit range: a branch can still carry one recorded by an older daemon's review fix round whose re-review did not complete. The next run's initial review of that range receives pipeline-authored provenance framing so the reviewer treats those commits as unreviewed code. A later rebase remaps the persisted SHAs onto the rewritten head. The range is cleared only after a completed review whose approved head equals or descends from the range tip; parked, failed, skipped, and aborted reviews leave it in place
+- Reads, but never writes, an uncertified commit range: a branch can still carry one recorded by an older daemon's review fix round whose re-review did not complete. The next run's initial review of that range receives pipeline-authored provenance framing so the reviewer treats those commits as unreviewed code. The base check never rewrites the head, so the recorded range stays bindable. The range is cleared only after a completed review whose approved head equals or descends from the range tip; parked, failed, skipped, and aborted reviews leave it in place
 - Bounds each review turn independently with [`review_agent_timeout`](/no-mistakes/reference/global-config/#review_agent_timeout); a finalize turn resumed after a park receives the full wall-clock limit too. Reaching the hard limit cancels that agent and fails the step with measured last-activity or no-output evidence rather than leaving the run active indefinitely
 - Atomically records the exact commit examined when a full review completes successfully; a parked review retains its candidate only for recovery, while failed, skipped, superseded, and legacy reviews grant no inferred approval authority
 
@@ -157,7 +154,7 @@ AI code review of your diff. This is probabilistic evidence, not a security or c
 
 ### Pipeline HEAD continuity
 
-At entry to every repository gate and every core step from Test through CI, no-mistakes compares the live worktree `HEAD` with the pipeline-recorded head. An equal head or a pipeline-descendant commit continues. A backward reset, divergent sibling, or unverifiable relationship fails the run before that step performs work, including for steps that would not create a commit.
+At entry to every repository gate and to Lint, Test, Document, Push, PR, and CI, no-mistakes compares the live worktree `HEAD` with the pipeline-recorded head. An equal head or a pipeline-descendant commit continues. A backward reset, divergent sibling, or unverifiable relationship fails the run before that step performs work, including for steps that would not create a commit.
 
 ## Test
 
@@ -192,31 +189,45 @@ Local Test is never a repository-wide regression-suite substitute; broad regress
 
 ## Document
 
-Updates matching documentation for code changes and reports only unresolved gaps. It is the one step whose agent may edit the run worktree.
+Updates matching documentation for code changes and reports only unresolved gaps. It is the one step whose agent may edit the run worktree, and what it may change is checked mechanically.
 
 **Behavior:**
 
 - Diffs the base commit against head and skips the step if there are no non-ignored changed files to document
 - Asks the agent to find what the change made stale, fix each stale fact in its one authoritative location, verify its edits, and report only what it could not resolve
 - The placement policy gives each fact one authoritative owner, prefers removing stale duplicates or replacing them with pointers, avoids new documentation surfaces for perceived gaps, and keeps durable incident lessons near their owner instead of in `AGENTS.md`
-- Limits the agent's edits to documentation files, doc comments, code or workflow comments, test names, and descriptive log or summary strings; it must not change executable behavior or test assertions
 - `document.instructions` can add trusted default-branch ownership rules for the repository
 - Includes user intent and the [finding decision history](#finding-decision-history) when available
-- Commits whatever the agent edited with [`commit.fix_message`](/no-mistakes/reference/global-config/#commitfix_message), even before validating its structured output. A dirty path matching [`protected_paths`](/no-mistakes/reference/repo-config/#protected_paths) refuses the commit, preserves the index and worktree, and parks with a `protected-path-refusal` finding; after the operator resolves the edit, `retry` re-runs the step, including its commit
-- Fails the step when the agent returns no structured findings or findings that do not validate, rather than creating a gate an unattended driver could accept
-- Returns findings only for unresolved documentation gaps or human judgment calls, and requires approval whenever any is returned, including `info` findings
 - Bounds the documentation agent with [`agent_timeout`](/no-mistakes/reference/global-config/#agent_timeout): an expired budget cancels the agent and fails the step with a timeout diagnostic rather than leaving the run active indefinitely
+- Fails the step when the agent returns no structured findings or findings that do not validate, rather than creating a gate an unattended driver could accept
+- Never parks on its own findings and never sends the run back to an earlier step: every finding it returns is recorded with severity `info` and action `no-op`, as a note on what it could not resolve
+
+**What the agent may change.** After the agent finishes, the step takes the agent's own edits - what changed in the worktree during its turn, so files an earlier command left behind are neither checked as its edits nor committed - and checks them before anything is committed. The agent may not commit; a moved HEAD fails the step. An edit passes only when it is one of:
+
+- a documentation file (`.md`, `.mdx`, `.markdown`, `.rst`, `.adoc`), which may be added, edited, moved, or deleted
+- an ordinary comment in a Go, JavaScript, or TypeScript file: the file's token stream without comments is unchanged. Directive comments (`//go:build` and other `//go:` lines, `//line`, `//export`, `//nolint`, every comment in a cgo file; `@ts-` comments, `eslint` and `prettier-ignore` comments, `#__PURE__`, `/// <reference>`, and similar tool directives) count as code, and so does a line break that changes JavaScript's automatic semicolon insertion
+- a function rename: the only token changes are identifiers renamed consistently in every edited file, each one a function declared in an edited file before the edit
+- a test-file rename: a pure move of a Go, JavaScript, or TypeScript test file (`_test.go`, `.test.` or `.spec.` in the name, or under `__tests__/`) to another test-file name in the same language, whose content passes the same comment-and-rename check
+
+Any other staged edit is refused, including any other code token, a string literal, adding or deleting a code file, moving a non-test file, and any file type with no comment-aware check (YAML and workflow files among them). A refusal fails the step with `docs edits may not change code: <path>: <reason>` for every refused path, and nothing is committed.
+
+**Commit and checks.**
+
+- Commits the checked edits with [`commit.fix_message`](/no-mistakes/reference/global-config/#commitfix_message). A dirty path matching [`protected_paths`](/no-mistakes/reference/repo-config/#protected_paths) refuses staging before the check, preserves the index and worktree, and parks with a `protected-path-refusal` finding; after the operator resolves the edit, `retry` re-runs the step, including its check and commit
+- When the committed edits touched a code file, re-runs the repository's own checks inside this step: the per-file [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) on every touched code file (`{files}` expands to those files), and after a rename also the whole-program [`commands.lint_program`](/no-mistakes/reference/repo-config/#commandslint_program) and [`commands.test_related`](/no-mistakes/reference/repo-config/#commandstest_related) (or `commands.test` when that is empty). Each runs only when configured. A failing check fails the step, so the edits are never published and no earlier step re-runs
 
 ## Lint
 
-Runs the repository's configured lint command and nothing else. No agent lints, formats, or fixes anything in this step.
+Runs the repository's configured lint commands and nothing else. No agent lints, formats, or fixes anything in this step. It has two prongs, run in this order.
 
 **Behavior:**
 
-- If [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) is empty, the step is skipped with the reason `no lint command configured (commands.lint); lint runs configured commands only`
-- Otherwise ensures [`commands.prepare`](/no-mistakes/reference/repo-config/#commandsprepare) has succeeded once for the isolated worktree, then runs the command via the platform shell (`sh -c` on POSIX, `cmd.exe /c` on Windows)
-- A zero exit completes the step
-- A non-zero exit parks with one `warning` finding naming the exit code, with the command output as the summary; the coding agent fixes the reported issues, commits, and re-attaches
+- If neither [`commands.lint_program`](/no-mistakes/reference/repo-config/#commandslint_program) nor [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) is set, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint); lint runs configured commands only`
+- Otherwise ensures [`commands.prepare`](/no-mistakes/reference/repo-config/#commandsprepare) has succeeded once for the isolated worktree, then runs each configured command via the platform shell (`sh -c` on POSIX, `cmd.exe /c` on Windows)
+- **Whole-program prong first:** `commands.lint_program` runs on all code. A non-zero exit fails the run and the per-file prong does not run, because the coding agent's fix may touch files that prong would then have to check again
+- **Per-file prong second:** `commands.lint` runs as written, except that a literal `{files}` in it is replaced with the branch's changed files that still exist (measured against the freshly fetched base, renames counted at their new path), each quoted as one shell word for the platform shell. When `{files}` is present and no such file exists, the prong is skipped and the step completes
+- A non-zero exit from the per-file prong parks with one `warning` finding naming the exit code, with the command output as the summary; the coding agent fixes the reported issues, commits, and re-attaches
+- Zero exits from every configured prong complete the step
 
 ## Push
 
@@ -225,7 +236,8 @@ Pushes the validated branch to the configured push target.
 **Behavior:**
 
 - If `commands.format` is set, ensures [`commands.prepare`](/no-mistakes/reference/repo-config/#commandsprepare) has succeeded once for the isolated worktree, then runs the formatter
-- Commits any uncommitted changes left by a pipeline agent or the formatter with message `no-mistakes: apply agent fixes`. A dirty path matching [`protected_paths`](/no-mistakes/reference/repo-config/#protected_paths) refuses that commit, preserves the index and worktree, and parks with a `protected-path-refusal` finding; after the operator resolves the edit, `retry` re-runs Push
+- Commits any uncommitted changes left in the worktree, such as the formatter's output, with message `no-mistakes: commit formatter output`. A dirty path matching [`protected_paths`](/no-mistakes/reference/repo-config/#protected_paths) refuses that commit, preserves the index and worktree, and parks with a `protected-path-refusal` finding; after the operator resolves the edit, `retry` re-runs Push
+- For a branch other than the PR base branch, fetches `origin/<PR base branch>` again and repeats the [base check's dry merge](#rebase) against it, because the base may have moved while the run validated. A failed fetch or a conflict fails the run before anything is published; a conflict names the files and tells the coding agent to merge the base into its branch itself
 - Without fork routing, successful run-start validation selects the upstream URL from the working clone; when it matches the gate worktree's `origin`, the worktree URL is used so embedded credentials retained outside the database can authenticate. If validation fails, the run continues with its prior routing.
 - With GitHub fork routing, the push target is `repos.fork_url`
 - Immediately before remote mutation, reloads the durable review-approved commit and refuses to push when that binding is missing, malformed, or unreachable
@@ -237,7 +249,7 @@ Pushes the validated branch to the configured push target.
 - Uses `--force-with-lease=<ref>:<sha>` with an explicit SHA anchor for allowed existing-branch rewrites
 - Pushes the exact verified commit SHA instead of mutable worktree `HEAD`
 - Treats the branch as already pushed when the remote already points at that verified commit
-- Uses regular push for new branches, and for an append-only update to an existing branch - one whose remote head is already an ancestor of the head being pushed, so nothing can be discarded and the remote itself, rather than a lease anchor, enforces the no-rewrite property an open PR's head depends on. This holds under either [`rebase.strategy`](/no-mistakes/reference/repo-config/#rebasestrategy), since it is a property of the update rather than of how the update was produced
+- Uses regular push for new branches, and for an append-only update to an existing branch - one whose remote head is already an ancestor of the head being pushed, so nothing can be discarded and the remote itself, rather than a lease anchor, enforces the no-rewrite property an open PR's head depends on
 - When the local gate mirror exists, applies the [private mirror reconciliation contract](/no-mistakes/concepts/gate-model/#private-mirror-reconciliation), including Decision 41-A for the run's exact submitted or last pushed head, while preserving newer descendants through shared worktree refs; skips a missing mirror
 - Only after the remote and gate mirror settle, atomically records the exact delivered commit as both the run head and successful-push binding; until that database write succeeds, the durable database head and binding remain unchanged, so a partial failure records nothing and is safe to re-enter
 
@@ -245,7 +257,7 @@ A remote branch can move without being rejected when all remote commits are alre
 Any other out-of-band commit stops the push instead of being overwritten.
 Pre-skipping or later skipping Review leaves no approval binding, so Push fails closed unless Push is also skipped.
 
-Apart from a protected-path refusal, this step never requires approval - it runs automatically after review, test, document, and lint pass.
+Apart from a protected-path refusal, this step never requires approval - it runs automatically once every earlier step passes.
 
 ## PR
 
@@ -297,7 +309,7 @@ The `v1` payload is compact JSON with these required fields:
 - `head_sha`: the exact git commit SHA recorded for the run when no-mistakes writes the PR body
 - `steps`: the ordered pipeline step snapshot; every item has the required fields below and may carry the optional Test override field described afterward
 
-- `step`: the raw pipeline step name, such as `intent`, `rebase`, `review`, `test`, `document`, `lint`, `push`, `pr`, or `ci`; a repository-declared [gate](/no-mistakes/reference/repo-config/#gates) appears as `gate.<anchor>.<name>`
+- `step`: the raw pipeline step name, such as `intent`, `rebase`, `lint`, `test`, `review`, `document`, `push`, `pr`, or `ci`; a repository-declared [gate](/no-mistakes/reference/repo-config/#gates) appears as `gate.<anchor>.<name>`
 - `status`: the raw [step status](#step-statuses) recorded for that step, such as `completed`, `skipped`, or `failed`
 
 When the Test step validated the same `head_sha`, the payload also includes `live_validation` with `verdict`, `live` (the number of scenarios driven live), and `total`. The field is omitted for pre-contract findings and whenever a later Document or Push commit changes the head without validating that new commit. Consumers therefore never receive a previous head's live-validation verdict as a claim about the current head.

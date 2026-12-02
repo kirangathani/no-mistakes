@@ -188,7 +188,7 @@ func newAxiRunCmd() *cobra.Command {
 				skipSteps, err := parseSkipSteps(skipValue)
 				if err != nil {
 					return emitError(cmd, 2, err.Error(),
-						"Valid steps: intent, rebase, review, test, document, lint, push, pr, ci")
+						"Valid steps: intent, rebase, lint, test, review, document, push, pr, ci")
 				}
 				profile, err := piProfileFromFlags(cmd, model, effort)
 				if err != nil {

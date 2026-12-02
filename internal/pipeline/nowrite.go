@@ -86,6 +86,17 @@ func worktreeSnapshot(parent context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve HEAD: %w", err)
 	}
+	tree, err := WorktreeTree(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	return head + ":" + tree, nil
+}
+
+// WorktreeTree writes the tree of every tracked and untracked, non-ignored
+// file as it sits on disk, through a throwaway copy of the index, and returns
+// its object name. The real index is never touched.
+func WorktreeTree(ctx context.Context, dir string) (string, error) {
 	indexPath, err := git.Run(ctx, dir, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
 		return "", fmt.Errorf("locate index: %w", err)
@@ -116,5 +127,5 @@ func worktreeSnapshot(parent context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("write worktree tree: %w", err)
 	}
-	return head + ":" + tree, nil
+	return tree, nil
 }

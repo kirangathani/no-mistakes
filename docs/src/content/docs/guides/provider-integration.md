@@ -15,11 +15,11 @@ CI and mergeability.
 
 Without any provider setup, `no-mistakes` still gives you the local gate:
 
-- rebase
-- review
-- test
-- document
+- the base check (rebase)
 - lint
+- test
+- review
+- document
 - push through normal Git transport
 
 What you do not get is PR automation and CI monitoring.
@@ -288,7 +288,7 @@ If your upstream isn't GitHub, GitLab, Forgejo, Bitbucket Cloud, Azure DevOps, o
 - The **PR** step marks itself as `skipped`.
 - The **CI** step marks itself as `skipped`.
 
-Everything before push (rebase, review, test, document, lint) still works regardless of host. If your host has a CLI that exposes CI status and PR state, open an issue - new providers are straightforward to add.
+Everything before push (rebase, lint, test, review, document) still works regardless of host. If your host has a CLI that exposes CI status and PR state, open an issue - new providers are straightforward to add.
 
 ## Checking what's wired up
 

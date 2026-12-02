@@ -33,7 +33,7 @@ Testing prompts also ask agents to remove transient working-tree artifacts they 
 - Leave `agent: auto` if one good agent is already installed and you do not need repo-specific behavior.
 - Set a repo-level `agent` override when one codebase clearly works better with a different tool.
 - Use an ordered fallback list when you prefer one agent but want no-mistakes to try another if the first process is unavailable.
-- Set `commands.lint` to get a lint gate at all: Lint runs only a configured command and is skipped without one. Set a **targeted** `commands.test` if you want deterministic local baseline command execution regardless of agent choice. Test always follows its optional baseline with agent-driven end-user scenarios; remote CI owns broad regression. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the live-validation contract.
+- Set `commands.lint_program` or `commands.lint` to get a lint gate at all: Lint runs only configured commands and is skipped without one. Set a **targeted** `commands.test` if you want deterministic local baseline command execution regardless of agent choice. Test always follows its optional baseline with agent-driven end-user scenarios; remote CI owns broad regression. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the live-validation contract.
 
 That last point matters: explicit repo commands make the baseline predictable, while the agent establishes whether the requested behavior works in the real product.
 That testing invocation must leave the worktree exactly as it found it, while preserving requested evidence files under the dedicated evidence directory.
@@ -69,8 +69,8 @@ This refusal also applies when deterministic test or lint commands are configure
 | Test with `commands.test` | No, as part of a full gate | The command is deterministic, but the gate refuses before steps start rather than presenting command-only validation as a complete pass. |
 | Test, with or without `commands.test` | No | The optional command is only a baseline; the agent must derive and drive end-user scenarios. |
 | Document | No | Requires the agent to discover and update documentation gaps. |
-| Lint with `commands.lint` | No, as part of a full gate | The command is deterministic, but the full gate still requires an agent. |
-| Lint without `commands.lint` | n/a | Lint is skipped. It runs configured commands only and never invokes an agent. |
+| Lint with `commands.lint_program` or `commands.lint` | No, as part of a full gate | The command is deterministic, but the full gate still requires an agent. |
+| Lint with neither command | n/a | Lint is skipped. It runs configured commands only and never invokes an agent. |
 | Push, PR, and CI as part of a gate | No | They run only after the required validation steps, and PR drafting invokes the agent. |
 
 ### Antigravity and Gemini setups

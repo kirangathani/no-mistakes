@@ -220,7 +220,7 @@ gates:
 			t.Fatalf("run status = %s, want failed", run.Status)
 		}
 		gotErr := deref(run.Error)
-		for _, want := range []string{"too-late", "push", "rebase, review, test, document, lint"} {
+		for _, want := range []string{"too-late", "push", "rebase, lint, test, review, document"} {
 			if !strings.Contains(gotErr, want) {
 				t.Errorf("run error %q does not name %q", gotErr, want)
 			}
@@ -256,11 +256,11 @@ func assertGatedPipelineOrder(t *testing.T, steps []ipc.StepResultInfo) {
 	expected := []types.StepName{
 		types.StepIntent,
 		types.StepRebase,
-		types.StepReview,
+		types.StepLint,
 		types.StepTest,
 		gateRegistryStep,
+		types.StepReview,
 		types.StepDocument,
-		types.StepLint,
 		types.StepPush,
 		types.StepPR,
 		types.StepCI,

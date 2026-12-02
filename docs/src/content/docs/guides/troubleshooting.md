@@ -232,6 +232,19 @@ The guard compares tracked and untracked, non-ignored files before and after the
 An error that starts with `cannot record the worktree before the agent turn, so it cannot be held read-only` or `cannot verify the agent turn left the worktree unchanged` means the snapshot itself failed, for example because the work directory is not a Git repository; the guard fails closed.
 Inspect the step log, fix any finding yourself, commit, and re-attach. [Read-only agent turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) owns the rule.
 
+### The Rebase step fails with a merge conflict or unsynced commits
+
+The Rebase step is a base check and integrates nothing; Push repeats its dry merge against a freshly fetched base. Either fails the run with an error that names the fix:
+
+- `merge conflict with origin/<base> in <files>` means the branch does not merge cleanly with the base. Merge `origin/<base>` into your branch, resolve the conflict, commit, and re-attach.
+- `<pushed branch> has commits this head does not contain` means the pushed branch carries commits your head lacks, typically an earlier run's Document edits. Run `no-mistakes axi sync`, bring them into your branch, commit, and re-attach.
+
+[Rebase](/no-mistakes/reference/pipeline-steps/#rebase) owns the exact checks.
+
+### Document fails with `docs edits may not change code`
+
+The Document agent changed something outside its remit, or a repository check failed on its edits (`the document edits broke the ...`). The step fails before publishing anything, and no earlier step re-runs. Fix any real documentation gap yourself, commit, and re-attach; [Document](/no-mistakes/reference/pipeline-steps/#document) owns what the agent may change and which checks re-run.
+
 ### Rebase pauses because the branch carries unpushed default-branch commits
 
 This means a local default branch ahead of `origin/<default_branch>` is a strict ancestor of your branch, so the branch may contain unrelated local-default work.
@@ -246,22 +259,28 @@ No Mistakes runs no fixer and never edits your code to clear a finding.
 Fix the findings in your own worktree, commit on the same branch, and re-attach with `no-mistakes axi run --intent "..."` or `git push no-mistakes <branch>`; the new run validates the new head and supersedes the parked one.
 See [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) for the gate actions.
 
-- **Rebase conflict.** The Rebase step parks with one finding per conflicted file reading `merge conflict ...: merge <target> into your branch, resolve the conflict, commit, and re-attach`. No agent resolves conflicts.
 - **CI failing check or merge conflict.** The CI step parks with one finding per failing check (`CI check failing: <name>`) or `PR has merge conflicts with the base branch`. It reruns only authorized provider-attributed checks; it never repairs, rebases, or re-pushes.
 - **`axi respond --action fix` is refused.** The response fails with `there is no fix action: fix the findings yourself, commit, and re-attach (no-mistakes axi run), which validates the new head`.
 - **`axi respond --action retry` is refused.** Retry applies only to a protected-path refusal or leftover Test work; everywhere else, fix and re-attach.
 
 ## Lint step is skipped
 
-Lint runs the configured [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) and nothing else.
-Without one, the step is skipped with the reason `no lint command configured (commands.lint); lint runs configured commands only`.
+Lint runs the configured [`commands.lint_program`](/no-mistakes/reference/repo-config/#commandslint_program) and [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) and nothing else.
+Without either, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint); lint runs configured commands only`.
 No agent lints or formats the change.
 
 ## Config warns that a key is retired
 
-`auto_fix`, `ci.revalidate_repairs`, `review_agents.fixer`, and `review_agents.fixer_after_round` still parse so an existing config loads, but they have no effect.
+`auto_fix`, `ci.revalidate_repairs`, `rebase.strategy`, `review_agents.fixer`, and `review_agents.fixer_after_round` still parse so an existing config loads, but they have no effect.
 Each one set logs a warning such as `auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect` to `~/.no-mistakes/logs/daemon.log` when the daemon loads the config, or to `logs/cli.log` when a CLI command does.
 Remove the key to silence the warning; [Global Config](/no-mistakes/reference/global-config/) and [Repo Config](/no-mistakes/reference/repo-config/) own each tombstone.
+
+## Gate push refused: a run has not published its pipeline commits
+
+`git push no-mistakes` fails with `gate push refused before ref mutation` and `run <id> on <branch> holds pipeline commits it has not published yet`.
+The branch's active run committed the Document step's edits and has not pushed them; a new push would supersede that run and drop them.
+Wait for the run to publish, or run `no-mistakes axi abort`; either way, follow `branch_sync.next_action` from `no-mistakes axi status` before your next commit. (`axi run` refuses earlier, with that `branch_sync` state.)
+[Receive hooks](/no-mistakes/concepts/gate-model/#receive-hooks) owns the rule.
 
 ## `git push no-mistakes` doesn't start a pipeline
 

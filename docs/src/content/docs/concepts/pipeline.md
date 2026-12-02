@@ -6,16 +6,15 @@ description: The nine steps that run on every gated push.
 The pipeline has a fixed, opinionated sequence of nine core steps. Their order is not configurable. What each core step runs is.
 
 ```
-intent → rebase → review → test → document → lint → push → pr → ci
+intent → rebase → lint → test → review → document → push → pr → ci
 ```
 
 ```mermaid
 flowchart LR
-  intent["Intent"] --> rebase["Rebase"] --> review["Review"] --> test["Test"] --> document["Document"] --> lint["Lint"] --> push["Push"] --> pr["PR"] --> ci["CI"]
-  review -. findings .-> action["Coding agent fixes, commits, re-attaches / approve / skip / abort"]
+  intent["Intent"] --> rebase["Rebase (base check)"] --> lint["Lint"] --> test["Test"] --> review["Review"] --> document["Document"] --> push["Push"] --> pr["PR"] --> ci["CI"]
+  lint -. findings .-> action["Coding agent fixes, commits, re-attaches / approve / skip / abort"]
   test -. findings .-> action
-  document -. findings .-> action
-  lint -. findings .-> action
+  review -. findings .-> action
   ci -. failures .-> action
 ```
 
@@ -27,8 +26,8 @@ A repository can add to this sequence but never subtract from it: [`gates`](/no-
 
 The pipeline is opinionated so that "passed the gate" has a stable meaning:
 
-- the branch was checked against fresh remote upstream and the pushed-branch target first
-- review, tests, user-facing test evidence when available, docs, and any configured lint command ran before any branch push to the configured target
+- the branch was checked first: it contains the pushed branch's remote tip and merges cleanly with the freshly fetched base, which no-mistakes never merges into it
+- any configured lint commands, tests, user-facing test evidence when available, review, and docs ran before any branch push to the configured target, and the branch still merged cleanly with a freshly fetched base immediately before that push
 - every repository-declared gate ran at its configured point before Push, unless the operator explicitly skipped it after a failure
 - the human stayed in control when a step needed judgment
 - the final branch update was guarded against discarding unincorporated commits already on the push target
@@ -39,24 +38,24 @@ The pipeline is opinionated so that "passed the gate" has a stable meaning:
 | # | Step | What it does |
 |---|---|---|
 | 1 | **Intent** | Use supplied intent or infer it from recent local agent transcripts |
-| 2 | **Rebase** | Fetch fresh remote upstream and the configured branch target, then rebase your branch onto them; a conflict parks for the coding agent |
-| 3 | **Review** | AI code review of your diff |
+| 2 | **Rebase** (base check) | Check that the branch contains the pushed branch's remote tip and merges cleanly with the fresh base; it integrates nothing, and a conflict fails the run |
+| 3 | **Lint** | Run the configured `commands.lint_program` (whole-program), then `commands.lint` (per-file); skipped when neither is configured |
 | 4 | **Test** | Targeted local validation of the change and intent (not a full CI suite), plus evidence when intent is available |
-| 5 | **Document** | Update docs when needed and report unresolved gaps; the only step whose agent may edit |
-| 6 | **Lint** | Run the configured `commands.lint`; skipped when none is configured |
-| 7 | **Push** | Safely push the validated branch to the configured target |
+| 5 | **Review** | AI code review of your diff |
+| 6 | **Document** | Update docs and comments within mechanically checked limits; the only step whose agent may edit, and it never parks on its own findings |
+| 7 | **Push** | Re-check the merge with a freshly fetched base, then safely push the validated branch to the configured target |
 | 8 | **PR** | Create or update the pull request |
 | 9 | **CI** | Watch CI and mergeability; park on a failing check or merge conflict |
 
 ## Why these steps, in this order
 
 - **Intent first** so downstream agent prompts and generated PR descriptions can include author intent supplied by the agent or inferred from transcripts.
-- **Rebase next** so everything else runs against the latest upstream and pushed-branch target.
-  It also stops when the branch would silently bundle commits from a local default branch that were never pushed to `origin/<default_branch>`.
-  If there's no diff left after the rebase, the pipeline skips the rest.
-- **Review right after rebase** so it reads the integrated change as submitted, before the Document step edits anything.
-- **Document after test** so docs are updated against code that's known to work.
-- **Lint last among local checks** so it doesn't churn over code that may still change.
+- **Base check next** so nothing runs on a branch that cannot merge with the latest base or that lacks commits already on its pushed branch.
+  No Mistakes never merges or rebases anything into the change: the coding agent owns the branch's history and resolves any conflict itself.
+  The check also stops when the branch would silently bundle commits from a local default branch that were never pushed to `origin/<default_branch>`, and the pipeline skips the rest when the branch has no diff against the base.
+- **Lint and Test before Review** so the reviewer reads a change that already passes the deterministic checks.
+- **Review before Document** so it reads the change as submitted, before the Document step edits anything.
+- **Document last among local steps**, because nothing can send a run back to an earlier step: its edits are limited to documentation, comments, and names, and a check that fails on them fails the run rather than re-opening an earlier step. [The pipeline executor](/no-mistakes/concepts/gate-model/#pipeline-executor) owns that rule.
 - **Push → PR → CI** happens after all local checks pass.
   CI owns remote validation after publication. It reports what it finds and repairs nothing. A repository gate command still runs before Push, although the command itself may contact an external service.
 
@@ -66,7 +65,7 @@ Core steps use these outcomes as applicable:
 
 - **Complete** cleanly and advance the pipeline.
 - **Return findings** with severity (`error`, `warning`, `info`) and an action (`auto-fix`, `ask-user`, `no-op`).
-- **Pause for approval** if any finding is `error` or `warning`, any finding is `ask-user`, or the step itself asks for a decision. The [Review step reference](/no-mistakes/reference/pipeline-steps/#review) owns Review's additional coverage and carry-forward conditions.
+- **Pause for approval** if any finding is `error` or `warning`, any finding is `ask-user`, or the step itself asks for a decision. The [Review step reference](/no-mistakes/reference/pipeline-steps/#review) owns Review's additional coverage and carry-forward conditions. The Document step never pauses on its own findings, which it records as informational notes.
 - **Skip** when there's nothing to do (e.g., no diff, unsupported host, no lint command).
 - **Fail** on fatal errors and stop the pipeline. An agent turn outside the Document step that changes the run worktree is one such error, as [Read-only agent turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) describes.
 
@@ -77,7 +76,7 @@ No step fixes a finding. The coding agent that wrote the change fixes it, commit
 You can't reorder steps. You *can*:
 
 - Swap the agent, or configure an ordered fallback list, globally or per-repo.
-- Set explicit `commands.lint`, `commands.format`, and an optional **targeted** `commands.test` (local intent validation only; not a full CI suite), with the [repository preparation settings](/no-mistakes/reference/repo-config/#commandsprepare) when the isolated worktree needs dependencies for configured commands or agent-only Test.
+- Set explicit `commands.lint_program`, `commands.lint`, `commands.format`, and an optional **targeted** `commands.test` (local intent validation only; not a full CI suite), with the [repository preparation settings](/no-mistakes/reference/repo-config/#commandsprepare) when the isolated worktree needs dependencies for configured commands or agent-only Test.
 - Store test evidence locally, upload GitHub.com/GHEC image/video attachments at PR time, and optionally publish an orphan evidence branch with `test.evidence`.
 - Ignore paths during review and documentation checks.
 - Disable or tune transcript-based intent extraction when intent is not supplied directly.

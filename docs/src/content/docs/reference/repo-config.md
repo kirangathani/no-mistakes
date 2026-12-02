@@ -8,7 +8,7 @@ Per-repo configuration lives in `.no-mistakes.yaml` at the root of your reposito
 :::caution[Security: gate-control fields are read from the default branch]
 `commands.*` and `gates[].command` execute arbitrary shell on the daemon host via `sh -c` / `cmd.exe /c`, and `agent` selects which process launches there (including ordered fallback lists, ACP aliases such as `cursor` and `devin`, and `acp:` targets) with the maintainer's credentials.
 To prevent a supply-chain attack where a contributor lands a hostile value on a gated branch, the daemon always reads **`commands` and `agent` from your default branch** (e.g. `origin/main`), never from the pushed SHA, and reads them at the exact commit a fresh fetch resolved (so a stale `origin/<default>` ref cannot serve a value the live default branch removed).
-The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `rebase.strategy`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
+The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
 `pr.base_branch` is trusted-default-branch-only as well, but unlike those fields it follows the same `allow_repo_commands: true` opt-in exception as `commands`/`agent` (see [`pr.base_branch`](#prbase_branch) below).
 If the default branch cannot be fetched and resolved to a readable commit, or its present `.no-mistakes.yaml` cannot be read and parsed, the run aborts before launching an agent.
 A readable default-branch tree with no `.no-mistakes.yaml` is valid and uses defaults.
@@ -25,7 +25,8 @@ agent: codex
 
 commands:
   prepare: "go mod download"
-  lint: "golangci-lint run ./..."
+  lint_program: "go build ./..."     # whole-program prong; runs first
+  lint: "golangci-lint run ./..."    # per-file prong; may name {files}
   # Targeted local validation only - not a full-repo CI-parity suite.
   test: "go test ./internal/cli -run '^TestDoctor' -count=1"
   format: "gofmt -w ."
@@ -75,11 +76,6 @@ pr:
 # Read only from the trusted default branch: each rerun is another workflow run.
 ci:
   rerun_transient: 0
-
-# How a base branch that moved under your branch is integrated.
-# Read only from the trusted default branch.
-rebase:
-  strategy: rebase # or: merge
 
 commit:
   fix_message: "chore(no-mistakes-{{.Step}}): {{.Summary}}"
@@ -200,7 +196,7 @@ Select the branch that newly created pull requests target.
 | Trust | Trusted default branch, unless `allow_repo_commands: true` is explicitly enabled there |
 
 Use this when the repository's integration branch differs from its forge default branch, for example `develop` instead of `main`.
-The configured branch is used for PR creation, and as the integration base for the rebase step.
+The configured branch is used for PR creation, and as the base the [base check](/no-mistakes/reference/pipeline-steps/#rebase) and Push dry-merge the branch against.
 When unset, no-mistakes preserves the existing behavior and targets `Repo.DefaultBranch`.
 
 PR lookup matches an existing PR by branch alone, never filtered by base, so a `pr.base_branch` change after a PR was opened updates that PR instead of opening a duplicate against the new base.
@@ -337,7 +333,7 @@ Optional dependency-preparation command for isolated run worktrees. Run via the 
 | Type | `string` |
 | Default | Empty (no preparation command) |
 
-When set, no-mistakes runs this command before the first configured `commands.test`, `commands.lint`, or `commands.format` command that the pipeline reaches. By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and [`test.prepare`](#testprepare) is false, `commands.prepare` alone does nothing. Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
+When set, no-mistakes runs this command before the first configured `commands.test`, `commands.lint_program`, `commands.lint`, or `commands.format` command that the pipeline reaches. By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and [`test.prepare`](#testprepare) is false, `commands.prepare` alone does nothing. Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
 
 Use this for deterministic dependency materialization such as `npm ci --prefer-offline`. The run worktree starts with tracked files only, so ignored dependency directories such as `node_modules` are otherwise absent. no-mistakes keeps ignored files produced by preparation, while removing its tracked, ordinary untracked, and nested-repository mutations before continuing. Earlier pending tracked and ordinary untracked pipeline changes are restored exactly, so preparation can run before a later configured command without admitting setup artifacts into a pipeline commit.
 
@@ -382,18 +378,35 @@ commands:
   test_related: 'npx vitest related --run $NO_MISTAKES_CHANGED_FILES'
 ```
 
-### commands.lint
+### commands.lint_program
 
-Explicit lint command. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+Whole-program lint command, the first of the [Lint step](/no-mistakes/reference/pipeline-steps/#lint)'s two prongs: a check that needs the whole program, such as a type check or a build. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (the Lint step is skipped) |
+| Default | Empty (no whole-program prong) |
 
-The Lint step runs this exact command and checks the exit code; it runs configured commands only, and no agent lints, formats, or fixes anything.
-A non-zero exit parks the step with a warning finding that carries the command output; the coding agent fixes the reported issues, commits, and re-attaches.
-When empty, the Lint step is skipped with the reason `no lint command configured (commands.lint); lint runs configured commands only`.
+It runs first, on all code. A non-zero exit fails the run and the per-file [`commands.lint`](#commandslint) does not run, because the coding agent's fix may touch files that prong would then have to check again. The [Document step](/no-mistakes/reference/pipeline-steps/#document) also re-runs it after renaming a function.
+
+### commands.lint
+
+Per-file lint command, the second of the [Lint step](/no-mistakes/reference/pipeline-steps/#lint)'s two prongs. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty (no per-file prong) |
+
+```yaml
+commands:
+  lint_program: "npx tsc --noEmit"
+  lint: "npx eslint {files}"
+```
+
+A literal `{files}` is replaced with the branch's changed files that still exist, each quoted as one shell word for the platform shell; with no such file the prong is skipped. Without `{files}` the command runs exactly as written. A non-zero exit parks the step with a warning finding that carries the command output; the coding agent fixes the reported issues, commits, and re-attaches. The [Document step](/no-mistakes/reference/pipeline-steps/#document) re-runs it on any code file its edits touch.
+
+The Lint step runs configured commands only, and no agent lints, formats, or fixes anything. When both `commands.lint_program` and `commands.lint` are empty, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint); lint runs configured commands only`.
 
 ### commands.format
 
@@ -547,7 +560,7 @@ A gate runs its command in the run worktree through the platform shell, `sh -c` 
 
 The delivery tail (`push`, `pr`, `ci`) cannot be anchored: a gate that ran after push would be validating a branch the world can already see. `intent` cannot be anchored either, because it establishes the acceptance criteria the later gates check against.
 
-Gates are inserted into the run's step sequence and never replace, reorder, or remove a core step. Two gates sharing an anchor run in the order they appear in the file. A gate shares its anchor's step order, so a restart that resets from the anchor resets the gate with it.
+Gates are inserted into the run's step sequence and never replace, reorder, or remove a core step. Two gates sharing an anchor run in the order they appear in the file, and a gate shares its anchor's step order.
 
 A run resolves this list once when it starts. Adding or removing a gate on the default branch therefore applies to later runs and never retargets a run already in flight. [Daemon crash recovery](/no-mistakes/concepts/daemon/#crash-recovery) owns how the recorded list is restored after a restart.
 
@@ -711,39 +724,14 @@ The key still parses so an existing `.no-mistakes.yaml` keeps loading. A file th
 
 ### rebase.strategy
 
-How the [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) integrates a base branch that moved under the gated branch.
+Retired. The [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) is a base check that never rebases or merges anything into the change, so there is no integration shape to choose.
 
 | | |
 |---|---|
-| Type | `string` (`rebase` or `merge`) |
-| Default | `rebase` |
-| Trust | Read only from the trusted default branch |
+| Type | `string` (parsed and ignored) |
+| Status | Retired tombstone; no effect |
 
-```yaml
-rebase:
-  strategy: merge
-```
-
-**Opting in.** Commit that block to your **default branch** (the same copy the daemon reads `commands` and `agent` from). It takes effect on the next run of every branch in the repository; a branch cannot opt itself in or out. The default stays `rebase` for every repository that does not ask, so upgrading no-mistakes never changes the shape of history under you.
-
-- **`rebase` (default)** replays the branch's commits on top of the new base. This is the historical behavior and is unchanged.
-- **`merge`** integrates the base with a `git merge --no-ff` commit whose **first parent** is the head the pipeline reviewed.
-
-The two differ in what survives the integration:
-
-| | `rebase` (default) | `merge` |
-|---|---|---|
-| The reviewed head after integration | rewritten; no longer exists on the branch | still on the branch, as the first parent |
-| Publication | force-push; an open PR's head is rewritten | fast-forward; the PR's head is appended to |
-| Cost | none | one merge commit per integration |
-
-**Conflicts.** Under either strategy no agent resolves a conflict. The step aborts the rebase or merge and parks with one `ask-user` warning per conflicted file; the coding agent merges the target into its branch, resolves the conflict, commits, and re-attaches.
-
-**Attestation.** A review attestation that binds to an exact commit SHA survives a merge, because the attested commit stays in the branch's history. A rebase rewrites every branch SHA, so the attested commit no longer exists on the branch.
-
-**The cost is a merge commit per integration.** On a squash-merged default branch (one commit per PR) those commits collapse at landing and never reach it. On a merge-committed one they do, so the history is a graph rather than a line.
-
-This value is read only from the trusted default-branch copy of this file, regardless of [`allow_repo_commands`](#allow_repo_commands). It decides whether integrating a moved base rewrites the branch or leaves a merge commit behind, so a pushed branch must not be able to change it in either direction. A value set here wins over the operator's own [`rebase.strategy`](/no-mistakes/reference/global-config/#rebasestrategy).
+The key still parses, with any value, so an existing `.no-mistakes.yaml` keeps loading. A file that sets it logs `rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect` when it is loaded. Remove the block.
 
 ### commit.fix_message
 
@@ -756,7 +744,7 @@ Override the commit subject template for the Document step's commits in this rep
 
 The value follows the [global `commit.fix_message` template syntax and validation rules](/no-mistakes/reference/global-config/#commitfix_message).
 That includes the 1,024-byte template limit, 16-placeholder limit, 4,096-byte summary and rendered-subject limits, and rejection of bidi and invisible Unicode format characters.
-Only the Document step's commits use it; no other step's agent may commit. It does not apply to commits created by the Rebase or Push steps.
+Only the Document step's commits use it; no other step's agent may commit. It does not apply to the Push step's commit of leftover changes.
 
 This non-executing field is read from the pushed branch, so a branch can adopt its own commit-subject convention without enabling `allow_repo_commands`.
 To apply a machine-local convention without adding it to the repository, see global [`repository_overrides`](/no-mistakes/reference/global-config/#repository_overrides).

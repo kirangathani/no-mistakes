@@ -39,6 +39,22 @@ func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
           reason: ""
       verdict: go
       artifacts: []
+  - match: "You are validating a code change by driving the product itself. Derive the scenarios this change must satisfy, then run each one against the real running product.\n\nContext:\n- branch: analyzer-review-null-findings"
+    text: "tests passed"
+    structured:
+      findings: []
+      summary: "targeted test passed"
+      tested:
+        - "fakeagent: targeted test"
+      testing_summary: "targeted validation passed"
+      scenarios:
+        - name: "fakeagent: simulated end-to-end scenario"
+          result: pass
+          live: true
+          evidence: "fakeagent: simulated test run"
+          reason: ""
+      verdict: go
+      artifacts: []
   - match: "branch: analyzer-review-null-findings"
     text: "review unavailable"
     structured_raw: '{"findings":null,"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}'

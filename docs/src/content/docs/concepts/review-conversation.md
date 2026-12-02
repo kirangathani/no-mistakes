@@ -504,6 +504,6 @@ questions so a length bound cannot be what drops it.
 
 - A full review pass completes before any question blocks anything. The
   reviewer does not stop at its first question.
-- Test runs after review, document and lint as today.
+- The [step order](/no-mistakes/concepts/pipeline/) is unchanged.
 - Attestation semantics, the tests-kept gate and the checks-green gate are
   untouched.

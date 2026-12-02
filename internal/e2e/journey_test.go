@@ -29,8 +29,8 @@ import (
 //     hook installation)
 //   - `git push no-mistakes <branch>` (real git transport, hook fires,
 //     daemon receives push notification)
-//   - the eight pipeline steps in sequence (rebase, review, test,
-//     document, lint, push, pr, ci)
+//   - the pipeline steps in sequence (intent, rebase, lint, test,
+//     review, document, push, pr, ci)
 //   - real subprocess invocations of the agent binary, parsed by
 //     no-mistakes' real agent package
 //   - SQLite persistence and IPC retrieval of run state
@@ -104,7 +104,7 @@ func TestAXIControlByteFailureGateRemainsReadable(t *testing.T) {
 	if !bytes.Contains(rawLog, []byte("bad\x1fvalue")) {
 		t.Fatal("durable Test log should preserve the raw control byte")
 	}
-	for _, stepName := range []types.StepName{types.StepDocument, types.StepLint, types.StepPush} {
+	for _, stepName := range []types.StepName{types.StepReview, types.StepDocument, types.StepPush} {
 		step, ok := findStep(run.Steps, stepName)
 		if !ok || step.Status != types.StepStatusPending {
 			t.Fatalf("%s should remain pending at the readable Test gate, got %+v", stepName, step)
@@ -306,6 +306,7 @@ func runHappyPath(t *testing.T, agentName string) {
 		assertDocumentLegacyFindingRun(t, h)
 		assertDocumentMissingSummaryRun(t, h)
 		assertDocumentAgentErrorRun(t, h)
+		assertDocumentCodeEditRefusedRun(t, h)
 		assertReviewAgentErrorRun(t, h)
 		assertReviewExistingBranchUsesMergeBaseScope(t, h)
 		assertExplicitAttachUsesRepoWideActiveRun(t, h)
@@ -442,10 +443,18 @@ func cleanReviewScenario(t *testing.T) string {
       risk_level: medium
       risk_rationale: "warning requires human review"
       risk_scope: source-or-external
+  - match: "report only what you could not resolve.\n\nContext:\n- branch: document-code-edit"
+    text: "agent changed code"
+    edits:
+      - path: "document-code-edit.go"
+        new: "package main\n\nfunc main() {}\n"
+    structured:
+      findings: []
+      summary: "added a code file"
   - match: "report only what you could not resolve.\n\nContext:\n- branch: agent-edits"
     text: "agent edited a file"
     edits:
-      - path: "agent-edit.txt"
+      - path: "agent-edit.md"
         new: "agent edited\n"
     structured:
       findings: []
@@ -1165,12 +1174,12 @@ func assertAgentEditCommitRun(t *testing.T, h *Harness) {
 	if strings.TrimSpace(string(message)) != "no-mistakes: commit formatter output" {
 		t.Fatalf("agent-edits upstream commit message = %q", strings.TrimSpace(string(message)))
 	}
-	contents, err := h.runGit(ctx, h.UpstreamDir, "show", "refs/heads/agent-edits:agent-edit.txt")
+	contents, err := h.runGit(ctx, h.UpstreamDir, "show", "refs/heads/agent-edits:agent-edit.md")
 	if err != nil {
 		t.Fatalf("read committed agent edit from upstream: %v\n%s", err, contents)
 	}
 	if string(contents) != "agent edited\n" {
-		t.Fatalf("agent-edit.txt contents = %q", string(contents))
+		t.Fatalf("agent-edit.md contents = %q", string(contents))
 	}
 	formatted, err := h.runGit(ctx, h.UpstreamDir, "show", "refs/heads/agent-edits:formatted-by-push.txt")
 	if err != nil {
@@ -1232,19 +1241,14 @@ func assertNonEmptyDiffAfterRebaseRun(t *testing.T, h *Harness) {
 	if run.Status != types.RunCompleted {
 		t.Fatalf("non-empty-after-rebase run did not complete: status=%s error=%v", run.Status, deref(run.Error))
 	}
-	if run.HeadSHA == branchHead {
-		t.Fatalf("expected rebase to rewrite head SHA, still %s", run.HeadSHA)
+	// The base check integrates nothing: the moved base merges cleanly, so the
+	// submitted head is validated and published as it is.
+	if run.HeadSHA != branchHead {
+		t.Fatalf("base check rewrote the head to %s, want the submitted %s", run.HeadSHA, branchHead)
 	}
-	mergeBase, err := h.runGit(ctx, h.UpstreamDir, "merge-base", "refs/heads/non-empty-after-rebase", "refs/heads/main")
-	if err != nil {
-		t.Fatalf("resolve non-empty-after-rebase merge-base: %v\n%s", err, mergeBase)
-	}
-	mainSHA, err := h.runGit(ctx, h.UpstreamDir, "rev-parse", "refs/heads/main")
-	if err != nil {
-		t.Fatalf("resolve upstream main SHA: %v\n%s", err, mainSHA)
-	}
-	if strings.TrimSpace(string(mergeBase)) != strings.TrimSpace(string(mainSHA)) {
-		t.Fatalf("non-empty-after-rebase merge-base = %s, want upstream main %s", strings.TrimSpace(string(mergeBase)), strings.TrimSpace(string(mainSHA)))
+	assertPushedHead(t, run.HeadSHA, h.UpstreamBranchSHA("non-empty-after-rebase"))
+	if _, err := h.runGit(context.Background(), h.UpstreamDir, "merge-base", "--is-ancestor", "refs/heads/main", "refs/heads/non-empty-after-rebase"); err == nil {
+		t.Fatal("the moved base was integrated into non-empty-after-rebase")
 	}
 	for _, stepName := range []types.StepName{types.StepRebase, types.StepReview, types.StepTest, types.StepDocument, types.StepPush} {
 		step, ok := findStep(run.Steps, stepName)
@@ -1302,34 +1306,26 @@ func assertRebaseConflictRun(t *testing.T, h *Harness) {
 		t.Fatalf("checkout rebase-conflict before gate push: %v\n%s", err, out)
 	}
 	h.PushToGate("rebase-conflict")
-	run := waitForStepStatus(t, h, "rebase-conflict", types.StepRebase, types.StepStatusAwaitingApproval, 60*time.Second)
+	// The base check's dry merge conflicts with origin/main: the run fails
+	// naming the file, merges nothing, and asks no agent to resolve it.
+	run := h.WaitForRun("rebase-conflict", 60*time.Second)
+	if run.Status != types.RunFailed {
+		t.Fatalf("rebase-conflict run status = %s, want failed", run.Status)
+	}
 	rebaseStep, ok := findStep(run.Steps, types.StepRebase)
-	if !ok {
-		t.Fatal("expected rebase step in rebase-conflict run")
+	if !ok || rebaseStep.Status != types.StepStatusFailed {
+		t.Fatalf("expected the base check to fail the rebase-conflict run, got %+v", rebaseStep)
 	}
-	if rebaseStep.FindingsJSON == nil {
-		t.Fatal("expected rebase conflict to record findings JSON")
-	}
-	findings, err := types.ParseFindingsJSON(*rebaseStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse rebase conflict findings: %v", err)
-	}
-	if len(findings.Items) == 0 || findings.Items[0].Severity != "warning" {
-		t.Fatalf("expected warning finding for rebase conflict, got %+v", findings.Items)
-	}
-	if findings.Items[0].File != "rebase-conflict.txt" {
-		t.Fatalf("rebase conflict finding file = %q, want rebase-conflict.txt", findings.Items[0].File)
-	}
-	if !strings.Contains(findings.Items[0].Description, "origin/main") {
-		t.Fatalf("expected rebase conflict finding to mention origin/main, got %q", findings.Items[0].Description)
+	for _, want := range []string{"merge conflict with origin/main", "rebase-conflict.txt"} {
+		if !strings.Contains(deref(rebaseStep.Error), want) {
+			t.Fatalf("base check error = %q, want it to contain %q", deref(rebaseStep.Error), want)
+		}
 	}
 	if sawPromptContaining(h.AgentInvocations(), "branch: rebase-conflict") {
 		t.Fatal("rebase conflict detection should not call the agent")
 	}
-	h.Respond(run.ID, types.StepRebase, types.ActionAbort)
-	completed := h.WaitForRun("rebase-conflict", 60*time.Second)
-	if completed.Status != types.RunFailed {
-		t.Fatalf("rebase-conflict run status after abort = %s, want failed", completed.Status)
+	if _, err := h.runGit(context.Background(), h.UpstreamDir, "rev-parse", "--verify", "refs/heads/rebase-conflict"); err == nil {
+		t.Fatal("a run that failed the base check published rebase-conflict")
 	}
 }
 
@@ -1544,32 +1540,45 @@ func assertDocumentLegacyFindingRun(t *testing.T, h *Harness) {
 	t.Helper()
 	h.CommitChange("document-legacy-finding", "document-legacy-finding.txt", "document legacy finding\n", "add document legacy finding")
 	h.PushToGate("document-legacy-finding")
-	run := waitForStepStatus(t, h, "document-legacy-finding", types.StepDocument, types.StepStatusAwaitingApproval, 60*time.Second)
-	documentStep, ok := findStep(run.Steps, types.StepDocument)
-	if !ok {
-		t.Fatal("expected document step in document-legacy-finding run")
-	}
-	if documentStep.FindingsJSON == nil {
-		t.Fatal("expected document legacy finding to record findings JSON")
-	}
-	findings, err := types.ParseFindingsJSON(*documentStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse document legacy finding: %v", err)
-	}
+	findings := assertDocumentNotesRun(t, h, "document-legacy-finding")
 	if findings.Summary != "README needs updating" {
 		t.Fatalf("document legacy finding summary = %q, want README needs updating", findings.Summary)
 	}
 	if len(findings.Items) != 1 {
-		t.Fatalf("expected one legacy documentation finding, got %+v", findings.Items)
+		t.Fatalf("expected one legacy documentation note, got %+v", findings.Items)
 	}
-	if findings.Items[0].Action != types.ActionAutoFix {
-		t.Fatalf("expected legacy documentation finding to normalize to auto-fix, got action %q", findings.Items[0].Action)
+}
+
+// assertDocumentNotesRun waits for a run whose Document agent reported items
+// it could not resolve. Docs never parks: each item is recorded as an info
+// no-op note and the run completes through Push.
+func assertDocumentNotesRun(t *testing.T, h *Harness, branch string) types.Findings {
+	t.Helper()
+	run := h.WaitForRun(branch, 60*time.Second)
+	if run.Status != types.RunCompleted {
+		t.Fatalf("%s run status = %s, want completed because Docs never parks (error=%v)", branch, run.Status, deref(run.Error))
 	}
-	h.Respond(run.ID, types.StepDocument, types.ActionAbort)
-	completed := h.WaitForRun("document-legacy-finding", 60*time.Second)
-	if completed.Status != types.RunFailed {
-		t.Fatalf("document-legacy-finding run status after abort = %s, want failed", completed.Status)
+	documentStep, ok := findStep(run.Steps, types.StepDocument)
+	if !ok {
+		t.Fatalf("expected document step in %s run", branch)
 	}
+	if documentStep.Status != types.StepStatusCompleted {
+		t.Fatalf("%s document step status = %s, want completed", branch, documentStep.Status)
+	}
+	if documentStep.FindingsJSON == nil {
+		t.Fatalf("expected %s document step to record its notes", branch)
+	}
+	findings, err := types.ParseFindingsJSON(*documentStep.FindingsJSON)
+	if err != nil {
+		t.Fatalf("parse %s document notes: %v", branch, err)
+	}
+	for _, item := range findings.Items {
+		if item.Severity != types.FindingSeverityInfo || item.Action != types.ActionNoOp {
+			t.Fatalf("%s document note = severity %q action %q, want info no-op", branch, item.Severity, item.Action)
+		}
+	}
+	assertPushedHead(t, run.HeadSHA, h.UpstreamBranchSHA(branch))
+	return findings
 }
 
 func assertDocumentMissingSummaryRun(t *testing.T, h *Harness) {
@@ -1609,6 +1618,31 @@ func assertDocumentAgentErrorRun(t *testing.T, h *Harness) {
 	}
 	if documentStep.Error == nil || !strings.Contains(*documentStep.Error, "agent document") {
 		t.Fatalf("expected document step error to mention agent document, got %q", deref(documentStep.Error))
+	}
+}
+
+// assertDocumentCodeEditRefusedRun drives a Document agent that adds a code
+// file. Document may add only documentation files, so the mechanical check
+// fails Docs before anything is committed and nothing is published.
+func assertDocumentCodeEditRefusedRun(t *testing.T, h *Harness) {
+	t.Helper()
+	h.CommitChange("document-code-edit", "document-code-edit.txt", "document code edit\n", "add document code edit")
+	h.PushToGate("document-code-edit")
+	run := h.WaitForRun("document-code-edit", 60*time.Second)
+	if run.Status != types.RunFailed {
+		t.Fatalf("document-code-edit run status = %s, want failed", run.Status)
+	}
+	documentStep, ok := findStep(run.Steps, types.StepDocument)
+	if !ok || documentStep.Status != types.StepStatusFailed {
+		t.Fatalf("expected the document step to fail on a code edit, got %+v", documentStep)
+	}
+	for _, want := range []string{"docs edits may not change code", "document-code-edit.go", "only documentation files may be added"} {
+		if !strings.Contains(deref(documentStep.Error), want) {
+			t.Fatalf("document step error = %q, want it to contain %q", deref(documentStep.Error), want)
+		}
+	}
+	if _, err := h.runGit(context.Background(), h.UpstreamDir, "rev-parse", "--verify", "refs/heads/document-code-edit"); err == nil {
+		t.Fatal("document-code-edit was published although its Document agent changed code")
 	}
 }
 
@@ -1728,38 +1762,12 @@ func assertDocumentWarningRun(t *testing.T, h *Harness) {
 	t.Helper()
 	h.CommitChange("document-warning", "document-warning.txt", "document warning\n", "add document warning")
 	h.PushToGate("document-warning")
-	run := waitForStepStatus(t, h, "document-warning", types.StepDocument, types.StepStatusAwaitingApproval, 60*time.Second)
-	documentStep, ok := findStep(run.Steps, types.StepDocument)
-	if !ok {
-		t.Fatal("expected document step in document-warning run")
-	}
-	if documentStep.FindingsJSON == nil {
-		t.Fatal("expected document warning to record findings JSON")
-	}
-	findings, err := types.ParseFindingsJSON(*documentStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse document warning findings: %v", err)
-	}
+	findings := assertDocumentNotesRun(t, h, "document-warning")
 	if findings.Summary != "README needs updating" {
 		t.Fatalf("document warning summary = %q, want README needs updating", findings.Summary)
 	}
-	if len(findings.Items) != 1 {
-		t.Fatalf("expected one documentation warning finding, got %+v", findings.Items)
-	}
-	item := findings.Items[0]
-	if item.Severity != "warning" {
-		t.Fatalf("expected documentation finding severity warning, got %q", item.Severity)
-	}
-	if item.Description != "README missing new CLI flag" {
-		t.Fatalf("document warning description = %q, want README missing new CLI flag", item.Description)
-	}
-	if item.Action != types.ActionAutoFix {
-		t.Fatalf("expected document warning to stay auto-fixable, got action %q", item.Action)
-	}
-	h.Respond(run.ID, types.StepDocument, types.ActionAbort)
-	completed := h.WaitForRun("document-warning", 60*time.Second)
-	if completed.Status != types.RunFailed {
-		t.Fatalf("document-warning run status after abort = %s, want failed", completed.Status)
+	if len(findings.Items) != 1 || findings.Items[0].Description != "README missing new CLI flag" {
+		t.Fatalf("expected the one documentation note, got %+v", findings.Items)
 	}
 }
 
@@ -1767,28 +1775,9 @@ func assertDocumentInfoRun(t *testing.T, h *Harness) {
 	t.Helper()
 	h.CommitChange("document-info", "document-info.txt", "document info\n", "add document info")
 	h.PushToGate("document-info")
-	run := waitForStepStatus(t, h, "document-info", types.StepDocument, types.StepStatusAwaitingApproval, 60*time.Second)
-	documentStep, ok := findStep(run.Steps, types.StepDocument)
-	if !ok {
-		t.Fatal("expected document step in document-info run")
-	}
-	if documentStep.FindingsJSON == nil {
-		t.Fatal("expected document info finding to record findings JSON")
-	}
-	findings, err := types.ParseFindingsJSON(*documentStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse document info findings: %v", err)
-	}
-	if len(findings.Items) != 1 || findings.Items[0].Severity != "info" {
-		t.Fatalf("expected one info documentation finding, got %+v", findings.Items)
-	}
-	if findings.Items[0].Action != types.ActionAutoFix {
-		t.Fatalf("expected info documentation finding to stay auto-fixable, got action %q", findings.Items[0].Action)
-	}
-	h.Respond(run.ID, types.StepDocument, types.ActionAbort)
-	completed := h.WaitForRun("document-info", 60*time.Second)
-	if completed.Status != types.RunFailed {
-		t.Fatalf("document-info run status after abort = %s, want failed", completed.Status)
+	findings := assertDocumentNotesRun(t, h, "document-info")
+	if len(findings.Items) != 1 {
+		t.Fatalf("expected one info documentation note, got %+v", findings.Items)
 	}
 }
 
@@ -1892,12 +1881,12 @@ func assertReviewWarningRun(t *testing.T, h *Harness) {
 	if completedReviewStep.Status != types.StepStatusFailed {
 		t.Fatalf("expected review step to fail after abort, got %s", completedReviewStep.Status)
 	}
-	testStep, ok := findStep(completed.Steps, types.StepTest)
+	documentStep, ok := findStep(completed.Steps, types.StepDocument)
 	if !ok {
-		t.Fatal("expected pending test step in review-warning run")
+		t.Fatal("expected pending document step in review-warning run")
 	}
-	if testStep.Status != types.StepStatusPending {
-		t.Fatalf("expected test step to remain pending after review abort, got %s", testStep.Status)
+	if documentStep.Status != types.StepStatusPending {
+		t.Fatalf("expected document step to remain pending after review abort, got %s", documentStep.Status)
 	}
 }
 
@@ -2202,34 +2191,8 @@ func assertFailingLintCommandRun(t *testing.T, h *Harness) {
 	h.CommitChange("failing-lint-command", ".no-mistakes.yaml", config, "configure failing lint command")
 	h.PushToGate("failing-lint-command")
 	run := waitForStepStatus(t, h, "failing-lint-command", types.StepLint, types.StepStatusAwaitingApproval, 60*time.Second)
-
-	// This branch changes only .no-mistakes.yaml, so it is also the
-	// journey's live check on the other side of the diff-class gate: the
-	// evidence turn has no product surface to drive, and the automatic
-	// no-surface it records must complete rather than park - otherwise a
-	// config-only or docs-only run would stop for a human.
-	gatedTestStep, ok := findStep(run.Steps, types.StepTest)
-	if !ok {
-		t.Fatal("expected test step in failing lint command run")
-	}
-	if gatedTestStep.Status != types.StepStatusCompleted {
-		t.Fatalf("expected the gated test step to complete without parking, got %s", gatedTestStep.Status)
-	}
-	if gatedTestStep.FindingsJSON == nil {
-		t.Fatal("expected the gated test step to record findings JSON")
-	}
-	gatedFindings, err := types.ParseFindingsJSON(*gatedTestStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse gated test findings: %v", err)
-	}
-	if gatedFindings.Verdict != types.TestVerdictNoSurface {
-		t.Fatalf("expected a no-surface verdict for a config-only diff, got %q", gatedFindings.Verdict)
-	}
-	if gatedFindings.EvidenceSource != types.TestEvidenceSourceNoProductChange {
-		t.Fatalf("expected evidence source %q, got %q", types.TestEvidenceSourceNoProductChange, gatedFindings.EvidenceSource)
-	}
-	if len(gatedFindings.Scenarios) != 0 {
-		t.Fatalf("expected no scenarios when the evidence turn is skipped, got %+v", gatedFindings.Scenarios)
+	if testStep, ok := findStep(run.Steps, types.StepTest); !ok || testStep.Status != types.StepStatusPending {
+		t.Fatalf("expected test to remain pending at the lint gate (lint runs first), got %+v", testStep)
 	}
 
 	lintStep, ok := findStep(run.Steps, types.StepLint)
@@ -2270,6 +2233,35 @@ func assertFailingLintCommandRun(t *testing.T, h *Harness) {
 	}
 	if pushStep.Status != types.StepStatusCompleted {
 		t.Fatalf("expected push to continue after skipped lint step, got %s", pushStep.Status)
+	}
+
+	// This branch changes only .no-mistakes.yaml, so it is also the
+	// journey's live check on the other side of the diff-class gate: the
+	// evidence turn has no product surface to drive, and the automatic
+	// no-surface it records must complete rather than park - otherwise a
+	// config-only or docs-only run would stop for a human.
+	gatedTestStep, ok := findStep(completed.Steps, types.StepTest)
+	if !ok {
+		t.Fatal("expected test step in failing lint command run")
+	}
+	if gatedTestStep.Status != types.StepStatusCompleted {
+		t.Fatalf("expected the gated test step to complete without parking, got %s", gatedTestStep.Status)
+	}
+	if gatedTestStep.FindingsJSON == nil {
+		t.Fatal("expected the gated test step to record findings JSON")
+	}
+	gatedFindings, err := types.ParseFindingsJSON(*gatedTestStep.FindingsJSON)
+	if err != nil {
+		t.Fatalf("parse gated test findings: %v", err)
+	}
+	if gatedFindings.Verdict != types.TestVerdictNoSurface {
+		t.Fatalf("expected a no-surface verdict for a config-only diff, got %q", gatedFindings.Verdict)
+	}
+	if gatedFindings.EvidenceSource != types.TestEvidenceSourceNoProductChange {
+		t.Fatalf("expected evidence source %q, got %q", types.TestEvidenceSourceNoProductChange, gatedFindings.EvidenceSource)
+	}
+	if len(gatedFindings.Scenarios) != 0 {
+		t.Fatalf("expected no scenarios when the evidence turn is skipped, got %+v", gatedFindings.Scenarios)
 	}
 }
 
@@ -2698,7 +2690,7 @@ func assertPushedHead(t *testing.T, runHeadSHA, upstreamHeadSHA string) {
 
 func assertPipelineStepsInOrder(t *testing.T, steps []ipc.StepResultInfo) {
 	t.Helper()
-	expected := []types.StepName{types.StepIntent, types.StepRebase, types.StepReview, types.StepTest, types.StepDocument, types.StepLint, types.StepPush, types.StepPR, types.StepCI}
+	expected := []types.StepName{types.StepIntent, types.StepRebase, types.StepLint, types.StepTest, types.StepReview, types.StepDocument, types.StepPush, types.StepPR, types.StepCI}
 	if len(steps) != len(expected) {
 		t.Fatalf("pipeline recorded %d steps, want %d", len(steps), len(expected))
 	}
@@ -2757,7 +2749,7 @@ func assertReviewPrompt(t *testing.T, h *Harness, run *ipc.RunInfo, invs []Invoc
 		"ignore patterns: *.generated.go, vendor/**",
 		"Do a full review pass before returning.",
 		"Do not stop after the first valid finding.",
-		"Do NOT run tests during review.",
+		"Do NOT run tests or linters during review.",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("expected review prompt to contain %q, got:\n%s", want, prompt)

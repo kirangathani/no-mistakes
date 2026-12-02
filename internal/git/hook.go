@@ -48,7 +48,10 @@ case "$GATE_DIR" in
     GATE_DIR=$(cd "$HOOK_DIR/.." 2>/dev/null && (/bin/pwd -P 2>/dev/null || pwd -P) || :)
     ;;
 esac
-out=$(NM_HOOK_HELPER=1 "$NM_BIN" daemon admit-push --gate "$GATE_DIR" 2>&1)
+# The ref updates go to admit-push (which refuses a push over a run's
+# unpublished pipeline commits) and then, unchanged, to any user hook.
+NM_UPDATES=$(cat)
+out=$(printf '%s\n' "$NM_UPDATES" | NM_HOOK_HELPER=1 "$NM_BIN" daemon admit-push --gate "$GATE_DIR" 2>&1)
 status=$?
 if [ $status -ne 0 ]; then
   printf 'no-mistakes: gate push refused before ref mutation:\n%s\n' "$out" >&2
@@ -56,7 +59,8 @@ if [ $status -ne 0 ]; then
 fi
 USER_HOOK="$GATE_DIR/hooks/` + preservedPreReceiveHook + `"
 if [ -x "$USER_HOOK" ]; then
-  exec "$USER_HOOK"
+  printf '%s\n' "$NM_UPDATES" | "$USER_HOOK"
+  exit $?
 fi
 exit 0
 `

@@ -261,6 +261,16 @@ type GateContextParams struct {
 // ancestry is allowed to mutate a managed gate ref.
 type AdmitPushParams struct {
 	Gate string `json:"gate"`
+	// Updates are the ref updates the pre-receive hook was handed. A branch
+	// whose active run holds unpublished pipeline commits refuses them.
+	Updates []PushRefUpdate `json:"updates,omitempty"`
+}
+
+// PushRefUpdate is one "<old> <new> <ref>" line a pre-receive hook reads.
+type PushRefUpdate struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+	Ref string `json:"ref"`
 }
 
 // HealthParams has no fields but exists for consistency.

@@ -32,7 +32,7 @@ const documentPlacementPolicy = `Documentation placement policy (fail-safe defau
 - README.md owns the user-facing product introduction and common usage.
 - CONTRIBUTING.md owns contribution mechanics, not product or architecture inventories.
 - Code comments own non-obvious local intent, safety invariants, and external constraints - never prose that merely restates code.
-- Comment, test-name, and descriptive-string WORDING in code and workflow files is documentation and belongs to this pass: a comment, test name, log line, or summary string that overstates, understates, or no longer describes what the code does is corrected here. A comment whose claim is FALSE in a way that misleads a caller is a defect the review step reports as a finding, not wording.
+- Comment WORDING in code is documentation and belongs to this pass: a comment that overstates, understates, or no longer describes what the code does is corrected here. String literals (log lines, messages, test-case names) are code, never documentation, and are not yours to edit.
 - Deep reference docs own detailed conditional material; link to them instead of copying them into always-loaded guidance.
 - Generated or schema-backed facts must be generated from their authoritative source and checked for drift, never hand-copied.`
 
@@ -71,6 +71,17 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 	}
 
 	sctx.Log("updating documentation...")
+	// The agent's own edits are the difference between the worktree before
+	// and after its turn, so files earlier commands left behind are never
+	// attributed to it, verified as its edits, or committed by this step.
+	startHead, err := git.HeadSHA(ctx, sctx.WorkDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve head before document: %w", err)
+	}
+	treeBefore, err := pipeline.WorktreeTree(ctx, sctx.WorkDir)
+	if err != nil {
+		return nil, fmt.Errorf("record worktree before document: %w", err)
+	}
 	result, err := sctx.RunAgentContext(ctx, agent.RunOpts{
 		Prompt:     s.buildPrompt(sctx, baseSHA, ignorePatterns),
 		CWD:        sctx.WorkDir,
@@ -82,11 +93,20 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 		return nil, fmt.Errorf("agent document: %w", err)
 	}
 
-	// Commit whatever the agent edited, regardless of how trustworthy its
-	// structured output turns out to be.
-	commitSummary := extractDocumentSummary(result.Output, "")
-	committed, err := commitAgentFixesWithResult(sctx, s.Name(), commitSummary, "update documentation")
+	// Every edit must stay inside the Document step's remit (docs, comments,
+	// function and test-file names), checked mechanically before anything is
+	// committed; a rename, or any code file touched, re-runs the repository's
+	// checks here so a failure fails Docs and never an earlier step.
+	edits, err := verifyDocumentEdits(sctx, startHead, treeBefore)
 	if err != nil {
+		return nil, err
+	}
+	commitSummary := extractDocumentSummary(result.Output, "")
+	committed, err := commitStagedEdits(sctx, s.Name(), commitSummary, "update documentation")
+	if err != nil {
+		return nil, err
+	}
+	if err := runDocumentChecks(sctx, edits); err != nil {
 		return nil, err
 	}
 
@@ -101,16 +121,20 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 		return nil, fmt.Errorf("validate document analyzer findings: %w", err)
 	}
 
+	// Docs never parks and never sends anything back (R15): what it could not
+	// resolve is recorded as information for the PR, never as work.
 	docFindings := findings
-	needsApproval := len(docFindings.Items) > 0
+	for i := range docFindings.Items {
+		docFindings.Items[i].Severity = types.FindingSeverityInfo
+		docFindings.Items[i].Action = types.ActionNoOp
+	}
 	findingsJSON, _ := json.Marshal(docFindings)
 
-	sctx.Log(fmt.Sprintf("document findings: %d unresolved items", len(docFindings.Items)))
+	sctx.Log(fmt.Sprintf("document notes: %d unresolved items", len(docFindings.Items)))
 
 	return &pipeline.StepOutcome{
-		NeedsApproval: needsApproval,
-		Findings:      string(findingsJSON),
-		FixSummary:    fixResultSummary(committed),
+		Findings:   string(findingsJSON),
+		FixSummary: fixResultSummary(committed),
 	}, nil
 }
 
@@ -119,7 +143,8 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 func (s *DocumentStep) buildPrompt(sctx *pipeline.StepContext, baseSHA, ignorePatterns string) string {
 	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + userIntentPromptSection(sctx)
 	intro := "Keep the project documentation accurate for this change."
-	editRule := "- Only edit documentation files, doc comments, code or workflow comments, test names, and descriptive log or summary strings. Do not change executable behavior or test assertions."
+	editRule := `- You may edit ONLY: documentation files (.md, .mdx, .markdown, .txt, .rst, .adoc); comments in Go, JavaScript, and TypeScript files; the name of a function, carried through every caller consistently; and the name of a test file (a pure move). Every other edit - any other code token, any string literal, any other file type, adding or deleting a code file - is refused mechanically and fails this step.
+- Your remit is documentation, comments, and those names only. Judge nothing about the code or the change's intent: review already settled both. Never report on, block for, or send back anything else.`
 
 	prompt := fmt.Sprintf(
 		`%s Analyze what the change made stale, fix each stale fact in its one authoritative location, and report only what you could not resolve.

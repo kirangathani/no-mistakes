@@ -83,7 +83,13 @@ func TestDocumentStep_AgentManaged_NormalizesMultilineCommitSummary(t *testing.T
 
 func TestDocumentStep_AgentManaged_AllowsDocCommentEdits(t *testing.T) {
 	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
+	dir, baseSHA, _ := setupGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\n// documentedThing does a thing.\nfunc documentedThing() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "main.go")
+	gitCmd(t, dir, "commit", "-m", "add documentedThing")
+	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	ag := &mockAgent{
@@ -111,7 +117,8 @@ func TestDocumentStep_AgentManaged_AllowsDocCommentEdits(t *testing.T) {
 	}
 }
 
-func TestDocumentStep_AgentManaged_UnresolvedFindingsNeedApproval(t *testing.T) {
+// R15/NM-E6: Docs never parks; what it could not resolve is information.
+func TestDocumentStep_AgentManaged_UnresolvedFindingsAreInformationOnly(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -128,8 +135,8 @@ func TestDocumentStep_AgentManaged_UnresolvedFindingsNeedApproval(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !outcome.NeedsApproval {
-		t.Error("expected approval for unresolved documentation findings")
+	if outcome.NeedsApproval {
+		t.Error("Docs parked on an unresolved documentation finding")
 	}
 	if outcome.FixSummary != NoChangesAppliedSummary {
 		t.Fatalf("fix summary = %q, want %q", outcome.FixSummary, NoChangesAppliedSummary)

@@ -51,13 +51,13 @@ Shows the branch name and run status in the header, followed by each step:
   │
   ✓ Rebase            320ms
   │
+  ✓ Lint              2.1s
+  │
+  ✓ Test              48.0s
+  │
   ⏸ Review     - awaiting approval
   │
-  ○ Test
-  │
   ○ Document
-  │
-  ○ Lint
   │
   ○ Push
   │

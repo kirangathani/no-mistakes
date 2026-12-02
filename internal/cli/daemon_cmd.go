@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -66,8 +67,10 @@ func newDaemonAdmitPushCmd() *cobra.Command {
 				return fmt.Errorf("connect to daemon: %w", err)
 			}
 			defer client.Close()
+			// The pre-receive hook pipes its "<old> <new> <ref>" lines here.
+			updates := readPushRefUpdates(cmd.InOrStdin())
 			var result ipc.AdmitPushResult
-			if err := client.Call(ipc.MethodAdmitPush, &ipc.AdmitPushParams{Gate: gatePath}, &result); err != nil {
+			if err := client.Call(ipc.MethodAdmitPush, &ipc.AdmitPushParams{Gate: gatePath, Updates: updates}, &result); err != nil {
 				return err
 			}
 			if !result.Context.Nested {
@@ -643,4 +646,20 @@ func newDaemonRunCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&root, "root", "", "override no-mistakes data directory")
 	return cmd
+}
+
+// readPushRefUpdates parses a pre-receive hook's stdin. A malformed line is
+// skipped: the ref updates only feed the unpublished-commit refusal, and the
+// nested-run refusal never depended on them.
+func readPushRefUpdates(r io.Reader) []ipc.PushRefUpdate {
+	var updates []ipc.PushRefUpdate
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 3 {
+			continue
+		}
+		updates = append(updates, ipc.PushRefUpdate{Old: fields[0], New: fields[1], Ref: fields[2]})
+	}
+	return updates
 }

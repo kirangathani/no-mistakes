@@ -318,15 +318,36 @@ func commitAgentFixes(sctx *pipeline.StepContext, stepName types.StepName, summa
 }
 
 func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
+	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, true)
+}
+
+// commitStagedEdits commits only what the caller already staged. The Document
+// step stages exactly its agent's verified edits, so files an earlier command
+// left in the worktree are never committed with them.
+func commitStagedEdits(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
+	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, false)
+}
+
+func commitPipelineChanges(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string, stageAll bool) (bool, error) {
 	ctx := sctx.Ctx
 	if err := assertPipelineHeadContinuity(sctx, stepName); err != nil {
 		return false, err
 	}
-	status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
-	if err != nil {
-		return false, fmt.Errorf("check %s changes: %w", stepName, err)
+	var changed bool
+	if stageAll {
+		status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
+		if err != nil {
+			return false, fmt.Errorf("check %s changes: %w", stepName, err)
+		}
+		changed = strings.TrimSpace(status) != ""
+	} else {
+		staged, err := stagedChangesPresent(func(args ...string) (string, error) { return git.Run(ctx, sctx.WorkDir, args...) })
+		if err != nil {
+			return false, fmt.Errorf("check %s changes: %w", stepName, err)
+		}
+		changed = staged
 	}
-	if strings.TrimSpace(status) == "" {
+	if !changed {
 		sctx.Log("no agent changes to commit")
 		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
 		if err != nil {
@@ -344,8 +365,10 @@ func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepN
 	if err != nil {
 		return false, fmt.Errorf("render %s fix commit message: %w", stepName, err)
 	}
-	if err := stagePipelineChanges(sctx); err != nil {
-		return false, fmt.Errorf("stage %s changes: %w", stepName, err)
+	if stageAll {
+		if err := stagePipelineChanges(sctx); err != nil {
+			return false, fmt.Errorf("stage %s changes: %w", stepName, err)
+		}
 	}
 	headBeforeCommit, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {

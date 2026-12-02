@@ -13,8 +13,9 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// configurableFixCommitScenario makes the Document step edit a file, so the
-// pipeline's own commit (rendered from commit.fix_message) is the subject.
+// configurableFixCommitScenario makes the Document step add a documentation
+// file (the only kind of file it may add), so the pipeline's own commit
+// (rendered from commit.fix_message) is the subject.
 func configurableFixCommitScenario(t *testing.T, fixSummary string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "configurable-fix-commit-scenario.yaml")
@@ -22,9 +23,8 @@ func configurableFixCommitScenario(t *testing.T, fixSummary string) string {
   - match: "Find what this change made stale"
     text: "documented the guarded value"
     edits:
-      - path: "feature.txt"
-        old: "unsafe"
-        new: "safe"
+      - path: "FEATURE.md"
+        new: "# Feature\n\nThe feature value is guarded.\n"
     structured:
       findings: []
       summary: "FIX_SUMMARY"

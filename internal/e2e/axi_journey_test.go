@@ -87,14 +87,13 @@ func branchSyncScenario(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "branch-sync-scenario.yaml")
 	content := `actions:
   - match: "Find what this change made stale"
-    text: "fixed unsafe value"
+    text: "documented the feature"
     edits:
-      - path: "feature.txt"
-        old: "unsafe"
-        new: "safe"
+      - path: "FEATURE.md"
+        new: "# Feature\n\nThe feature value needs a guard.\n"
     structured:
       findings: []
-      summary: "guard unsafe value"
+      summary: "document the feature"
   - match: "Review the code changes and return structured findings"
     text: "review found a warning"
     structured:
@@ -135,12 +134,17 @@ func branchSyncScenario(t *testing.T) string {
 	return path
 }
 
-// parkAtLintAfterDocument configures a trusted lint command that always fails,
-// so a run parks at Lint after the Document step's pipeline commit. That is the
-// state in which the pipeline holds a commit the operator's branch lacks.
-func parkAtLintAfterDocument(t *testing.T, h *Harness) {
+// holdAfterDocumentStep is the trusted gate parkAfterDocument declares.
+const holdAfterDocumentStep = types.StepName("gate.document.hold")
+
+// parkAfterDocument declares a trusted gate anchored after Document whose
+// command always fails, so a run parks after the Document step's pipeline
+// commit and before Push. That is the state in which the pipeline holds a
+// commit the operator's branch lacks. (Lint now runs before Review, so a
+// failing lint can no longer park a run there.)
+func parkAfterDocument(t *testing.T, h *Harness) {
 	t.Helper()
-	pushMainRepoConfig(t, h, harnessRepoConfigWithExtra("commands:\n  lint: 'echo lint refuses; exit 1'\n"))
+	pushMainRepoConfig(t, h, harnessRepoConfigWithExtra("gates:\n  - name: hold\n    after: document\n    command: 'echo hold refuses; exit 1'\n"))
 }
 
 // TestAxiBranchSyncJourney reproduces the end-user stale-local journey with the
@@ -152,7 +156,7 @@ func TestAxiBranchSyncJourney(t *testing.T) {
 	if out, err := h.RunInDir(initWorktree, "init"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
-	parkAtLintAfterDocument(t, h)
+	parkAfterDocument(t, h)
 
 	originalHead := h.CommitChange("feature/sync-journey", "feature.txt", "unsafe\n", "add unsafe feature")
 	operator := h.AddWorktree("feature/sync-journey")
@@ -160,15 +164,15 @@ func TestAxiBranchSyncJourney(t *testing.T) {
 	if err != nil || !strings.Contains(gateOut, "sync-1") {
 		t.Fatalf("initial review gate: %v\n%s", err, gateOut)
 	}
-	// Approving the review lets the Document step commit, then Lint parks
-	// while that pipeline commit is still unpublished.
-	lintOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
+	// Approving the review lets the Document step commit, then the hold gate
+	// parks while that pipeline commit is still unpublished.
+	holdOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
 	if err != nil {
-		t.Fatalf("approve review: %v\n%s", err, lintOut)
+		t.Fatalf("approve review: %v\n%s", err, holdOut)
 	}
 	for _, want := range []string{"state: pipeline_owned", "blocked_pipeline_owned", "do not make local follow-up commits"} {
-		if !strings.Contains(lintOut, want) {
-			t.Errorf("pre-push output missing %q:\n%s", want, lintOut)
+		if !strings.Contains(holdOut, want) {
+			t.Errorf("pre-push output missing %q:\n%s", want, holdOut)
 		}
 	}
 	if got := strings.TrimSpace(h.WorktreeRefSHA("feature/sync-journey")); got != originalHead {
@@ -177,7 +181,7 @@ func TestAxiBranchSyncJourney(t *testing.T) {
 
 	doneOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
 	if err != nil {
-		t.Fatalf("approve lint: %v\n%s", err, doneOut)
+		t.Fatalf("approve hold gate: %v\n%s", err, doneOut)
 	}
 	for _, want := range []string{"outcome: passed", "branch_sync:", "state: behind", "command: no-mistakes axi sync"} {
 		if !strings.Contains(doneOut, want) {
@@ -229,7 +233,8 @@ func TestAxiBranchSyncJourney(t *testing.T) {
 // failure: a pipeline commit (now the Document step's edit) advances the active
 // run head while the gate branch and submitting worktree remain at the
 // immutable submitted head. A second axi run from that unchanged worktree must
-// reattach without pushing or creating another run.
+// reattach without pushing or creating another run, and a raw gate push of new
+// work is refused by the gate while that pipeline commit is unpublished.
 func TestAxiRunReattachesAfterPipelineCommit(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: branchSyncScenario(t)})
 	h.CommitChange("init-reattach", "seed.txt", "seed\n", "seed reattach init")
@@ -237,7 +242,7 @@ func TestAxiRunReattachesAfterPipelineCommit(t *testing.T) {
 	if out, err := h.RunInDir(initWorktree, "init"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
-	parkAtLintAfterDocument(t, h)
+	parkAfterDocument(t, h)
 
 	branch := "feature/reattach-managed-fix"
 	submitted := h.CommitChange(branch, "feature.txt", "unsafe\n", "add unsafe feature")
@@ -251,9 +256,9 @@ func TestAxiRunReattachesAfterPipelineCommit(t *testing.T) {
 		t.Fatal("initial axi run did not leave an active run")
 	}
 
-	lintOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
-	if err != nil || !strings.Contains(lintOut, "step: lint") || !strings.Contains(lintOut, "status: awaiting_approval") {
-		t.Fatalf("approve review to the lint gate: %v\n%s", err, lintOut)
+	holdOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
+	if err != nil || !strings.Contains(holdOut, "step: "+string(holdAfterDocumentStep)) || !strings.Contains(holdOut, "status: awaiting_approval") {
+		t.Fatalf("approve review to the hold gate: %v\n%s", err, holdOut)
 	}
 	managed := h.ActiveRun(branch)
 	if managed == nil || managed.ID != originalRun.ID {
@@ -357,6 +362,29 @@ func TestAxiRunReattachesAfterPipelineCommit(t *testing.T) {
 	if stillActive == nil || stillActive.ID != originalRun.ID || stillActive.Status != types.RunRunning {
 		t.Fatalf("pipeline-owned fresh run replaced or cancelled the original: %#v", stillActive)
 	}
+
+	// A raw gate push bypasses axi's guard, so the gate itself must refuse it
+	// before any ref changes: the run still holds the Document commit it has
+	// not published, and superseding it would drop that commit.
+	pushOut, pushErr := h.runGit(context.Background(), operator, "push", "no-mistakes", branch)
+	if pushErr == nil {
+		t.Fatalf("gate accepted a push over the run's unpublished pipeline commit:\n%s", pushOut)
+	}
+	for _, want := range []string{"holds pipeline commits it has not published yet", originalRun.ID, "no-mistakes axi abort"} {
+		if !strings.Contains(string(pushOut), want) {
+			t.Errorf("gate refusal missing %q:\n%s", want, pushOut)
+		}
+	}
+	if got, gitErr := h.runGit(context.Background(), gateDir, "rev-parse", "refs/heads/"+branch); gitErr != nil || strings.TrimSpace(string(got)) != gateHeadBefore {
+		t.Fatalf("refused push moved the gate branch to %s (err %v), want %s", strings.TrimSpace(string(got)), gitErr, gateHeadBefore)
+	}
+	if got := len(h.Runs()); got != runsBefore {
+		t.Fatalf("refused gate push changed run count from %d to %d", runsBefore, got)
+	}
+	stillActive = h.ActiveRun(branch)
+	if stillActive == nil || stillActive.ID != originalRun.ID || stillActive.Status != types.RunRunning {
+		t.Fatalf("refused gate push replaced or cancelled the original: %#v", stillActive)
+	}
 }
 
 // TestAxiCustodyRecoveryJourney reproduces the first real dogfood catch of the
@@ -373,7 +401,7 @@ func TestAxiCustodyRecoveryJourney(t *testing.T) {
 	if out, err := h.RunInDir(initWorktree, "init"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
-	parkAtLintAfterDocument(t, h)
+	parkAfterDocument(t, h)
 
 	submitted := h.CommitChange("feature/recover-journey", "feature.txt", "unsafe\n", "add unsafe feature")
 	operator := h.AddWorktree("feature/recover-journey")
@@ -381,9 +409,9 @@ func TestAxiCustodyRecoveryJourney(t *testing.T) {
 	if err != nil || !strings.Contains(gateOut, "sync-1") {
 		t.Fatalf("initial review gate: %v\n%s", err, gateOut)
 	}
-	lintOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
+	holdOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
 	if err != nil {
-		t.Fatalf("approve review to the lint gate: %v\n%s", err, lintOut)
+		t.Fatalf("approve review to the hold gate: %v\n%s", err, holdOut)
 	}
 
 	// Cancel while the Document commit is unpublished; terminalization anchors
@@ -619,179 +647,6 @@ func TestAxiTerminalEqualTreeRecoveryJourney(t *testing.T) {
 	second, err := h.RunInDir(operator, "axi", "sync", "--recover")
 	if err != nil || !strings.Contains(second, "recovered: true") || !strings.Contains(second, "changed: false") {
 		t.Fatalf("idempotent public recovery: %v\n%s", err, second)
-	}
-}
-
-// rebaseCustodyScenario differs from branchSyncScenario in exactly one way that
-// matters here: its Document edit ADDS a file instead of rewriting the
-// operator's own line. Both shapes advance the gate branch, but only this one
-// leaves the operator's content intact in the preserved head, which is the case
-// custody recovery is allowed to adopt.
-func rebaseCustodyScenario(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "rebase-custody-scenario.yaml")
-	content := `actions:
-  - match: "Find what this change made stale"
-    text: "added a guard helper"
-    edits:
-      - path: "guard.txt"
-        new: "guard helper\n"
-    structured:
-      findings: []
-      summary: "add a guard helper alongside the feature"
-  - match: "Review the code changes and return structured findings"
-    text: "review found a warning"
-    structured:
-      findings:
-        - id: "rebase-1"
-          severity: warning
-          file: "feature.txt"
-          line: 1
-          description: "the feature needs a guard helper"
-          action: auto-fix
-      summary: "found one issue"
-      risk_level: medium
-      risk_rationale: "the feature needs a guard"
-      risk_scope: source-or-external
-  - text: "no issues found"
-    structured:
-      findings: []
-      summary: "no issues found"
-      risk_level: low
-      risk_rationale: "no remaining risk"
-      risk_scope: source-or-external
-      tested: ["fakeagent: focused verification"]
-      testing_summary: "simulated tests passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
-      title: "feat: rebase custody"
-      body: "rebase custody journey"
-`
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write rebase custody scenario: %v", err)
-	}
-	return path
-}
-
-// TestAxiCustodyRecoveryAfterRebaseJourney is the same cancelled-validation
-// custody return, in the shape that used to over-escalate: the default branch
-// advanced before the run, so the pipeline's own rebase step replayed the
-// operator's commits onto the newer base. The preserved gate head then carries
-// the same logical work under different SHAs, which equality and ancestry alone
-// read as plain divergence - and recovery refused, stranding a branch that
-// could lose nothing by adopting the preserved head. The journey proves the
-// real binary now auto-recovers, keeps the operator's file content, brings the
-// advanced base into the worktree, and anchors the exact pre-recovery commits.
-func TestAxiCustodyRecoveryAfterRebaseJourney(t *testing.T) {
-	h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: rebaseCustodyScenario(t)})
-	h.CommitChange("init-rebase-recover", "seed.txt", "seed\n", "seed rebase recover init")
-	initWorktree := h.AddWorktree("init-rebase-recover")
-	if out, err := h.RunInDir(initWorktree, "init"); err != nil {
-		t.Fatalf("init: %v\n%s", err, out)
-	}
-	parkAtLintAfterDocument(t, h)
-
-	submitted := h.CommitChange("feature/rebase-recover", "feature.txt", "unsafe\n", "add unsafe feature")
-
-	// The default branch advances before the run, which is what makes the
-	// pipeline's rebase step produce new SHAs for the operator's commits.
-	h.CommitChange("main", "upstream-advance.txt", "advance\n", "upstream advance")
-	if out, err := h.runGit(context.Background(), h.WorkDir, "push", "origin", "main"); err != nil {
-		t.Fatalf("advance upstream main: %v\n%s", err, out)
-	}
-
-	operator := h.AddWorktree("feature/rebase-recover")
-	gateOut, err := h.RunInDir(operator, "axi", "run", "--intent", "guard the feature across a rebased base before cancellation")
-	if err != nil || !strings.Contains(gateOut, "rebase-1") {
-		t.Fatalf("initial review gate: %v\n%s", err, gateOut)
-	}
-	// Approve the review so the Document step adds a file without rewriting
-	// the operator's line, then cancel at the lint gate. The preserved head is
-	// now the operator's own commits replayed onto the advanced base plus one
-	// additive pipeline commit, so it still carries every local change.
-	lintOut, err := h.RunInDir(operator, "axi", "respond", "--action", "approve")
-	if err != nil {
-		t.Fatalf("approve review to the lint gate: %v\n%s", err, lintOut)
-	}
-	abortOut, abortErr := h.RunInDir(operator, "axi", "abort")
-	if abortErr != nil {
-		t.Fatalf("axi abort: %v\n%s", abortErr, abortOut)
-	}
-	run := h.WaitForRun("feature/rebase-recover", 30*time.Second)
-	if run.Status != types.RunCancelled {
-		t.Fatalf("run status after abort = %s", run.Status)
-	}
-
-	gateDir := filepath.Join(h.NMHome, "repos", h.repoID()+".git")
-	preservedBytes, err := h.runGit(context.Background(), gateDir, "rev-parse", custody.RecoveryRef(run.ID))
-	if err != nil {
-		t.Fatalf("gate preserved head: %v\n%s", err, preservedBytes)
-	}
-	preserved := strings.TrimSpace(string(preservedBytes))
-	if preserved != run.HeadSHA {
-		t.Fatalf("recovery ref = %s, want recorded run head %s", preserved, run.HeadSHA)
-	}
-	if got := strings.TrimSpace(h.WorktreeRefSHA("feature/rebase-recover")); got != submitted {
-		t.Fatalf("operator branch moved without explicit recovery: %s", got)
-	}
-	if got, err := h.runGit(context.Background(), gateDir, "rev-parse", "refs/heads/feature/rebase-recover"); err != nil || strings.TrimSpace(string(got)) != submitted {
-		t.Fatalf("unpublished gate branch = %s (err %v), want submitted head %s", got, err, submitted)
-	}
-	// The masking condition, asserted against the real gate: the rebase left
-	// neither head an ancestor of the other.
-	if _, ancErr := h.runGit(context.Background(), gateDir, "merge-base", "--is-ancestor", submitted, preserved); ancErr == nil {
-		t.Fatalf("pipeline did not rebase: preserved %s still descends from submitted %s", preserved, submitted)
-	}
-	if _, ancErr := h.runGit(context.Background(), gateDir, "merge-base", "--is-ancestor", preserved, submitted); ancErr == nil {
-		t.Fatalf("preserved head %s is an ancestor of submitted %s", preserved, submitted)
-	}
-
-	recoverOut, err := h.RunInDir(operator, "axi", "sync", "--recover")
-	if err != nil {
-		t.Fatalf("rebase-superset recovery escalated instead of returning custody: %v\n%s", err, recoverOut)
-	}
-	for _, want := range []string{"recovered: true", "state: custody_returned", "changed: true", "no-mistakes axi run --intent"} {
-		if !strings.Contains(recoverOut, want) {
-			t.Errorf("recover output missing %q:\n%s", want, recoverOut)
-		}
-	}
-	if got, gitErr := h.runGit(context.Background(), operator, "rev-parse", "HEAD"); gitErr != nil || strings.TrimSpace(string(got)) != preserved {
-		t.Fatalf("operator HEAD after recovery = %s (err %v), want preserved %s", strings.TrimSpace(string(got)), gitErr, preserved)
-	}
-	// The operator's own work survived the adoption unchanged, the advanced
-	// base arrived with it, and the exact pre-recovery commits stay reachable
-	// through the local anchor.
-	feature, readErr := os.ReadFile(filepath.Join(operator, "feature.txt"))
-	if readErr != nil || strings.TrimSpace(string(feature)) != "unsafe" {
-		t.Fatalf("operator feature content lost after recovery: %q (err %v)", string(feature), readErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(operator, "upstream-advance.txt")); statErr != nil {
-		t.Fatalf("adopted head did not bring the advanced base into the worktree: %v", statErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(operator, "guard.txt")); statErr != nil {
-		t.Fatalf("adopted head did not bring the pipeline Document commit into the worktree: %v", statErr)
-	}
-	if out, gitErr := h.runGit(context.Background(), operator, "status", "--porcelain"); gitErr != nil || strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("worktree not clean after adoption: %q (err %v)", string(out), gitErr)
-	}
-	localAnchor := "refs/no-mistakes/recover-local/" + run.ID
-	if got, gitErr := h.runGit(context.Background(), operator, "rev-parse", localAnchor); gitErr != nil || strings.TrimSpace(string(got)) != submitted {
-		t.Fatalf("pre-recovery anchor %s = %s (err %v), want submitted %s", localAnchor, strings.TrimSpace(string(got)), gitErr, submitted)
-	}
-
-	// Custody is back: a fresh run starts cleanly on the adopted head.
-	freshOut, err := h.RunInDir(operator, "axi", "run", "--intent", "validate on top of the adopted rebased head")
-	if err != nil {
-		t.Fatalf("fresh pipeline start after rebase recovery: %v\n%s", err, freshOut)
-	}
-	if !strings.Contains(freshOut, "gate:") {
-		t.Fatalf("fresh pipeline did not start cleanly after rebase recovery:\n%s", freshOut)
 	}
 }
 

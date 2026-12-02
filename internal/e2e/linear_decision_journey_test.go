@@ -90,10 +90,11 @@ func TestDeclinedFindingFollowedByDocumentEditDoesNotRestartReview(t *testing.T)
 		if strings.Contains(inv.Prompt, "Review the code changes and return structured findings") {
 			reviewCount++
 		}
-		// Each later prompt must carry the declined finding, the decision's
+		// Test runs before Review, so it cannot know the decision; Document,
+		// the one step after it, must carry the declined finding, the decision's
 		// precedence over intent, and guidance not to undo what the human chose.
 		if strings.Contains(inv.Prompt, "You are validating a code change by driving the product itself") {
-			testDecision = hasJourneyDecisionContext(inv.Prompt)
+			testDecision = testDecision || hasJourneyDecisionContext(inv.Prompt)
 		}
 		if strings.Contains(inv.Prompt, "Find what this change made stale") {
 			documentDecision = hasJourneyDecisionContext(inv.Prompt)
@@ -102,8 +103,8 @@ func TestDeclinedFindingFollowedByDocumentEditDoesNotRestartReview(t *testing.T)
 	if reviewCount != 1 {
 		t.Errorf("review turns = %d, want the initial review only", reviewCount)
 	}
-	if !testDecision || !documentDecision {
-		t.Errorf("decision plus respect guidance reached subsequent steps: test=%v document=%v", testDecision, documentDecision)
+	if testDecision || !documentDecision {
+		t.Errorf("decision plus respect guidance must reach Document (after Review) and not Test (before it): test=%v document=%v", testDecision, documentDecision)
 	}
 	if got := h.UpstreamBranchSHA(branch); got != run.HeadSHA {
 		t.Errorf("published head %s, want %s", got, run.HeadSHA)
