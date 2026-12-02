@@ -47,6 +47,9 @@ func (s *LintStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		output, exitCode, err := runStepShellCommand(sctx, programCmd)
 		if err != nil {
 			logConfiguredCommandOutput(sctx, output, types.StepLint)
+			if outcome, stepErr, ok := commandTimeoutOutcome(sctx, err); ok {
+				return outcome, stepErr
+			}
 			return nil, fmt.Errorf("run whole-program lint command: %w", err)
 		}
 		projected := logConfiguredCommandOutput(sctx, output, types.StepLint)
@@ -75,6 +78,9 @@ func (s *LintStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	output, exitCode, err := runStepShellCommand(sctx, cmd)
 	if err != nil {
 		logConfiguredCommandOutput(sctx, output, types.StepLint)
+		if outcome, stepErr, ok := commandTimeoutOutcome(sctx, err); ok {
+			return outcome, stepErr
+		}
 		return nil, fmt.Errorf("run lint command: %w", err)
 	}
 	projectedOutput := logConfiguredCommandOutput(sctx, output, types.StepLint)
@@ -99,11 +105,19 @@ func (s *LintStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 }
 
 // lintTargetFiles is what {files} expands to: the branch's changed files that
-// still exist, against its merge base with the base branch.
+// still exist, against its merge base with the base branch. A run resuming the
+// previous one after the coding agent's fix (pipeline.ResumeContext) whose
+// lint passed there checks only the fix commit's files; when the previous lint
+// failed, it checks every changed file again, because which files failed is
+// not recorded.
 func lintTargetFiles(sctx *pipeline.StepContext) ([]string, error) {
 	baseSHA, err := resolveBranchBaseSHA(sctx.Ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
 	if err != nil {
 		return nil, err
+	}
+	if sctx.Resume.StepPassed(types.StepLint) {
+		sctx.Log(fmt.Sprintf("resuming run %s: per-file lint checks only the fix commit's files", sctx.Resume.FromRunID))
+		baseSHA = sctx.Resume.PrevHead
 	}
 	out, err := stepGitRunRaw(sctx, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {

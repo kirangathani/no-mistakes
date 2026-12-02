@@ -36,19 +36,19 @@ var hostSearchBoundaryClauses = []string{
 	"report the missing tool and the work it blocked in your normal result",
 }
 
-// testOnlyUntestedFallback is the Test-step half of the missing-tool rule. Only
-// the Test result schema has scenarios and an "untested" state, so this wording
-// must stay on the Test prompt and must not leak into other roles.
+// testOnlyUntestedFallback is the scenario-shaped missing-tool wording the
+// retired Test evidence turn carried. The Test step no longer runs an agent, so
+// no role may carry it.
 const testOnlyUntestedFallback = `report the affected scenario as "untested"`
 
 // TestHostSearchBoundaryReachesEveryPipelinePrompt drives a real gate push
 // through the real daemon and inspects the prompts the daemon delivered to the
-// agent process. It proves the incident's fix at the user-facing boundary: the
-// step the agent actually froze in (Test) now carries the bounded-search rule
-// and the report-instead-of-hunt fallback, every other steering-wrapped step
-// carries the same shared rule, and bounded repository/evidence reads remain
+// agent process. It proves the incident's fix at the user-facing boundary:
+// every steering-wrapped step carries the bounded-search rule and the
+// report-instead-of-hunt fallback, and bounded repository/evidence reads remain
 // allowed rather than the rule becoming a blanket ban on reading outside the
-// worktree.
+// worktree. The Test step the agent originally froze in is deterministic now
+// and launches no agent at all.
 func TestHostSearchBoundaryReachesEveryPipelinePrompt(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: cleanReviewScenario(t)})
 	if out, err := h.Run("init"); err != nil {
@@ -69,12 +69,8 @@ func TestHostSearchBoundaryReachesEveryPipelinePrompt(t *testing.T) {
 		t.Fatal("no agent invocations recorded; the pipeline never launched an agent")
 	}
 
-	// The two surfaces the incident and the fix care about: the Test evidence
-	// turn that froze, and a non-Test role to prove the shared rule is role
-	// neutral rather than Test-only.
-	testPrompt := findInvocationContaining(invocations, "You are validating a code change by driving the product itself")
-	if testPrompt == "" {
-		t.Fatalf("the test step never ran, so this test proves nothing; invocations:\n%s", dumpPrompts(invocations))
+	if testPrompt := findInvocationContaining(invocations, "You are validating a code change by driving the product itself"); testPrompt != "" {
+		t.Fatalf("the deterministic Test step launched an evidence agent:\n%s", truncate(testPrompt, 4000))
 	}
 	reviewPrompt := findInvocationContaining(invocations, "Review the code changes")
 	if reviewPrompt == "" {
@@ -98,24 +94,9 @@ func TestHostSearchBoundaryReachesEveryPipelinePrompt(t *testing.T) {
 		t.Fatal("no steered prompt observed; the daemon is not wrapping agents with the workspace-boundary preamble")
 	}
 
-	// The Test step must add its own scenario-shaped fallback: the whole point
-	// of the fix is that a missing tool triggers workspace-local setup before
-	// an honest "untested" scenario, never a 30-minute whole-host search.
-	if !strings.Contains(testPrompt, testOnlyUntestedFallback) {
-		t.Errorf("test prompt is missing the scenario untested fallback %q:\n%s", testOnlyUntestedFallback, truncate(testPrompt, 4000))
-	}
-	for _, want := range []string{
-		"do not search the host machine for it or install it system-wide or globally",
-		"obtain, install, or build the tool inside the disposable workspace and use it there",
-		`Only if no workspace-local route can drive the scenario live, report the affected scenario as "untested"`,
-	} {
-		if !strings.Contains(testPrompt, want) {
-			t.Errorf("test prompt missing local-setup fallback %q:\n%s", want, truncate(testPrompt, 4000))
-		}
-	}
-
-	// Role neutrality: only Test may set up disposable tools and has a
-	// scenario-shaped untested result; neither belongs in Review.
+	// Role neutrality: disposable tool setup and a scenario-shaped untested
+	// result belonged to the retired Test evidence turn; neither belongs in
+	// Review.
 	if strings.Contains(reviewPrompt, "obtain, install, or build the tool inside the disposable workspace") {
 		t.Errorf("review prompt leaked Test-only tool setup permission:\n%s", truncate(reviewPrompt, 4000))
 	}
@@ -125,15 +106,12 @@ func TestHostSearchBoundaryReachesEveryPipelinePrompt(t *testing.T) {
 
 	// The boundary narrows an unbounded host search; it must not ban reading
 	// outside the worktree, which every step relies on for tooling and git.
-	for name, prompt := range map[string]string{"test": testPrompt, "review": reviewPrompt} {
-		if !strings.Contains(prompt, "You may read files outside the worktree and run read-only commands") {
-			t.Errorf("%s prompt dropped the out-of-worktree read allowance:\n%s", name, truncate(prompt, 4000))
-		}
+	if !strings.Contains(reviewPrompt, "You may read files outside the worktree and run read-only commands") {
+		t.Errorf("review prompt dropped the out-of-worktree read allowance:\n%s", truncate(reviewPrompt, 4000))
 	}
 
 	// Reviewer-visible evidence: the exact boundary lines the daemon delivered
 	// to the agent process in this run, not a summary of them.
-	t.Logf("test prompt host-search boundary, as delivered:\n%s", hostSearchBoundaryLines(testPrompt))
 	t.Logf("review prompt host-search boundary, as delivered:\n%s", hostSearchBoundaryLines(reviewPrompt))
 }
 

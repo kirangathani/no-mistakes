@@ -4,7 +4,6 @@ package e2e
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,74 +15,22 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// This is a real CLI/daemon/gate journey with a local bare push target and a
-// canned evidence agent, not a claim that the canned agent tested a product.
+// This is a real CLI/daemon/gate journey with a local bare push target. The
+// Test step is deterministic, so its only gate is a failing configured
+// command.
 func TestAxiTestApprovalExceptionJourney(t *testing.T) {
 	for _, tc := range []struct {
 		name, action, reason string
 		exit                 int
-		verdict              string
 		qualified            bool
 	}{
 		{name: "clean"},
 		{name: "command-reason", exit: 7, action: "approve", reason: "Synthetic exception: accept exit 7 only for this isolated test", qualified: true},
 		{name: "command-no-reason", exit: 7, action: "approve", qualified: true},
-		{name: "evidence-exception", verdict: "no-go", action: "approve", reason: "Synthetic failed scenario accepted for this test", qualified: true},
-		{name: "evidence-inconclusive", verdict: "inconclusive", action: "approve", reason: "Synthetic inconclusive evidence accepted", qualified: true},
-		// A no-surface acknowledgement keeps its reason but completes normally.
-		{name: "no-surface-ack", verdict: "no-surface", action: "approve", reason: "Docs-only change acknowledged"},
 		{name: "skipped", exit: 7, action: "skip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scenario := ""
-			if tc.verdict != "" {
-				scenario = filepath.Join(t.TempDir(), "scenario.yaml")
-				scenarioYAML := `        - name: synthetic scenario
-          result: fail
-          live: true
-          evidence: "fakeagent: simulated failure"
-          reason: ""`
-				switch tc.verdict {
-				case "inconclusive":
-					scenarioYAML = `        - name: synthetic scenario
-          result: untested
-          live: false
-          evidence: "fakeagent: not driven"
-          reason: "synthetic missing capability"`
-				case "no-surface":
-					scenarioYAML = `        - name: synthetic docs scenario
-          result: untested
-          live: false
-          evidence: "fakeagent: no runtime surface"
-          reason: "synthetic docs-only change"`
-				}
-				// Only Test receives the scenario verdict. Other agent phases
-				// complete without findings, exactly as in the clean control.
-				data := `actions:
-  - match: "You are validating a code change by driving the product itself."
-    text: "synthetic scenario"
-    structured:
-      findings: []
-      summary: "synthetic scenario"
-      tested: ["fakeagent: simulated scenario"]
-      testing_summary: "synthetic scenario"
-      artifacts: []
-      verdict: ` + tc.verdict + `
-      scenarios:
-` + scenarioYAML + `
-  - text: "no issues found"
-    structured:
-      findings: []
-      summary: "no issues found"
-      risk_level: low
-      risk_rationale: "synthetic clean response"
-      risk_scope: source-or-external
-`
-				if err := os.WriteFile(scenario, []byte(data), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: scenario})
+			h := NewHarness(t, SetupOpts{Agent: "claude"})
 			if out, err := h.Run("init"); err != nil {
 				t.Fatalf("init: %v\n%s", err, out)
 			}
@@ -148,7 +95,7 @@ func TestAxiTestApprovalExceptionJourney(t *testing.T) {
 					t.Fatalf("ordinary completion or skip mislabeled as approval: %+v", step)
 				}
 				// Only a configured-command failure receives the existing marker
-				// consumed by PR enforcement. Evidence approvals cannot change it.
+				// consumed by PR enforcement.
 				if (step.OverrideReason != nil) != (tc.action == "approve" && tc.exit != 0) {
 					t.Fatalf("command waiver policy changed: %+v", step)
 				}

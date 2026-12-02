@@ -33,6 +33,9 @@ func (s *CustomGateStep) executeCommand(sctx *pipeline.StepContext) (*pipeline.S
 	output, exitCode, err := runStepShellCommand(sctx, command)
 	if err != nil {
 		logConfiguredCommandOutput(sctx, output, s.Name())
+		if outcome, stepErr, ok := commandTimeoutOutcome(sctx, err); ok {
+			return outcome, stepErr
+		}
 		return nil, fmt.Errorf("run gate %q command: %w", s.Gate.Name, err)
 	}
 	if exitCode == 0 {

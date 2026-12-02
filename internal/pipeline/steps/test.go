@@ -62,6 +62,31 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		sctx.Log(reason)
 		return &pipeline.StepOutcome{Skipped: true, SkipReason: reason}, nil
 	}
+	// A run resuming the previous one after the coding agent's fix, whose
+	// Test passed there, re-runs tests only when the fix touched a product
+	// file, and then only the related unit tests when commands.test_related
+	// is configured (section 3 of the plan; browser tests re-run whole until a
+	// per-test coverage map exists).
+	var resumeEnv []string
+	if sctx.Resume.StepPassed(types.StepTest) {
+		files, err := fixCommitFiles(sctx)
+		if err != nil {
+			return nil, fmt.Errorf("list the fix commit's files: %w", err)
+		}
+		if len(fixCommitProductFiles(sctx, files)) == 0 {
+			reason := fmt.Sprintf("carried from run %s: the fix commit changed no product file (documentation or whitespace only)", sctx.Resume.FromRunID)
+			sctx.Log(reason)
+			return &pipeline.StepOutcome{Skipped: true, SkipReason: reason}, nil
+		}
+		if related := strings.TrimSpace(sctx.Config.Commands.TestRelated); related != "" && !weak && unitCmd != "" {
+			sctx.Log(fmt.Sprintf("resuming run %s: running only the tests related to the fix commit's files", sctx.Resume.FromRunID))
+			unitCmd = related
+			resumeEnv = stepEnvironmentWith(sctx,
+				"NO_MISTAKES_BASE_SHA="+sctx.Resume.PrevHead,
+				"NO_MISTAKES_CHANGED_FILES="+strings.Join(files, "\n"),
+			)
+		}
+	}
 	if err := ensurePrepared(sctx, s.Name()); err != nil {
 		return nil, fmt.Errorf("prepare test dependencies: %w", err)
 	}
@@ -72,7 +97,9 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	var commands []testCommand
 	if unitCmd != "" {
 		env := stepEnvironment(sctx)
-		if weak {
+		if resumeEnv != nil {
+			env = resumeEnv
+		} else if weak {
 			baseSHA, err := resolveBranchBaseSHA(sctx.Ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
 			if err != nil {
 				return nil, err
@@ -112,9 +139,12 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	exitCode := 0
 	for _, c := range commands {
 		sctx.Log(fmt.Sprintf("running %s: %s", c.label, c.cmd))
-		output, code, err := runShellCommandWithProcessEnv(sctx.Ctx, sctx.WorkDir, c.env, c.cmd)
+		output, code, err := runBoundedShellCommand(sctx, c.env, c.cmd)
 		if err != nil {
 			logConfiguredCommandOutput(sctx, output, types.StepTest)
+			if outcome, stepErr, ok := commandTimeoutOutcome(sctx, err); ok {
+				return outcome, stepErr
+			}
 			return nil, fmt.Errorf("run %s command: %w", c.label, err)
 		}
 		projected := logConfiguredCommandOutput(sctx, output, types.StepTest)

@@ -46,6 +46,8 @@ review_agent_timeout: "30m"
 
 test_agent_timeout: "30m"
 
+command_timeout: "60m"
+
 daemon_connect_timeout: "3s"
 
 branch_sync_remote_timeout: "60s"
@@ -57,6 +59,8 @@ gate_reconcile_timeout: "30s"
 log_level: info
 
 session_reuse: true
+
+resume_after_fix: true
 
 worktree_roots:
   /Users/you/src/my-repo: /Users/you/work/my-repo-runs
@@ -642,6 +646,18 @@ Daemon log verbosity.
 | Type    | `string`                         |
 | Values  | `debug`, `info`, `warn`, `error` |
 | Default | `info`                           |
+
+### command_timeout
+
+Maximum wall-clock time for one configured command invocation: `commands.prepare`, `commands.lint_program`, `commands.lint`, the Test commands, a repository gate's command, and `commands.format`.
+Default `60m`.
+A command that runs past it is incomplete - neither a pass nor a fail. Lint and repository gates park on a `command-timeout` finding: approval is refused, and `retry` runs the command again. A second timeout of the same command in the same step fails the step as an infrastructure problem rather than a code failure.
+
+### resume_after_fix
+
+Whether a run started by the coding agent's fix commit resumes the previous run instead of validating from the start. Default `true`; set `false` to always validate everything.
+A run resumes only when every condition of the fence holds: the previous run on the branch failed or was cancelled without publishing anything; the new head strictly descends from the head the previous run validated, so every added commit is the fix; the trusted config, intent, PR base, and skips are unchanged; the previous run passed its base check; and the new run's base check sees the same base tip. Any mismatch validates everything.
+A resumed run re-checks only what the fix affects: the per-file lint prong checks only the fix commit's files when the previous lint passed (the whole-program prong always runs); when the previous Test passed, a fix that changed no product file (documentation, or whitespace outside Python, YAML, and Makefiles) carries the Test result, and a product change runs `commands.test_related` with the fix commit's files when it is configured (browser tests re-run whole); and when the previous run's review ran, Review reviews only the fix commit, under a rule that reports only problems the commit introduces or causes and re-raises an earlier finding only when the commit fails to fix it or reintroduces it.
 
 ### session_reuse
 

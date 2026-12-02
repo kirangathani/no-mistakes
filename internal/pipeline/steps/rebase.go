@@ -108,6 +108,14 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			return nil, err
 		}
 	}
+	// The base tip this check verified against is a resume fence fact: a later
+	// run started by the coding agent's fix resumes this one only when its own
+	// base check sees the same tip (pipeline/resume.go).
+	if tip, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", "origin/"+defaultBranch); err == nil && sctx.DB != nil {
+		if err := sctx.DB.SetRunBaseTip(sctx.Run.ID, tip); err != nil {
+			sctx.LogFile(fmt.Sprintf("warning: could not record the base tip: %v", err))
+		}
+	}
 	return updateHeadSHA(ctx, sctx)
 }
 

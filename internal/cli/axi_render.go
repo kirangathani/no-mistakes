@@ -561,6 +561,12 @@ func gateFields(gate stepView) []toon.Field {
 			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `no-mistakes axi respond --action retry` to re-run the refused step, including its commit and publication.",
 		}
 	}
+	if pipeline.HasCommandTimeout(gate.FindingsJSON) {
+		help = []string{
+			"Approve is rejected: a command ran past command_timeout, so its result is incomplete - neither a pass nor a fail.",
+			"Run `no-mistakes axi respond --action retry` to run it again; a second timeout stops the run as an infrastructure problem. Or raise command_timeout and re-attach.",
+		}
+	}
 	return gateFieldsWithHelp(gate, append(help,
 		"Run `no-mistakes axi respond --action skip` to skip this step",
 		fmt.Sprintf("Run `%s` to read the complete step summary and log", axiLogsFullCommand(gate.Name, "")),

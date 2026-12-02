@@ -22,9 +22,8 @@ import (
 // disallowed, hunting the machine for an installed tool is disallowed, and the
 // missing-tool fallback is explicit: report the missing tool and the work it
 // blocked in the role's normal result, with the concrete reason, instead of
-// searching for it. That fallback stays role-neutral because only the Test step
-// has scenarios and an "untested" state; the Test prompt adds its own
-// scenario-shaped version of the same rule.
+// searching for it. That fallback is role-neutral: every agent role reports a
+// missing tool the same way.
 //
 // evidenceRoot is the one out-of-worktree location the preamble permits, and it
 // is supplied by the caller rather than computed here. This used to be a

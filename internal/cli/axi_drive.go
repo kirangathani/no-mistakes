@@ -988,6 +988,10 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 				fmt.Fprintf(progress, "%s: the reviewer's question history could not be read in full, so only a human can decide this gate; --yes leaves it awaiting a response\n", gate.Name)
 				return run, false, nil
 			}
+			if pipeline.HasCommandTimeout(gate.FindingsJSON) {
+				fmt.Fprintf(progress, "%s: a command timed out (incomplete, neither pass nor fail); --yes leaves this gate for an explicit retry\n", gate.Name)
+				return run, false, nil
+			}
 			gateKey := gate.Name + "\x00" + gate.Status
 			if pendingGate == gateKey {
 				// Duplicate or delayed events can race persistence after a response.

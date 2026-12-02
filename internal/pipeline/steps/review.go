@@ -34,6 +34,14 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
+	// A run resuming the previous one after the coding agent's fix reviews only
+	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
+	// the change was reviewed there.
+	fixCommitReview := sctx.Resume.StepRan(types.StepReview)
+	if fixCommitReview {
+		baseSHA = sctx.Resume.PrevHead
+		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+	}
 	branch := sctx.Run.Branch
 	ignorePatterns := "none"
 	if len(sctx.Config.IgnorePatterns) > 0 {
@@ -41,6 +49,9 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	}
 
 	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
+	if fixCommitReview {
+		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
+	}
 
 	// Bounded workload size (changed files + net lines) for local telemetry, so
 	// review/fix efficiency can be normalized without external git archaeology.
@@ -120,7 +131,7 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx)
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -833,4 +844,20 @@ func withdrawnFindings(findings Findings) []types.WithdrawnFinding {
 		}
 	}
 	return withdrawn
+}
+
+// fixCommitReviewClause is the prompt rule of a fix-commit review (NM-C3). It
+// is empty on every other review, so only a resumed run's review carries it.
+func fixCommitReviewClause(sctx *pipeline.StepContext, fixCommitReview bool) string {
+	if !fixCommitReview {
+		return ""
+	}
+	return fmt.Sprintf(`
+
+Fix-commit review:
+- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.
+- Report only problems these commits introduce or cause, including breakage in code that calls, or is called by, what they changed.
+- Never report pre-existing issues elsewhere in the change or the codebase.
+- The previous review's findings are history (the superseded review rounds above): re-raise one only if these commits fail to fix it or reintroduce it.
+`, sctx.Resume.FromRunID, sctx.Resume.PrevHead)
 }

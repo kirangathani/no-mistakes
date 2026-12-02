@@ -58,6 +58,11 @@ type Executor struct {
 	sessions *RunSessions
 	shared   *RunShared
 	workDir  string
+	// resume is the fence-approved resume of the previous run (resume.go),
+	// confirmed once this run's base check saw the same base tip. Steps see it
+	// only after that confirmation.
+	resume          *ResumeContext
+	resumeConfirmed bool
 
 	mu                     sync.Mutex
 	approvalCh             chan approvalResponse // buffered channel for approval responses
@@ -263,6 +268,8 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		stepRecords[step.Name()] = sr
 	}
 
+	e.prepareResume(ctx, run, workDir)
+
 	// Execute steps sequentially. There is no restart: no step can send a run
 	// back to an earlier step, so once a step completes nothing re-runs it.
 	for i := 0; i < len(e.steps); i++ {
@@ -286,6 +293,9 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		skipRemaining, err := e.executeStep(ctx, step, sr, run, repo, workDir, logDir, state)
 		if err != nil {
 			return e.failRun(run, repo, err, ctx)
+		}
+		if step.Name() == types.StepRebase {
+			e.confirmResume(run)
 		}
 		if skipRemaining {
 			// Mark all subsequent steps as skipped
@@ -941,6 +951,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		EvidenceDir:       e.runEvidenceDir(run.ID),
 		ConversationDir:   e.conversationDir(),
 		FinalizingAnswers: state.answering,
+		Resume:            e.confirmedResume(),
 		CarriedFindings:   answerRoundCarriedFindings(state.answering, outstandingFindings),
 		Log:               writeLog,
 		LogChunk:          writeLogChunk,
@@ -1993,4 +2004,55 @@ func (e *Executor) ReviewConversationAnswerDir(runID string) string {
 		return ""
 	}
 	return dir
+}
+
+// prepareResume records the facts a later run's fence reads and evaluates the
+// fence against the previous run (resume.go). Best effort: a failure to record
+// or read leaves the run validating everything.
+func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir string) {
+	trusted := ""
+	cfgResume := false
+	if e.config != nil {
+		trusted = e.config.TrustedConfigSHA
+		cfgResume = e.config.ResumeAfterFix
+	}
+	skips := encodeSkips(e.skips)
+	if err := e.db.RecordRunResumeFacts(run.ID, trusted, skips); err != nil {
+		slog.Warn("failed to record resume facts", "run_id", run.ID, "error", err)
+		return
+	}
+	resume, reason := evaluateResume(ctx, e.db, cfgResume, trusted, skips, run, workDir)
+	if resume == nil {
+		slog.Info("not resuming a previous run", "run_id", run.ID, "reason", reason)
+		return
+	}
+	e.resume = resume
+	slog.Info("resuming previous run after the coding agent's fix", "run_id", run.ID, "from_run_id", resume.FromRunID, "prev_head", resume.PrevHead)
+}
+
+// confirmResume keeps the resume only when this run's base check verified the
+// same base tip the previous run did; a moved base validates everything.
+func (e *Executor) confirmResume(run *db.Run) {
+	if e.resume == nil {
+		return
+	}
+	facts, err := e.db.GetRunResumeFacts(run.ID)
+	if err != nil || facts == nil || facts.BaseTipSHA == "" || facts.BaseTipSHA != e.resume.BaseTip {
+		slog.Info("base moved or unverified; not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID)
+		e.resume = nil
+		return
+	}
+	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID); err != nil {
+		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
+	}
+	e.resumeConfirmed = true
+}
+
+// confirmedResume is what a step sees: the resume only once this run's base
+// check confirmed it.
+func (e *Executor) confirmedResume() *ResumeContext {
+	if !e.resumeConfirmed {
+		return nil
+	}
+	return e.resume
 }

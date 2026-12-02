@@ -143,7 +143,7 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 func (s *DocumentStep) buildPrompt(sctx *pipeline.StepContext, baseSHA, ignorePatterns string) string {
 	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + userIntentPromptSection(sctx)
 	intro := "Keep the project documentation accurate for this change."
-	editRule := `- You may edit ONLY: documentation files (.md, .mdx, .markdown, .txt, .rst, .adoc); comments in Go, JavaScript, and TypeScript files; the name of a function, carried through every caller consistently; and the name of a test file (a pure move). Every other edit - any other code token, any string literal, any other file type, adding or deleting a code file - is refused mechanically and fails this step.
+	editRule := `- You may edit ONLY: documentation files (.md, .mdx, .markdown, .rst, .adoc); ordinary comments in Go, JavaScript, and TypeScript files (not tool directives such as //go:build, @ts-ignore, or eslint comments); the name of a function, carried through every caller consistently; and the name of a test file (a pure move). Every other edit - any other code token, any string literal, any other file type, adding or deleting a code file - is refused mechanically and fails this step.
 - Your remit is documentation, comments, and those names only. Judge nothing about the code or the change's intent: review already settled both. Never report on, block for, or send back anything else.`
 
 	prompt := fmt.Sprintf(

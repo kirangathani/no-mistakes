@@ -14,7 +14,13 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-const staleTwoFileEvidence = "Inspected only final files: internal/example/flag.go and cmd/example/main.go."
+// prScopeTestCommand is the configured unit-test command, and
+// prScopeTestEvidence the Testing summary the deterministic Test step records
+// for it at its own (pre-Document) target commit.
+const (
+	prScopeTestCommand  = "nm-pr-scope-test-e2e"
+	prScopeTestEvidence = "Unit tests (`" + prScopeTestCommand + "`) passed."
+)
 
 func writeFinalPRScopeScenario(t *testing.T) string {
 	t.Helper()
@@ -28,22 +34,6 @@ func writeFinalPRScopeScenario(t *testing.T) string {
       risk_level: medium
       risk_rationale: "medium risk because only two source files changed"
       risk_scope: source-or-external
-  - match: "You are validating a code change by driving the product itself. Derive the scenarios this change must satisfy, then run each one against the real running product."
-    text: "two-file test evidence"
-    structured:
-      findings: []
-      summary: "targeted test passed"
-      tested:
-        - "` + staleTwoFileEvidence + `"
-      testing_summary: "Focused validation passed at the test step target commit."
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
   - match: "Find what this change made stale"
     text: "documentation updated"
     edits:
@@ -94,6 +84,14 @@ func writeFinalPRScopeScenario(t *testing.T) string {
 func TestPRWhatChangedScopesToFinalDiffWhileEvidenceStaysStepScoped(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: writeFinalPRScopeScenario(t)})
 	ctx := context.Background()
+
+	// The Test step's evidence is its configured command's result, recorded at
+	// the commit it ran against. The command lives on the trusted default
+	// branch so the branch delta stays the four product and docs files.
+	if err := os.WriteFile(filepath.Join(h.BinDir, prScopeTestCommand), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write e2e test command: %v", err)
+	}
+	pushMainRepoConfig(t, h, "ignore_patterns:\n  - '*.generated.go'\n  - 'vendor/**'\nallow_repo_commands: true\ncommands:\n  test: "+prScopeTestCommand+"\n")
 
 	parentURL := "https://github.com/example/no-mistakes.git"
 	forkURL := "https://github.com/example-fork/no-mistakes.git"
@@ -156,9 +154,16 @@ func TestPRWhatChangedScopesToFinalDiffWhileEvidenceStaysStepScoped(t *testing.T
 		t.Fatalf("final branch files = %q, want %q", got, wantFiles)
 	}
 
-	testPrompt := findInvocationContaining(h.AgentInvocations(), "You are validating a code change")
-	if !strings.Contains(testPrompt, "target commit: "+preDocumentHead) {
-		t.Fatalf("Test evidence was not bound to its pre-Document target %s:\n%s", preDocumentHead, testPrompt)
+	testStep, ok := findStep(run.Steps, types.StepTest)
+	if !ok || testStep.FindingsJSON == nil {
+		t.Fatalf("completed run has no persisted Test findings: %+v", testStep)
+	}
+	testFindings, err := types.ParseFindingsJSON(*testStep.FindingsJSON)
+	if err != nil {
+		t.Fatalf("parse Test findings: %v", err)
+	}
+	if testFindings.TestedHeadSHA != preDocumentHead {
+		t.Fatalf("Test evidence was bound to %s, want its pre-Document target %s", testFindings.TestedHeadSHA, preDocumentHead)
 	}
 	prPrompt := findInvocationContaining(h.AgentInvocations(), "Draft a pull request title and summary for the full branch delta.")
 	for _, want := range append([]string{"target commit: " + run.HeadSHA}, wantFiles...) {
@@ -185,7 +190,7 @@ func TestPRWhatChangedScopesToFinalDiffWhileEvidenceStaysStepScoped(t *testing.T
 	if next := strings.Index(whatChangedSection[len("## What Changed"):], "\n## "); next >= 0 {
 		whatChangedSection = whatChangedSection[:len("## What Changed")+next]
 	}
-	if strings.Contains(whatChangedSection, staleTwoFileEvidence) {
+	if strings.Contains(whatChangedSection, prScopeTestEvidence) {
 		t.Fatalf("stale pre-Document Test evidence leaked into the final-diff-scoped What Changed narrative:\n%s", whatChangedSection)
 	}
 
@@ -201,7 +206,7 @@ func TestPRWhatChangedScopesToFinalDiffWhileEvidenceStaysStepScoped(t *testing.T
 	if !strings.Contains(body, "## Testing") {
 		t.Fatalf("final PR body must restore the deterministic Testing section:\n%s", body)
 	}
-	if !strings.Contains(body, "Focused validation passed at the test step target commit.") {
+	if !strings.Contains(body, prScopeTestEvidence) {
 		t.Fatalf("Testing section must retain the Test step's own recorded evidence:\n%s", body)
 	}
 	if !strings.Contains(body, "## Pipeline") {

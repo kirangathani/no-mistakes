@@ -1,13 +1,14 @@
 # no-mistakes' own dogfood config.
-# Local Test is intentionally empty, so the Test step (which only runs
-# configured commands) is skipped here. Broad race-enabled Go coverage stays in
-# remote CI (`go test -race ./...` in .github/workflows/ci.yml) and remains
-# mandatory before a PR is ready. See docs/src/content/docs/reference/repo-config.md
-# (commands.test) and docs/src/content/docs/reference/pipeline-steps.md (Test).
+# Unit tests run locally (the Test step runs only configured commands) and in
+# remote CI (`go test -race ./...` in .github/workflows/ci.yml), which also
+# catches what only fails off this machine. See
+# docs/src/content/docs/reference/repo-config.md (commands.test) and
+# docs/src/content/docs/reference/pipeline-steps.md (Test).
 # Lint and format stay explicit so those gates stay deterministic.
 
 commands:
   lint: "make lint"
+  test: "go test ./..."
   format: "gofmt -w ."
 
 # Documentation ownership map for the document step's placement policy.

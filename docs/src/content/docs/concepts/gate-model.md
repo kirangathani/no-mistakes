@@ -113,10 +113,12 @@ reports one. AXI lists those commits in its `pipeline_commits` result field.
 A parked gate accepts these responses:
 
 - `approve` accepts the step's result and continues. It is refused at a
-  protected-path refusal, because approval there would publish unfinished work.
+  protected-path refusal and at a timed-out command, because approval there
+  would publish unfinished or unchecked work.
 - `retry` re-runs the parked step from the top with nothing handed to an agent.
   It is accepted only at a [protected-path](/no-mistakes/reference/repo-config/#protected_paths)
-  refusal, after the operator resolved the reported edit. Every other gate refuses it.
+  refusal, after the operator resolved the reported edit, and at a timed-out
+  command (a `command-timeout` finding; see [`command_timeout`](/no-mistakes/reference/global-config/#command_timeout)). Every other gate refuses it.
 - `skip` marks the step skipped and continues with the next one.
 - `abort` (the TUI's abort key) fails the step and ends the run as failed.
   `no-mistakes axi abort` cancels the run instead of answering the gate.

@@ -106,9 +106,11 @@ func TestCustomGatesJourney(t *testing.T) {
 		if atRegistry == nil {
 			t.Fatalf("run never parked at %s", gateRegistryStep)
 		}
+		// No test command is configured, so Test finishes as skipped; what
+		// matters is that it finished before its gate ran.
 		testStep, ok := findStep(atRegistry.Steps, types.StepTest)
-		if !ok || testStep.Status != types.StepStatusCompleted {
-			t.Errorf("%s parked before test completed (test status=%v)", gateRegistryStep, testStep.Status)
+		if !ok || (testStep.Status != types.StepStatusCompleted && testStep.Status != types.StepStatusSkipped) {
+			t.Errorf("%s parked before test finished (test status=%v)", gateRegistryStep, testStep.Status)
 		}
 
 		// The gate's own failure output is readable through the step log the
@@ -260,6 +262,7 @@ func assertGatedPipelineOrder(t *testing.T, steps []ipc.StepResultInfo) {
 		types.StepTest,
 		gateRegistryStep,
 		types.StepReview,
+		types.StepScreenshots,
 		types.StepDocument,
 		types.StepPush,
 		types.StepPR,

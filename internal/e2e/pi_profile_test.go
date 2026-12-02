@@ -47,8 +47,8 @@ func TestPiRunProfileSurvivesGlobalChangesAcrossEveryDuty(t *testing.T) {
 		t.Fatalf("run did not complete: %+v", run)
 	}
 	invocations := h.AgentInvocations()
-	// Review, Test's evidence turn, and Document.
-	if len(invocations) < 3 {
+	// Review and Document; the deterministic Test step runs no agent.
+	if len(invocations) < 2 {
 		t.Fatalf("insufficient duties: %d", len(invocations))
 	}
 	sawReview, sawLater := false, false

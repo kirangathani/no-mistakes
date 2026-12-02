@@ -9,10 +9,11 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 )
 
-// This repository must not dogfood a complete-suite commands.test (historically
-// go test -race ./...), which burned multi-hour local walks while remote CI
-// already owns the race-enabled full suite.
-func TestDogfoodConfig_NoBroadLocalTestCommand(t *testing.T) {
+// R13: this repository runs its unit tests locally (the Test step runs only
+// configured commands, once per run, never in an agent loop), and the
+// race-enabled full suite stays in remote CI, which also catches what only
+// fails off this machine.
+func TestDogfoodConfig_UnitTestsLocallyRaceSuiteInCI(t *testing.T) {
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -23,8 +24,8 @@ func TestDogfoodConfig_NoBroadLocalTestCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRepo: %v", err)
 	}
-	if got := strings.TrimSpace(cfg.Commands.Test); got != "" {
-		t.Fatalf("dogfood commands.test = %q, want empty; broad regression belongs in remote CI", got)
+	if got := strings.TrimSpace(cfg.Commands.Test); got == "" {
+		t.Fatal("dogfood commands.test is empty, so the Test step would skip local unit tests")
 	}
 
 	raw, err := os.ReadFile(filepath.Join(root, ".no-mistakes.yaml"))

@@ -53,6 +53,10 @@ const (
 	// test_agent_timeout key keeps its name), so a stalled agent cannot leave a
 	// run active forever.
 	DefaultTestAgentTimeout = 30 * time.Minute
+	// DefaultCommandTimeout bounds one configured command invocation (lint,
+	// tests, gates, prepare, format). A command that runs past it is
+	// incomplete: never a pass and never a fail (NM-G).
+	DefaultCommandTimeout = 60 * time.Minute
 	// DefaultDaemonConnectTimeout bounds client IPC connection attempts to a
 	// daemon socket that exists but is not accepting connections.
 	DefaultDaemonConnectTimeout = 3 * time.Second
@@ -141,6 +145,7 @@ type GlobalConfig struct {
 	AgentTimeout            time.Duration     `yaml:"-"`
 	ReviewAgentTimeout      time.Duration     `yaml:"-"`
 	TestAgentTimeout        time.Duration     `yaml:"-"`
+	CommandTimeout          time.Duration     `yaml:"-"`
 	DaemonConnectTimeout    time.Duration     `yaml:"-"`
 	BranchSyncRemoteTimeout time.Duration     `yaml:"-"`
 	// GateReconcileInterval / GateReconcileTimeout bound how often and how
@@ -155,8 +160,14 @@ type GlobalConfig struct {
 	// run session-free so the rereview never resumes the session whose
 	// findings prescribed the fixes it certifies. Default true; set
 	// session_reuse: false to force every invocation cold.
-	SessionReuse  bool          `yaml:"-"`
-	ForgeProfiles ForgeProfiles `yaml:"forge_profiles"`
+	SessionReuse bool `yaml:"-"`
+	// ResumeAfterFix (fork-only, default true; resume_after_fix: false turns
+	// it off) lets a run started by the coding agent's fix commit resume the
+	// previous run, re-checking only what the fix affects, instead of
+	// validating from the start. The fence and the
+	// carry rules are owned by internal/pipeline/resume_after_fix.go.
+	ResumeAfterFix bool          `yaml:"-"`
+	ForgeProfiles  ForgeProfiles `yaml:"forge_profiles"`
 	// RepositoryOverrides scopes machine-local commit and PR-title formats to
 	// canonicalized remote host/owner/repository identities.
 	RepositoryOverrides RepositoryOverrides `yaml:"repository_overrides"`
@@ -201,8 +212,10 @@ type globalConfigRaw struct {
 	AgentTimeout            string                     `yaml:"agent_timeout"`
 	ReviewAgentTimeout      string                     `yaml:"review_agent_timeout"`
 	TestAgentTimeout        string                     `yaml:"test_agent_timeout"`
+	CommandTimeout          string                     `yaml:"command_timeout"`
 	LogLevel                string                     `yaml:"log_level"`
 	SessionReuse            *bool                      `yaml:"session_reuse"`
+	ResumeAfterFix          *bool                      `yaml:"resume_after_fix"`
 	AutoFix                 AutoFixRaw                 `yaml:"auto_fix"`
 	CI                      CIRaw                      `yaml:"ci"`
 	Rebase                  RebaseRaw                  `yaml:"rebase"`
@@ -648,10 +661,12 @@ type Config struct {
 	AgentTimeout          time.Duration
 	ReviewAgentTimeout    time.Duration
 	TestAgentTimeout      time.Duration
+	CommandTimeout        time.Duration
 	GateReconcileInterval time.Duration
 	GateReconcileTimeout  time.Duration
 	LogLevel              string
 	SessionReuse          bool
+	ResumeAfterFix        bool
 	Eval                  Eval
 	Commands              Commands
 	// Gates are the repository's extra checks, already trusted-only by the
@@ -1203,6 +1218,12 @@ review_agent_timeout: "30m"
 # the screenshots the browser tests saved. A stalled turn fails the step
 # instead of leaving the run active.
 test_agent_timeout: "30m"
+
+# Maximum time one configured command (lint, tests, gates, prepare, format) may
+# run. A command that runs past it is incomplete - neither a pass nor a fail:
+# its step parks, approval is refused, and retry runs it again; a second
+# timeout of the same command stops the run as an infrastructure problem.
+command_timeout: "60m"
 
 # Maximum time a CLI client waits for an existing daemon socket to accept a
 # connection before failing instead of hanging.
@@ -2025,12 +2046,14 @@ func DefaultGlobalConfig() *GlobalConfig {
 		AgentTimeout:            DefaultAgentTimeout,
 		ReviewAgentTimeout:      DefaultReviewAgentTimeout,
 		TestAgentTimeout:        DefaultTestAgentTimeout,
+		CommandTimeout:          DefaultCommandTimeout,
 		DaemonConnectTimeout:    DefaultDaemonConnectTimeout,
 		BranchSyncRemoteTimeout: DefaultBranchSyncRemoteTimeout,
 		GateReconcileInterval:   DefaultGateReconcileInterval,
 		GateReconcileTimeout:    DefaultGateReconcileTimeout,
 		LogLevel:                "info",
 		SessionReuse:            true,
+		ResumeAfterFix:          true,
 		Eval:                    evalDefaults(),
 	}
 }
@@ -2292,6 +2315,13 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 		}
 		cfg.TestAgentTimeout = d
 	}
+	if raw.CommandTimeout != "" {
+		d, err := parsePositiveDuration("command_timeout", raw.CommandTimeout)
+		if err != nil {
+			return nil, err
+		}
+		cfg.CommandTimeout = d
+	}
 	if raw.DaemonConnectTimeout != "" {
 		d, err := parsePositiveDuration("daemon_connect_timeout", raw.DaemonConnectTimeout)
 		if err != nil {
@@ -2325,6 +2355,9 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	}
 	if raw.SessionReuse != nil {
 		cfg.SessionReuse = *raw.SessionReuse
+	}
+	if raw.ResumeAfterFix != nil {
+		cfg.ResumeAfterFix = *raw.ResumeAfterFix
 	}
 	if raw.ForgeProfiles != nil {
 		profiles, err := normalizeForgeProfiles(raw.ForgeProfiles)
@@ -3137,10 +3170,12 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		AgentTimeout:          global.AgentTimeout,
 		ReviewAgentTimeout:    global.ReviewAgentTimeout,
 		TestAgentTimeout:      global.TestAgentTimeout,
+		CommandTimeout:        global.CommandTimeout,
 		GateReconcileInterval: global.GateReconcileInterval,
 		GateReconcileTimeout:  global.GateReconcileTimeout,
 		LogLevel:              global.LogLevel,
 		SessionReuse:          global.SessionReuse,
+		ResumeAfterFix:        global.ResumeAfterFix,
 		// Eval is global-only by design (see GlobalConfig.Eval), so it is
 		// copied straight through with no repository override step.
 		Eval:           global.Eval,

@@ -41,6 +41,10 @@ type StepContext struct {
 	// round eligible for the deep first review (review.deep), so every later
 	// round, every resumed run, and eval replay keep the single-review contract.
 	FirstReviewRound bool
+	// Resume is set when this run resumes the previous one after the coding
+	// agent's fix commit (resume.go); steps then re-check only what the fix
+	// affects. Nil means validate everything.
+	Resume *ResumeContext
 	// FinalizingAnswers is true when re-executing after a types.ActionAnswer
 	// response: every question the reviewer left open has been answered, and
 	// the step resumes the SAME reviewer session with those answers so it can

@@ -3,6 +3,7 @@ package pipeline
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -83,18 +84,41 @@ func HasUnreadableReviewQuestionHistory(findingsJSON string) bool {
 // approvalRefusal reports why Approve is rejected at a gate, or "" when it is
 // accepted.
 func approvalRefusal(step types.StepName, findingsJSON string) string {
-	if HasProtectedPathRefusal(findingsJSON) {
+	switch {
+	case HasProtectedPathRefusal(findingsJSON):
 		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use retry to re-run %s; approval would skip unfinished work", step)
+	case HasCommandTimeout(findingsJSON):
+		return fmt.Sprintf("cannot approve %s: a command timed out, so its result is incomplete - neither a pass nor a fail; use retry to run it again, or abort", step)
 	}
 	return ""
 }
 
 // RetryAllowed reports whether a gate accepts types.ActionRetry. Retry exists
-// only where the removed fix action meant "try again" rather than "hand these
-// findings to a fixer": a protected-path refusal. Everywhere else the coding
-// agent fixes, commits, and re-attaches.
+// only where "try again" is the answer rather than a code change: a
+// protected-path refusal and a timed-out command.
+// Everywhere else the coding agent fixes, commits, and re-attaches.
 func RetryAllowed(findingsJSON string) bool {
-	return HasProtectedPathRefusal(findingsJSON)
+	return HasProtectedPathRefusal(findingsJSON) || HasCommandTimeout(findingsJSON)
+}
+
+// CommandTimeoutFindingID marks a configured command that ran past
+// command_timeout. Its result is incomplete: approval is refused (it would be
+// a pass) and retry runs it again.
+const CommandTimeoutFindingID = "command-timeout"
+
+// HasCommandTimeout identifies a gate parked on a timed-out command.
+func HasCommandTimeout(findingsJSON string) bool {
+	return hasFindingID(findingsJSON, CommandTimeoutFindingID)
+}
+
+// CommandTimeoutError is a configured command cut off by command_timeout.
+type CommandTimeoutError struct {
+	Command string
+	Timeout time.Duration
+}
+
+func (e *CommandTimeoutError) Error() string {
+	return fmt.Sprintf("command timed out after %s: %s", e.Timeout, e.Command)
 }
 
 type ProtectedPathError struct {

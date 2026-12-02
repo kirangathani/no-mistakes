@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/safeurl"
@@ -294,7 +295,24 @@ func runShellCommand(ctx context.Context, dir, cmdStr string) (string, int, erro
 }
 
 func runStepShellCommand(sctx *pipeline.StepContext, cmdStr string) (string, int, error) {
-	return runShellCommandWithProcessEnv(sctx.Ctx, sctx.WorkDir, stepEnvironment(sctx), cmdStr)
+	return runBoundedShellCommand(sctx, stepEnvironment(sctx), cmdStr)
+}
+
+// runBoundedShellCommand runs a configured command under command_timeout. A
+// command cut off by it returns *pipeline.CommandTimeoutError: the result is
+// incomplete, never a pass and never a fail (NM-G).
+func runBoundedShellCommand(sctx *pipeline.StepContext, env []string, cmdStr string) (string, int, error) {
+	timeout := config.DefaultCommandTimeout
+	if sctx.Config != nil && sctx.Config.CommandTimeout > 0 {
+		timeout = sctx.Config.CommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(sctx.Ctx, timeout)
+	defer cancel()
+	output, exitCode, err := runShellCommandWithProcessEnv(ctx, sctx.WorkDir, env, cmdStr)
+	if ctx.Err() == context.DeadlineExceeded && sctx.Ctx.Err() == nil {
+		return output, -1, &pipeline.CommandTimeoutError{Command: cmdStr, Timeout: timeout}
+	}
+	return output, exitCode, err
 }
 
 func runShellCommandWithEnv(ctx context.Context, dir string, env []string, cmdStr string) (string, int, error) {

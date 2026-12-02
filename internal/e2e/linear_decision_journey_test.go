@@ -85,17 +85,14 @@ func TestDeclinedFindingFollowedByDocumentEditDoesNotRestartReview(t *testing.T)
 	}
 	invocations := h.AgentInvocations()
 	var reviewCount int
-	var testDecision, documentDecision bool
+	var documentDecision bool
 	for _, inv := range invocations {
 		if strings.Contains(inv.Prompt, "Review the code changes and return structured findings") {
 			reviewCount++
 		}
-		// Test runs before Review, so it cannot know the decision; Document,
-		// the one step after it, must carry the declined finding, the decision's
-		// precedence over intent, and guidance not to undo what the human chose.
-		if strings.Contains(inv.Prompt, "You are validating a code change by driving the product itself") {
-			testDecision = testDecision || hasJourneyDecisionContext(inv.Prompt)
-		}
+		// Document, the agent step after Review, must carry the declined
+		// finding, the decision's precedence over intent, and guidance not to
+		// undo what the human chose. Test runs no agent.
 		if strings.Contains(inv.Prompt, "Find what this change made stale") {
 			documentDecision = hasJourneyDecisionContext(inv.Prompt)
 		}
@@ -103,18 +100,20 @@ func TestDeclinedFindingFollowedByDocumentEditDoesNotRestartReview(t *testing.T)
 	if reviewCount != 1 {
 		t.Errorf("review turns = %d, want the initial review only", reviewCount)
 	}
-	if testDecision || !documentDecision {
-		t.Errorf("decision plus respect guidance must reach Document (after Review) and not Test (before it): test=%v document=%v", testDecision, documentDecision)
+	if !documentDecision {
+		t.Errorf("decision plus respect guidance must reach Document (after Review)")
 	}
 	if got := h.UpstreamBranchSHA(branch); got != run.HeadSHA {
 		t.Errorf("published head %s, want %s", got, run.HeadSHA)
 	}
-	for _, stepName := range []types.StepName{types.StepReview, types.StepTest, types.StepDocument, types.StepPush} {
+	for _, stepName := range []types.StepName{types.StepReview, types.StepDocument, types.StepPush} {
 		step, ok := findStep(run.Steps, stepName)
 		if !ok || step.Status != types.StepStatusCompleted {
 			t.Errorf("step %s not completed: %+v", stepName, step)
 		}
 	}
+	// No test command is configured, so the deterministic Test step skips.
+	assertStepsSkipped(t, run.Steps, types.StepTest)
 	doc, err := h.runGit(context.Background(), h.UpstreamDir, "show", "refs/heads/"+branch+":README.md")
 	if err != nil || string(doc) != "# Corrected feature documentation\n" {
 		t.Errorf("published post-review documentation = %q, error %v", doc, err)
@@ -123,7 +122,7 @@ func TestDeclinedFindingFollowedByDocumentEditDoesNotRestartReview(t *testing.T)
 	if err != nil || string(feature) != "incorrect feature\n" {
 		t.Errorf("published declined file = %q, error %v", feature, err)
 	}
-	t.Logf("completed run %s; review turns %d; declined file %q; post-review documentation %q; decision in Test %v, Document %v; published head %s", run.ID, reviewCount, feature, doc, testDecision, documentDecision, run.HeadSHA)
+	t.Logf("completed run %s; review turns %d; declined file %q; post-review documentation %q; decision in Document %v; published head %s", run.ID, reviewCount, feature, doc, documentDecision, run.HeadSHA)
 }
 
 func hasJourneyDecisionContext(prompt string) bool {

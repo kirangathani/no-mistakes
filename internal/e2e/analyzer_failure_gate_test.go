@@ -20,41 +20,12 @@ import (
 func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
 	scenario := filepath.Join(t.TempDir(), "analyzer-failure-gate.yaml")
 	content := `actions:
+  - match: "You are checking screenshots that this change's browser tests saved."
+    text: "screenshots unavailable"
+    structured_raw: '{"screenshots":[]}'
   - match: "report only what you could not resolve.\n\nContext:\n- branch: analyzer-document-malformed-output"
     text: "documentation unavailable"
     structured_raw: '{"summary":123}'
-  - match: "You are validating a code change by driving the product itself. Derive the scenarios this change must satisfy, then run each one against the real running product.\n\nContext:\n- branch: analyzer-document-malformed-output"
-    text: "tests passed"
-    structured:
-      findings: []
-      summary: "targeted test passed"
-      tested:
-        - "fakeagent: targeted test"
-      testing_summary: "targeted validation passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
-  - match: "You are validating a code change by driving the product itself. Derive the scenarios this change must satisfy, then run each one against the real running product.\n\nContext:\n- branch: analyzer-review-null-findings"
-    text: "tests passed"
-    structured:
-      findings: []
-      summary: "targeted test passed"
-      tested:
-        - "fakeagent: targeted test"
-      testing_summary: "targeted validation passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
   - match: "branch: analyzer-review-null-findings"
     text: "review unavailable"
     structured_raw: '{"findings":null,"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}'
@@ -65,16 +36,20 @@ func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
       risk_level: low
       risk_rationale: "no source risks"
       risk_scope: source-or-external
-  - match: "You are validating a code change by driving the product itself."
-    text: "tests unavailable"
-    structured_raw: '{"findings":[],"summary":""}'
 `
 	if err := os.WriteFile(scenario, []byte(content), 0o644); err != nil {
 		t.Fatalf("write scenario: %v", err)
 	}
 
 	h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: scenario})
-	h.CommitChange("main", ".no-mistakes.yaml", "ignore_patterns:\n  - '*.generated.go'\n", "ignore generated test fixture")
+	// The trusted browser-test command saves one screenshot, with its
+	// expectation, only on the branch that carries screenshots.txt, so only
+	// that branch reaches the Screenshots step's agent turn.
+	browserTest := "#!/bin/sh\n[ -f screenshots.txt ] || exit 0\nprintf 'not a real image' > \"$NO_MISTAKES_SCREENSHOT_DIR/login.png\"\nprintf 'the login form is visible\\n' > \"$NO_MISTAKES_SCREENSHOT_DIR/login.txt\"\n"
+	if err := os.WriteFile(filepath.Join(h.BinDir, "nm-analyzer-browser-test-e2e"), []byte(browserTest), 0o755); err != nil {
+		t.Fatalf("write e2e browser test command: %v", err)
+	}
+	h.CommitChange("main", ".no-mistakes.yaml", "ignore_patterns:\n  - '*.generated.go'\ncommands:\n  test_browser: nm-analyzer-browser-test-e2e\n", "ignore generated test fixture; run browser tests")
 	if out, err := h.runGit(context.Background(), h.WorkDir, "push", "origin", "main"); err != nil {
 		t.Fatalf("push trusted test config: %v\n%s", err, out)
 	}
@@ -101,10 +76,10 @@ func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
 			changePath: "review.txt",
 		},
 		{
-			branch:     "analyzer-test-incomplete-evidence",
-			step:       types.StepTest,
-			stepError:  "validate test analyzer findings",
-			changePath: "test.txt",
+			branch:     "analyzer-screenshots-unjudged",
+			step:       types.StepScreenshots,
+			stepError:  "validate screenshot check",
+			changePath: "screenshots.txt",
 		},
 	} {
 		t.Run(string(tc.step), func(t *testing.T) {

@@ -23,6 +23,9 @@ import (
 // and a direct gate push. Every attempt must fail before creating a repo, run,
 // remote, worktree, or gate ref.
 func TestGateStepCannotStartRecursivePipeline(t *testing.T) {
+	// The claude and codex wrappers read the prompt and probe from Document.
+	// The others cannot, so they probe from the run's first agent turn, which
+	// is Review: the deterministic Test step launches no agent.
 	adapters := []struct {
 		name          string
 		agent         string
@@ -32,12 +35,12 @@ func TestGateStepCannotStartRecursivePipeline(t *testing.T) {
 	}{
 		{name: "claude", agent: "claude", executable: "claude", expectedPhase: "document", completes: true},
 		{name: "codex", agent: "codex", executable: "codex", expectedPhase: "document", completes: true},
-		{name: "rovodev", agent: "rovodev", executable: "rovodev", expectedPhase: "test"},
-		{name: "opencode", agent: "opencode", executable: "opencode", expectedPhase: "test", completes: true},
-		{name: "pi", agent: "pi", executable: "pi", expectedPhase: "test"},
-		{name: "copilot", agent: "copilot", executable: "copilot", expectedPhase: "test"},
-		{name: "cursor", agent: "cursor", executable: "acpx", expectedPhase: "test"},
-		{name: "explicit-acp", agent: "acp:fixture", executable: "acpx", expectedPhase: "test"},
+		{name: "rovodev", agent: "rovodev", executable: "rovodev", expectedPhase: "review"},
+		{name: "opencode", agent: "opencode", executable: "opencode", expectedPhase: "review", completes: true},
+		{name: "pi", agent: "pi", executable: "pi", expectedPhase: "review"},
+		{name: "copilot", agent: "copilot", executable: "copilot", expectedPhase: "review"},
+		{name: "cursor", agent: "cursor", executable: "acpx", expectedPhase: "review"},
+		{name: "explicit-acp", agent: "acp:fixture", executable: "acpx", expectedPhase: "review"},
 	}
 	for _, adapter := range adapters {
 		t.Run(adapter.name, func(t *testing.T) {

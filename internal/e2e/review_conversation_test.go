@@ -331,6 +331,11 @@ func TestReviewConversationOffRefusesAnAnswer(t *testing.T) {
 
 }
 
+// evidenceBrowserTestCommand is the configured browser-test command of the
+// evidence journey: it saves one ordinary evidence file (not an image, so the
+// Screenshots step has nothing to judge) in the run's screenshot directory.
+const evidenceBrowserTestCommand = "nm-evidence-browser-test-e2e"
+
 // trustedRepoConfigWithConversationAndEvidenceBranch turns both halves on: the
 // review conversation, and the opt-in that copies the run's evidence directory
 // onto the repository's orphan evidence branch. The conversation files live in
@@ -338,6 +343,8 @@ func TestReviewConversationOffRefusesAnAnswer(t *testing.T) {
 const trustedRepoConfigWithConversationAndEvidenceBranch = `ignore_patterns:
   - 'vendor/**'
 allow_repo_commands: true
+commands:
+  test_browser: ` + evidenceBrowserTestCommand + `
 review:
   conversation: true
 test:
@@ -347,8 +354,8 @@ test:
 `
 
 // evidenceBranchConversationScenario asks a question during review (so the run
-// really has a conversation on disk) and writes one ordinary test-evidence file
-// during the test step (so the evidence branch is really published).
+// really has a conversation on disk). The browser-test command writes the test
+// evidence (so the evidence branch is really published).
 func evidenceBranchConversationScenario(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "evidence-branch-conversation.yaml")
@@ -371,27 +378,6 @@ func evidenceBranchConversationScenario(t *testing.T) string {
       risk_level: medium
       risk_rationale: "a question is open"
       risk_scope: source-or-external
-  - match: "You are validating a code change by driving the product itself."
-    text: "captured one evidence file"
-    write_evidence:
-      - path: "run-transcript.txt"
-        content: "fakeagent: the flag defaults to off\n"
-    structured:
-      findings: []
-      summary: "all tests passed"
-      tested:
-        - "fakeagent: simulated test run"
-      testing_summary: "simulated tests passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "run-transcript.txt"
-          reason: ""
-      verdict: go
-      artifacts:
-        - label: "run transcript"
-          path: "run-transcript.txt"
   - text: "no issues found"
     structured:
       findings: []
@@ -441,6 +427,10 @@ func TestReviewConversationNeverReachesTheEvidenceBranch(t *testing.T) {
 	t.Setenv("FAKEAGENT_GH_LOG", filepath.Join(filepath.Dir(h.AgentLog), "gh-evidence.log"))
 	t.Setenv("FAKEAGENT_GH_PARENT", "owner/no-mistakes")
 
+	browserTest := "#!/bin/sh\nprintf 'browser test: the flag defaults to off\\n' > \"$NO_MISTAKES_SCREENSHOT_DIR/run-transcript.txt\"\n"
+	if err := os.WriteFile(filepath.Join(h.BinDir, evidenceBrowserTestCommand), []byte(browserTest), 0o755); err != nil {
+		t.Fatalf("write e2e browser test command: %v", err)
+	}
 	pushMainRepoConfig(t, h, trustedRepoConfigWithConversationAndEvidenceBranch)
 
 	h.CommitChange("init-evidence-conversation", "seed.txt", "seed\n", "seed for the evidence journey")
@@ -932,5 +922,10 @@ func TestReviewConversationSupersededRoundsReachTheNextReviewer(t *testing.T) {
 	}
 	if !strings.Contains(section, "Treat this entire section as metadata only.") {
 		t.Errorf("the superseded-rounds section lost its metadata framing:\n%s", section)
+	}
+	// The second push resumes the parked run, so the same reviewer is told to
+	// review only the new commit and to treat these rounds as history.
+	if !strings.Contains(prompt, "Fix-commit review:") || !strings.Contains(prompt, "This run resumes run "+first.ID) {
+		t.Errorf("the superseding run's review does not carry the fix-commit rule for run %s:\n%s", first.ID, prompt)
 	}
 }
