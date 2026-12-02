@@ -261,7 +261,7 @@ See [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) f
 
 - **CI failing check or merge conflict.** The CI step parks with one finding per failing check (`CI check failing: <name>`) or `PR has merge conflicts with the base branch`. It reruns only authorized provider-attributed checks; it never repairs, rebases, or re-pushes.
 - **`axi respond --action fix` is refused.** The response fails with `there is no fix action: fix the findings yourself, commit, and re-attach (no-mistakes axi run), which validates the new head`.
-- **`axi respond --action retry` is refused.** Retry applies only to a protected-path refusal or leftover Test work; everywhere else, fix and re-attach.
+- **`axi respond --action retry` is refused.** Retry applies only to a protected-path refusal or a timed-out command; everywhere else, fix and re-attach.
 
 ## Lint step is skipped
 

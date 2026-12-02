@@ -1,10 +1,17 @@
 package steps
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/jpeg" // decoders for screenshotApprovalKey
+	_ "image/png"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,8 +33,10 @@ import (
 // No images: skipped. An image without an expectation: parks without an agent
 // turn. A failing image: one error finding each, and the step parks.
 //
-// Pixel comparison against approved images is not implemented; every image
-// is judged by the agent.
+// An image pixel-identical to one this check already passed in the repository
+// for the same name and expectation passes with no agent turn (NM-D2); every
+// image the agent passes is recorded for that comparison. The comparison is
+// exact: one differing pixel sends the image to the agent.
 type ScreenshotsStep struct{}
 
 func (s *ScreenshotsStep) Name() types.StepName { return types.StepScreenshots }
@@ -55,6 +64,15 @@ type screenshot struct {
 }
 
 func (s *ScreenshotsStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
+	outcome, err := s.execute(sctx)
+	if err == nil {
+		// Only an interrupted attempt needs its journal.
+		finishJournal(journalPath(sctx.EvidenceDir, s.Name()))
+	}
+	return outcome, err
+}
+
+func (s *ScreenshotsStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
 	}
@@ -91,15 +109,60 @@ func (s *ScreenshotsStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOut
 		return screenshotsOutcome(sctx, nil, missing)
 	}
 
-	sctx.Log(fmt.Sprintf("checking %d screenshot(s) against their expectations", len(shots)))
-	verdicts, err := runScreenshotJudge(sctx, shots)
-	if err != nil {
-		return nil, err
+	keys := make(map[string]screenshotKey, len(shots))
+	canCompare := sctx.DB != nil && sctx.Repo != nil
+	var toJudge []screenshot
+	for _, shot := range shots {
+		key, ok := screenshotApprovalKey(shot)
+		if ok && canCompare {
+			keys[shot.Name] = key
+			if approved, err := sctx.DB.ScreenshotApproved(sctx.Repo.ID, shot.Name, key.expectation, key.pixels); err == nil && approved {
+				continue
+			}
+		}
+		toJudge = append(toJudge, shot)
+	}
+	if identical := len(shots) - len(toJudge); identical > 0 {
+		sctx.Log(fmt.Sprintf("%d screenshot(s) are pixel-identical to images the screenshot check already passed; not judging them again", identical))
+	}
+	// The progress journal (agent_progress.go): an attempt resuming one a
+	// dropped connection interrupted keeps the verdicts already given.
+	journal, journalLines := startJournal(sctx, s.Name())
+	verdicts := screenshotJournalVerdicts(journalLines, toJudge)
+	if len(verdicts) > 0 {
+		sctx.Log(fmt.Sprintf("resuming an interrupted screenshot check: %d screenshot(s) were already judged in its journal", len(verdicts)))
+		remaining := toJudge[:0:0]
+		for _, shot := range toJudge {
+			if _, ok := verdicts[shot.Name]; !ok {
+				remaining = append(remaining, shot)
+			}
+		}
+		toJudge = remaining
+	}
+	if len(toJudge) > 0 {
+		sctx.Log(fmt.Sprintf("checking %d screenshot(s) against their expectations", len(toJudge)))
+		judged, err := runScreenshotJudge(sctx, toJudge, journal)
+		if err != nil {
+			return nil, err
+		}
+		for name, v := range judged {
+			verdicts[name] = v
+		}
 	}
 	var findings []Finding
 	var scenarios []types.TestScenario
 	for _, shot := range shots {
-		v := verdicts[shot.Name]
+		v, judged := verdicts[shot.Name]
+		if !judged {
+			pass := true
+			v = screenshotVerdict{File: shot.Name, Pass: &pass, Reason: "pixel-identical to an image the screenshot check already passed for this expectation"}
+		} else if *v.Pass {
+			if key, ok := keys[shot.Name]; ok {
+				if err := sctx.DB.ApproveScreenshot(sctx.Repo.ID, shot.Name, key.expectation, key.pixels, sctx.Run.ID); err != nil {
+					sctx.LogFile(fmt.Sprintf("warning: could not record the approved screenshot %s: %v", shot.Name, err))
+				}
+			}
+		}
 		reason := strings.TrimSpace(v.Reason)
 		result := types.ScenarioResultPass
 		if !*v.Pass {
@@ -225,12 +288,12 @@ var screenshotCheckSchema = json.RawMessage(`{
 
 // runScreenshotJudge runs the one judging turn, rerunning it once with the
 // validation error when its answer does not judge every image exactly once.
-func runScreenshotJudge(sctx *pipeline.StepContext, shots []screenshot) (map[string]screenshotVerdict, error) {
+func runScreenshotJudge(sctx *pipeline.StepContext, shots []screenshot, journal string) (map[string]screenshotVerdict, error) {
 	timeout := config.DefaultTestAgentTimeout
 	if sctx.Config != nil && sctx.Config.TestAgentTimeout > 0 {
 		timeout = sctx.Config.TestAgentTimeout
 	}
-	prompt := screenshotCheckPrompt(sctx, shots)
+	prompt := screenshotCheckPrompt(sctx, shots) + screenshotJournalSection(journal)
 	turnPrompt := prompt
 	var lastErr error
 	for attempt := 1; attempt <= screenshotCheckMaxAttempts; attempt++ {
@@ -341,4 +404,38 @@ func parseScreenshotVerdicts(result *agent.Result, shots []screenshot) (map[stri
 		return nil, errors.New(strings.Join(issues, "; "))
 	}
 	return verdicts, nil
+}
+
+// screenshotKey identifies an approved image: its expectation and its pixels.
+type screenshotKey struct {
+	expectation string
+	pixels      string
+}
+
+// screenshotApprovalKey hashes an image's expectation and decoded pixels, so
+// two encodings of the same picture match and any differing pixel does not.
+// A format the standard library cannot decode is hashed by its bytes, which
+// can only ever match less often. ok is false when the image cannot be read;
+// it is then judged.
+func screenshotApprovalKey(shot screenshot) (screenshotKey, bool) {
+	data, err := os.ReadFile(shot.Path)
+	if err != nil {
+		return screenshotKey{}, false
+	}
+	exp := sha256.Sum256([]byte(shot.Expectation))
+	key := screenshotKey{expectation: hex.EncodeToString(exp[:])}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		sum := sha256.Sum256(data)
+		key.pixels = "bytes:" + hex.EncodeToString(sum[:])
+		return key, true
+	}
+	bounds := img.Bounds()
+	canvas := image.NewNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+	draw.Draw(canvas, canvas.Bounds(), img, bounds.Min, draw.Src)
+	h := sha256.New()
+	fmt.Fprintf(h, "%dx%d:", bounds.Dx(), bounds.Dy())
+	h.Write(canvas.Pix)
+	key.pixels = "nrgba:" + hex.EncodeToString(h.Sum(nil))
+	return key, true
 }

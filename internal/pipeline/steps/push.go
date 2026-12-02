@@ -27,49 +27,15 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		return nil, err
 	}
 	ctx := sctx.Ctx
-	newHeadSHA := ""
 	if err := sctx.DB.SetRunPushActive(sctx.Run.ID, true); err != nil {
 		return nil, err
 	}
 	defer func() { _ = sctx.DB.SetRunPushActive(sctx.Run.ID, false) }()
 
-	// Run format command if configured (before committing, so changes are formatted).
-	if fmtCmd := sctx.Config.Commands.Format; fmtCmd != "" {
-		if err := ensurePrepared(sctx, s.Name()); err != nil {
-			return nil, fmt.Errorf("prepare formatter dependencies: %w", err)
-		}
-		sctx.Log(fmt.Sprintf("running formatter: %s", fmtCmd))
-		output, exitCode, err := runStepShellCommand(sctx, fmtCmd)
-		if err != nil {
-			sctx.Log(fmt.Sprintf("warning: format command failed: %v: %s", err, output))
-		} else if exitCode != 0 {
-			sctx.Log(fmt.Sprintf("warning: format command exited with code %d: %s", exitCode, output))
-		}
-	}
-
-	// Commit the formatter's output (no agent outside Document may leave changes;
-	// see pipeline.noWriteAgent). Test
-	// evidence is deliberately not among them: it is collected outside the
-	// worktree and published to the orphan evidence branch (internal/evidence),
-	// so no artifact ever enters the pushed branch or the default branch's history.
-	status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
-	if err != nil {
-		return nil, fmt.Errorf("check agent changes: %w", err)
-	}
-	if strings.TrimSpace(status) != "" {
-		sctx.Log("committing agent changes...")
-		if err := stagePipelineChanges(sctx); err != nil {
-			return nil, fmt.Errorf("stage agent changes: %w", err)
-		}
-		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: commit formatter output", sctx.Log); err != nil {
-			return nil, fmt.Errorf("commit agent changes: %w", err)
-		}
-		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
-		if err != nil {
-			return nil, fmt.Errorf("resolve head after commit: %w", err)
-		}
-		newHeadSHA = headSHA
-	}
+	// Push publishes the validated head and nothing else: No Mistakes never
+	// commits anything here. The formatter is a Lint check (lint_format.go),
+	// the Document step commits its own edits, and anything a configured
+	// command left in the worktree is not part of the change.
 
 	// The base check again, against a freshly fetched base: the base may have
 	// moved while the run validated, and No Mistakes never merges it in, so a
@@ -94,7 +60,7 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	if err != nil {
 		return nil, fmt.Errorf("load step results for attestation: %w", err)
 	}
-	if err := publishRunHead(sctx, headBeingPushed, newHeadSHA, attestationSteps); err != nil {
+	if err := publishRunHead(sctx, headBeingPushed, "", attestationSteps); err != nil {
 		return nil, err
 	}
 

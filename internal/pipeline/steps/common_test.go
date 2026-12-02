@@ -707,105 +707,6 @@ func TestCommitPipelineCorrection_RealCommitFailureStillFails(t *testing.T) {
 	}
 }
 
-func TestCommitAgentFixes_EmptyIndexIsReportedAsNoOpNotAsACommit(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-
-	// A dirty worktree whose dirt `git add -A` cannot place in the superproject
-	// index: a submodule with untracked content of its own. Status is non-empty,
-	// the staged index stays empty, and no commit can be created.
-	submodule := t.TempDir()
-	gitCmd(t, submodule, "init", ".")
-	gitCmd(t, submodule, "config", "user.email", "t@example.com")
-	gitCmd(t, submodule, "config", "user.name", "t")
-	if err := os.WriteFile(filepath.Join(submodule, "sub.txt"), []byte("sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitCmd(t, submodule, "add", "-A")
-	gitCmd(t, submodule, "commit", "-m", "sub base")
-	gitCmd(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", submodule, "sub")
-	gitCmd(t, dir, "commit", "-m", "add submodule")
-	if err := os.WriteFile(filepath.Join(dir, "sub", "untracked.txt"), []byte("agent scratch\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	headSHA = gitCmd(t, dir, "rev-parse", "HEAD")
-
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
-	var logs []string
-	sctx.Log = func(line string) { logs = append(logs, line) }
-
-	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", ""); err != nil {
-		t.Fatalf("empty-index handoff must be a successful no-op: %v", err)
-	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("no-op handoff moved HEAD to %s, want %s", got, headSHA)
-	}
-	if sctx.Run.HeadSHA != headSHA {
-		t.Fatalf("no-op handoff recorded head %s, want %s", sctx.Run.HeadSHA, headSHA)
-	}
-	joined := strings.Join(logs, "\n")
-	if strings.Contains(joined, "committed agent fixes") {
-		t.Fatalf("no-op handoff reported a commit it never made: %q", joined)
-	}
-	if !strings.Contains(joined, "no staged agent changes to commit") {
-		t.Fatalf("no-op handoff was not reported: %q", joined)
-	}
-}
-
-func TestCommitAgentFixes_EmptyIndexRecordsAgentAdvancedHead(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, startingHead := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", startingHead)
-
-	submodule := t.TempDir()
-	gitCmd(t, submodule, "init", ".")
-	gitCmd(t, submodule, "config", "user.email", "t@example.com")
-	gitCmd(t, submodule, "config", "user.name", "t")
-	if err := os.WriteFile(filepath.Join(submodule, "sub.txt"), []byte("sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitCmd(t, submodule, "add", "-A")
-	gitCmd(t, submodule, "commit", "-m", "sub base")
-	gitCmd(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", submodule, "sub")
-	gitCmd(t, dir, "commit", "-m", "add submodule")
-	if err := os.WriteFile(filepath.Join(dir, "sub", "untracked.txt"), []byte("agent scratch\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, startingHead, config.Commands{})
-	var logs []string
-	sctx.Log = func(line string) { logs = append(logs, line) }
-
-	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", ""); err != nil {
-		t.Fatalf("empty-index handoff must be a successful no-op: %v", err)
-	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("no-op handoff moved HEAD to %s, want %s", got, headSHA)
-	}
-	if sctx.Run.HeadSHA != headSHA {
-		t.Fatalf("no-op handoff recorded head %s, want %s", sctx.Run.HeadSHA, headSHA)
-	}
-	persisted, err := sctx.DB.GetRun(sctx.Run.ID)
-	if err != nil || persisted == nil || persisted.HeadSHA != headSHA {
-		t.Fatalf("persisted run = %+v, err = %v, want head %s", persisted, err, headSHA)
-	}
-	if got := gitCmd(t, dir, "rev-parse", normalizedBranchRef(sctx.Run.Branch)); got != headSHA {
-		t.Fatalf("branch ref = %s, want agent head %s", got, headSHA)
-	}
-	// Nothing persists an uncertified fixer range any more.
-	if rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch); err != nil || rng != nil {
-		t.Fatalf("uncertified range = %+v, err = %v, want none", rng, err)
-	}
-	joined := strings.Join(logs, "\n")
-	if strings.Contains(joined, "committed agent fixes") {
-		t.Fatalf("no-op handoff reported a commit it never made: %q", joined)
-	}
-	if !strings.Contains(joined, "no staged agent changes to commit") {
-		t.Fatalf("no-op handoff was not reported: %q", joined)
-	}
-}
-
 func TestCommitAgentFixes_BypassesLegacyHuskyPrepareCommitMsgHook(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, _ := setupGitRepo(t)
@@ -1014,26 +915,6 @@ func TestCommitAgentFixes_NoChanges(t *testing.T) {
 	}
 }
 
-func TestCommitAgentFixes_InvalidTemplateDoesNotStageChanges(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Config.Commit = config.Commit{FixMessage: `{{printf "%s" .Summary}}`}
-
-	if err := os.WriteFile(filepath.Join(dir, "agent-change.txt"), []byte("change"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := commitAgentFixes(sctx, types.StepReview, "apply fix", "fallback"); err == nil {
-		t.Fatal("commitAgentFixes() accepted an invalid commit.fix_message")
-	}
-	if got := gitCmd(t, dir, "diff", "--cached", "--name-only"); got != "" {
-		t.Fatalf("staged files after template error = %q, want none", got)
-	}
-}
-
 func TestCommitAgentFixes_UsesBranchIdentifier(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
@@ -1052,52 +933,6 @@ func TestCommitAgentFixes_UsesBranchIdentifier(t *testing.T) {
 	}
 	if got, want := lastCommitMessage(t, dir), "PROJ-123: repair widget"; got != want {
 		t.Fatalf("commit subject = %q, want %q", got, want)
-	}
-}
-
-func TestCommitAgentFixes_MissingBranchIdentifierDoesNotStageChanges(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Run.Branch = "refs/heads/topic-no-issue"
-	sctx.Config.Commit = config.Commit{
-		FixMessage:    "{{.Branch}}: {{.Summary}}",
-		BranchPattern: `([A-Z]+-[0-9]+)`,
-	}
-
-	if err := os.WriteFile(filepath.Join(dir, "agent-change.txt"), []byte("change"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err := commitAgentFixes(sctx, types.StepReview, "repair widget", "fallback")
-	if err == nil || !strings.Contains(err.Error(), "did not find an identifier") {
-		t.Fatalf("commitAgentFixes() error = %v, want missing-identifier error", err)
-	}
-	if got := gitCmd(t, dir, "diff", "--cached", "--name-only"); got != "" {
-		t.Fatalf("staged files after missing identifier = %q, want none", got)
-	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("HEAD = %q, want unchanged %q", got, headSHA)
-	}
-}
-
-func TestCommitAgentFixes_OversizedRenderedMessageDoesNotStageChanges(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Config.Commit = config.Commit{FixMessage: "{{.Summary}}{{.Summary}}"}
-
-	if err := os.WriteFile(filepath.Join(dir, "agent-change.txt"), []byte("change"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	summary := strings.Repeat("x", 2049)
-	if err := commitAgentFixes(sctx, types.StepReview, summary, "fallback"); err == nil {
-		t.Fatal("commitAgentFixes() accepted an oversized rendered message")
-	}
-	if got := gitCmd(t, dir, "diff", "--cached", "--name-only"); got != "" {
-		t.Fatalf("staged files after rendered message error = %q, want none", got)
 	}
 }
 

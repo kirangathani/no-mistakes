@@ -146,6 +146,17 @@ var transientNeedles = []struct {
 	{"temporary failure in name resolution", "dns temporary failure"},
 	{"tls handshake", "tls handshake failure"},
 	{"unexpected eof", "unexpected eof"},
+	{"eai_again", "dns temporary failure"},
+	{"enotfound", "dns lookup failed"},
+	{"econnreset", "connection reset"},
+	{"econnrefused", "connection refused"},
+	{"etimedout", "connection timed out"},
+	{"enetunreach", "network unreachable"},
+	{"network is unreachable", "network unreachable"},
+	{"socket hang up", "connection reset"},
+	{"fetch failed", "connection failed"},
+	{"can't reach the api", "connection failed"},
+	{"api error: connection error", "connection failed"},
 	// A model ending its turn with prose instead of the required JSON object
 	// is a stochastic behavior, not a deterministic defect: the step's real
 	// work is typically already complete, so a cold retry succeeds often
@@ -215,4 +226,28 @@ func isTerminalRetryError(msg string) bool {
 		}
 	}
 	return false
+}
+
+// transportLabels are the classifyTransient labels that mean the network or
+// the provider dropped the call, as opposed to a model's malformed answer.
+var transportLabels = map[string]bool{
+	"overloaded_error": true, "rate_limit_error": true, "rate_limited": true, "service_unavailable": true,
+	"connection refused": true, "connection reset": true, "i/o timeout": true, "dns lookup failed": true,
+	"dns temporary failure": true, "tls handshake failure": true, "unexpected eof": true,
+	"connection timed out": true, "network unreachable": true, "connection failed": true,
+}
+
+// IsTransportError reports whether an agent call failed because the network
+// or the provider dropped it (after the adapter's own short retries), so the
+// executor may wait and run the step again (NM-I1). A malformed answer is
+// never one, and neither is a cancellation.
+func IsTransportError(err error) (string, bool) {
+	label, ok := classifyTransient(err)
+	if !ok {
+		return "", false
+	}
+	if transportLabels[label] || strings.HasPrefix(label, "http ") {
+		return label, true
+	}
+	return "", false
 }

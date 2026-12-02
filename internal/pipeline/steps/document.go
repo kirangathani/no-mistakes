@@ -45,6 +45,12 @@ const documentScopeDiscipline = `Scope discipline:
 - Preserve load-bearing user guidance, security rationale, compatibility constraints, and onboarding material. A long document is not a defect by itself; duplication and wrong placement are.
 - Prefer consolidation, deletion, and pointers to the owner over addition and synchronization.`
 
+// Memo keys for the Document step's first-attempt starting point.
+const (
+	documentStartHeadMemo = "document.start_head"
+	documentStartTreeMemo = "document.start_tree"
+)
+
 func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
@@ -74,13 +80,25 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 	// The agent's own edits are the difference between the worktree before
 	// and after its turn, so files earlier commands left behind are never
 	// attributed to it, verified as its edits, or committed by this step.
-	startHead, err := git.HeadSHA(ctx, sctx.WorkDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve head before document: %w", err)
-	}
-	treeBefore, err := pipeline.WorktreeTree(ctx, sctx.WorkDir)
-	if err != nil {
-		return nil, fmt.Errorf("record worktree before document: %w", err)
+	//
+	// An attempt resuming one a dropped connection interrupted keeps the first
+	// attempt's starting point (StepContext.Memo), so the edits the agent made
+	// before the drop are still verified and committed as its own.
+	startHead, treeBefore := sctx.Memo[documentStartHeadMemo], sctx.Memo[documentStartTreeMemo]
+	if sctx.Interruptions == 0 || startHead == "" || treeBefore == "" {
+		startHead, err = git.HeadSHA(ctx, sctx.WorkDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve head before document: %w", err)
+		}
+		treeBefore, err = pipeline.WorktreeTree(ctx, sctx.WorkDir)
+		if err != nil {
+			return nil, fmt.Errorf("record worktree before document: %w", err)
+		}
+		if sctx.Memo != nil {
+			sctx.Memo[documentStartHeadMemo], sctx.Memo[documentStartTreeMemo] = startHead, treeBefore
+		}
+	} else {
+		sctx.Log("resuming an interrupted documentation pass: its earlier edits stay in the worktree and are checked with this attempt's")
 	}
 	result, err := sctx.RunAgentContext(ctx, agent.RunOpts{
 		Prompt:     s.buildPrompt(sctx, baseSHA, ignorePatterns),

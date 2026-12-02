@@ -209,8 +209,12 @@ func (h *Harness) writeGlobalConfig() {
 		h.t.Fatalf("mkdir nm home: %v", err)
 	}
 	binLink := filepath.Join(h.BinDir, h.agentName)
+	// network_probe_hosts: [] keeps the daemon from dialling the real network
+	// when a journey's step fails on purpose (an offline machine would
+	// otherwise wait out network_wait on every one).
 	cfg := fmt.Sprintf(`agent: %s
 log_level: debug
+network_probe_hosts: []
 agent_path_override:
   %s: %s
 `, h.agentName, h.agentName, binLink)

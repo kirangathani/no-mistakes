@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -128,32 +129,75 @@ func runDocumentChecks(sctx *pipeline.StepContext, edits docsguard.Result) error
 	if err := ensurePrepared(sctx, types.StepDocument); err != nil {
 		return fmt.Errorf("prepare document checks: %w", err)
 	}
-	var checks [][2]string
+	type check struct{ label, cmd string }
+	var checks []check
 	if cmd := strings.TrimSpace(sctx.Config.Commands.LintProgram); cmd != "" {
-		checks = append(checks, [2]string{"whole-program lint", cmd})
+		checks = append(checks, check{"whole-program lint", cmd})
 	}
 	if cmd := strings.TrimSpace(sctx.Config.Commands.Lint); cmd != "" {
-		checks = append(checks, [2]string{"per-file lint", strings.ReplaceAll(cmd, lintFilesPlaceholder, shellQuoteAll(edits.CodeFiles))})
+		checks = append(checks, check{"per-file lint", strings.ReplaceAll(cmd, lintFilesPlaceholder, shellQuoteAll(edits.CodeFiles))})
 	}
-	{
-		cmd := strings.TrimSpace(sctx.Config.Commands.TestRelated)
-		if cmd == "" {
-			cmd = strings.TrimSpace(sctx.Config.Commands.Test)
-		}
-		if cmd != "" {
-			checks = append(checks, [2]string{"tests", cmd})
-		}
-	}
-	for _, check := range checks {
-		sctx.Log(fmt.Sprintf("checking document edits: %s: %s", check[0], check[1]))
-		output, exitCode, err := runStepShellCommand(sctx, check[1])
+	for _, c := range checks {
+		sctx.Log(fmt.Sprintf("checking document edits: %s: %s", c.label, c.cmd))
+		output, exitCode, err := runStepShellCommand(sctx, c.cmd)
 		projected := logConfiguredCommandOutput(sctx, output, types.StepDocument)
 		if err != nil {
-			return fmt.Errorf("run %s on document edits: %w", check[0], err)
+			return fmt.Errorf("run %s on document edits: %w", c.label, err)
 		}
 		if exitCode != 0 {
-			return fmt.Errorf("the document edits broke the %s (exit code %d); docs edits must not change behavior\n%s", check[0], exitCode, projected)
+			return fmt.Errorf("the document edits broke the %s (exit code %d); docs edits must not change behavior\n%s", c.label, exitCode, projected)
 		}
+	}
+	return runDocumentTests(sctx, edits.CodeFiles)
+}
+
+// runDocumentTests runs the related tests on the renamed files - with the
+// same NO_MISTAKES_CHANGED_FILES the Test step gives them - or, when there is
+// no related command, the whole unit suite, batched when it names {files}.
+func runDocumentTests(sctx *pipeline.StepContext, codeFiles []string) error {
+	if related := strings.TrimSpace(sctx.Config.Commands.TestRelated); related != "" {
+		return runDocumentTestCommand(sctx, related, stepEnvironmentWith(sctx,
+			"NO_MISTAKES_BASE_SHA="+sctx.Run.HeadSHA,
+			"NO_MISTAKES_CHANGED_FILES="+strings.Join(codeFiles, "\n"),
+		))
+	}
+	test := strings.TrimSpace(sctx.Config.Commands.Test)
+	if test == "" {
+		return nil
+	}
+	if !strings.Contains(test, lintFilesPlaceholder) {
+		return runDocumentTestCommand(sctx, test, stepEnvironment(sctx))
+	}
+	sctx.Log(fmt.Sprintf("checking document edits: tests: %s", test))
+	universe, outcome, err := listTestFiles(sctx)
+	if err != nil {
+		return fmt.Errorf("list test files for the document edits: %w", err)
+	}
+	ledger := newCommandLedger(sctx.Run.HeadSHA)
+	if outcome == nil {
+		batched := batchedCommand{step: types.StepDocument, key: ledgerKeyTest, label: "tests", template: test, env: stepEnvironment(sctx)}
+		if outcome, err = runBatches(sctx, batched, ledger, universe); err != nil {
+			return fmt.Errorf("run tests on document edits: %w", err)
+		}
+	}
+	if outcome != nil {
+		return errors.New("the tests on the document edits ran past command_timeout, so the edits are unverified")
+	}
+	if failed := ledger.failedFiles(); len(failed) > 0 {
+		return fmt.Errorf("the document edits broke the tests in %s; docs edits must not change behavior\n%s", summarizePaths(failed), ledger.failureSummary(types.StepDocument))
+	}
+	return nil
+}
+
+func runDocumentTestCommand(sctx *pipeline.StepContext, cmd string, env []string) error {
+	sctx.Log(fmt.Sprintf("checking document edits: tests: %s", cmd))
+	output, exitCode, err := runBoundedShellCommand(sctx, env, cmd)
+	projected := logConfiguredCommandOutput(sctx, output, types.StepDocument)
+	if err != nil {
+		return fmt.Errorf("run tests on document edits: %w", err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("the document edits broke the tests (exit code %d); docs edits must not change behavior\n%s", exitCode, projected)
 	}
 	return nil
 }

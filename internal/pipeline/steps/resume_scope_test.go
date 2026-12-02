@@ -56,6 +56,14 @@ func resumeFrom(prevHead string, steps map[types.StepName]types.StepStatus) *pip
 	return &pipeline.ResumeContext{FromRunID: "prev-run", PrevHead: prevHead, BaseTip: "tip", Steps: byName}
 }
 
+// scoped sets the fix scope the executor computes when it confirms a resume
+// (pipeline.confirmResumeScope): here, the net diff of a fix without merges.
+func scoped(t *testing.T, dir, head string, r *pipeline.ResumeContext) *pipeline.ResumeContext {
+	t.Helper()
+	r.ScopeFiles = strings.Fields(gitCmd(t, dir, "diff", "--name-only", "--no-renames", r.PrevHead+".."+head))
+	return r
+}
+
 func reviewPrompt(t *testing.T, resume *pipeline.ResumeContext) (string, *pipeline.StepOutcome) {
 	t.Helper()
 	dir, baseSHA, prevHead, headSHA := resumeScopeRepo(t)
@@ -142,7 +150,7 @@ func TestLintStep_ResumeScopesThePerFileProngToTheFixCommit(t *testing.T) {
 		sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{
 			Lint: `for f in {files}; do echo "$f" >> ` + got + `; done`,
 		})
-		sctx.Resume = resumeFrom(prevHead, map[types.StepName]types.StepStatus{types.StepLint: tc.prevLint})
+		sctx.Resume = scoped(t, dir, headSHA, resumeFrom(prevHead, map[types.StepName]types.StepStatus{types.StepLint: tc.prevLint}))
 		if _, err := (&LintStep{}).Execute(sctx); err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +218,7 @@ func TestTestStep_ResumeCarriesOrScopesTheRerun(t *testing.T) {
 				Test:        "echo full >> " + got,
 				TestRelated: `echo "related:$NO_MISTAKES_CHANGED_FILES" >> ` + got,
 			})
-			sctx.Resume = resumeFrom(prevHead, map[types.StepName]types.StepStatus{types.StepTest: types.StepStatusCompleted})
+			sctx.Resume = scoped(t, dir, headSHA, resumeFrom(prevHead, map[types.StepName]types.StepStatus{types.StepTest: types.StepStatusCompleted}))
 			outcome, err := (&TestStep{}).Execute(sctx)
 			if err != nil {
 				t.Fatal(err)
@@ -226,5 +234,41 @@ func TestTestStep_ResumeCarriesOrScopesTheRerun(t *testing.T) {
 				t.Fatalf("a product change did not run only the related tests: %+v, ran %q", outcome, data)
 			}
 		})
+	}
+}
+
+// NM-F3: a fix that merged the base is reviewed by its own commits and each
+// merge's conflict resolution only; the review covers exactly ReviewFiles,
+// never what the merge brought in. A fix without a merge has no such clause.
+func TestReviewStep_MergeFixReviewsOnlyTheResolution(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, prevHead, headSHA := resumeScopeRepo(t)
+	var prompt string
+	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		prompt = opts.Prompt
+		return &agent.Result{Output: json.RawMessage(`{"findings":[],"reviewed_paths":["b.go"],"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}`)}, nil
+	}}
+	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	resume := resumeFrom(prevHead, map[types.StepName]types.StepStatus{types.StepReview: types.StepStatusAwaitingApproval})
+	resume.MergeCommits = []string{"0123abcd"}
+	resume.ReviewFiles = []string{"b.go"}
+	resume.ScopeFiles = []string{"b.go", "both_sides.go"}
+	sctx.Resume = resume
+	outcome, err := (&ReviewStep{}).Execute(sctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"git show --remerge-diff <merge>", "merge commit(s) 0123abcd", "Never review the changes a merge brought in", "--first-parent --no-merges " + prevHead} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("merge fix review prompt lacks %q", want)
+		}
+	}
+	if !slices.Equal(outcome.ReviewablePaths, []string{"b.go"}) {
+		t.Fatalf("reviewable paths = %v, want the resolution's b.go only", outcome.ReviewablePaths)
+	}
+
+	plain, _ := reviewPrompt(t, resumeFrom("", map[types.StepName]types.StepStatus{types.StepReview: types.StepStatusAwaitingApproval}))
+	if strings.Contains(plain, "remerge-diff") {
+		t.Fatal("a fix without a merge got the merge clause")
 	}
 }

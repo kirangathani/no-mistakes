@@ -3,6 +3,9 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,5 +148,83 @@ func TestScreenshotsStep_AnswerMissingAnImageIsRerunOnceThenFails(t *testing.T) 
 	}
 	if !strings.Contains(ag.calls[1].Prompt, `"home.png" was not judged`) {
 		t.Fatalf("the rerun does not quote the validation error:\n%s", ag.calls[1].Prompt)
+	}
+}
+
+// writePNG saves a 4x4 image whose pixel (0,0) is c, encoded at level.
+func writePNG(t *testing.T, path string, c color.NRGBA, level png.CompressionLevel) {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	for i := range img.Pix {
+		img.Pix[i] = 200
+	}
+	img.SetNRGBA(0, 0, c)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := (&png.Encoder{CompressionLevel: level}).Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// NM-D2: an image pixel-identical to one the check already passed for the
+// same name and expectation passes with no agent turn, whatever its encoding;
+// a changed pixel, a changed expectation, or an image the agent failed is
+// judged again.
+func TestScreenshotsStep_PixelIdenticalApprovedImageSkipsTheAgent(t *testing.T) {
+	t.Parallel()
+	pass := `{"screenshots":[{"file":"board.png","pass":true,"reason":"board shows three columns"}]}`
+	fail := `{"screenshots":[{"file":"board.png","pass":false,"reason":"board is blank"}]}`
+	first := newTestContextWithDBRecords(t, judgeAgent(t, pass), t.TempDir(), "", "", config.Commands{})
+	runWith := func(ag agent.Agent, c color.NRGBA, level png.CompressionLevel, expectation string) (*pipeline.StepOutcome, int) {
+		t.Helper()
+		run, err := first.DB.InsertRun(first.Repo.ID, "refs/heads/feature", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sctx := *first
+		sctx.Run = run
+		sctx.EvidenceDir = filepath.Join(t.TempDir(), "evidence", run.ID)
+		calls := 0
+		sctx.Agent = &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
+			calls++
+			return ag.Run(ctx, opts)
+		}}
+		dir := runScreenshotDir(&sctx)
+		writePNG(t, filepath.Join(dir, "board.png"), c, level)
+		if err := os.WriteFile(filepath.Join(dir, "board.txt"), []byte(expectation), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := (&ScreenshotsStep{}).Execute(&sctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return outcome, calls
+	}
+	red := color.NRGBA{R: 255, A: 255}
+	if _, calls := runWith(judgeAgent(t, pass), red, png.NoCompression, "the board shows three columns"); calls != 1 {
+		t.Fatalf("first sight: %d agent turns, want 1", calls)
+	}
+	outcome, calls := runWith(noAgent(t), red, png.BestCompression, "the board shows three columns")
+	if calls != 0 || outcome.NeedsApproval || !strings.Contains(outcome.Findings, "pixel-identical") {
+		t.Fatalf("re-encoded identical image: %d turns, %+v", calls, outcome)
+	}
+	if _, calls := runWith(judgeAgent(t, pass), color.NRGBA{R: 254, A: 255}, png.NoCompression, "the board shows three columns"); calls != 1 {
+		t.Fatalf("one changed pixel: %d agent turns, want 1", calls)
+	}
+	if _, calls := runWith(judgeAgent(t, pass), red, png.NoCompression, "the board shows four columns"); calls != 1 {
+		t.Fatalf("changed expectation: %d agent turns, want 1", calls)
+	}
+	blue := color.NRGBA{B: 255, A: 255}
+	if outcome, calls := runWith(judgeAgent(t, fail), blue, png.NoCompression, "the board shows three columns"); calls != 1 || !outcome.NeedsApproval {
+		t.Fatalf("failing image: %d turns, %+v", calls, outcome)
+	}
+	if _, calls := runWith(judgeAgent(t, pass), blue, png.NoCompression, "the board shows three columns"); calls != 1 {
+		t.Fatalf("an image the agent failed was approved: %d agent turns, want 1", calls)
 	}
 }

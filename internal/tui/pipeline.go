@@ -405,7 +405,7 @@ func renderHelpOverlay(width int, run *ipc.RunInfo, hasAwaitingStep bool, showDi
 		content.WriteString("\n")
 		actions := []helpEntry{
 			{"a", "approve"},
-			{"r", "retry (protected-path refusal or leftover Test work only)"},
+			{"r", "retry (protected-path refusal or a timed-out command only)"},
 			{"s", "skip"},
 			{"x x", "abort (press twice)"},
 		}
