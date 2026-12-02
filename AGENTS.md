@@ -6,13 +6,7 @@ This repository is a Go CLI app named `no-mistakes`.
 The binary entrypoint is `cmd/no-mistakes`; implementation code lives under `internal/`, and the package names there are the layout map (CLI in `internal/cli`, daemon in `internal/daemon`, pipeline and steps in `internal/pipeline`, agent adapters in `internal/agent`, terminal UI in `internal/tui`, shared infrastructure in `internal/git`, `internal/ipc`, `internal/config`, `internal/db`, `internal/paths`, `internal/types`).
 Build, test, and release commands are owned by the `Makefile`; read it for the full target list instead of relying on a copy here.
 
-Safest local verification sequence after non-trivial changes:
-
-- `gofmt -w .`
-- `make lint` (generated-skill drift check plus `go vet`)
-- `go test -race ./...` (the e2e suite is behind the `e2e` build tag and excluded)
-- `make e2e` when touching agent integrations, the e2e harness, or recorded fixtures
-- `go build -o ./bin/no-mistakes ./cmd/no-mistakes`
+Verification: locally run `gofmt -w .`, `make lint` (generated-skill drift check plus `go vet`), and `go test` on the packages you touched; the full `go test -race ./...`, the e2e suite, and the macOS/Windows shards run in CI on the PR, so do not duplicate them locally.
 
 ## Where detail lives
 
