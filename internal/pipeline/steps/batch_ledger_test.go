@@ -328,3 +328,32 @@ func TestTestStep_ResumeRunsFailedTestFilesAndTheRelatedTests(t *testing.T) {
 		}
 	}
 }
+
+// After a network-drop interruption, the attempt's failures may be the drop's
+// doing, so the re-run repeats them; its passes are kept.
+func TestLintStep_AnInterruptedReRunRepeatsTheFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
+	t.Parallel()
+	dir, baseSHA, headSHA := filesRepo(t, "a.go", "bad.go")
+	tmp := t.TempDir()
+	log, healthy := filepath.Join(tmp, "log"), filepath.Join(tmp, "healthy")
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{
+		Lint:      `for f in {files}; do echo "$f" >> ` + log + `; done; case " {files} " in *bad.go*) [ -f ` + healthy + ` ] || exit 1;; esac`,
+		BatchSize: 1,
+	})
+	if outcome, err := (&LintStep{}).Execute(sctx); err != nil || !outcome.NeedsApproval {
+		t.Fatalf("first attempt = %+v, %v", outcome, err)
+	}
+	_ = os.Remove(log)
+	_ = os.WriteFile(healthy, nil, 0o644)
+	sctx.Interruptions = 1
+	outcome, err := (&LintStep{}).Execute(sctx)
+	if err != nil || outcome.NeedsApproval {
+		t.Fatalf("re-run = %+v, %v", outcome, err)
+	}
+	if got := logLines(t, log); !slices.Equal(got, []string{"bad.go"}) {
+		t.Fatalf("re-run checked %q, want only the failed bad.go", got)
+	}
+}

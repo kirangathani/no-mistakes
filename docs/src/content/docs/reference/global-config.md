@@ -679,12 +679,12 @@ While it waits, the run stays on the interrupted step and nothing earlier re-run
 
 ### network_probe_hosts
 
-The `host:port` pairs whose reachability decides that the network is down. A TCP connection to any one of them means it is up.
+The `host:port` pairs whose reachability decides that the network is down. A completed TLS handshake whose certificate verifies for the host, with any one of them, means it is up; a captive portal that accepts the connection does not count. Prefix an entry with `tcp:` (`tcp:proxy.corp:3128`) to accept a plain TCP connect instead, for a proxy, which speaks no TLS itself.
 
 |         |                                                                                       |
 | ------- | ------------------------------------------------------------------------------------- |
 | Type    | list of `host:port`                                                                   |
-| Default | `api.anthropic.com:443`, `api.openai.com:443`, `github.com:443`; or the `HTTPS_PROXY` (or `ALL_PROXY`) host when one is set |
+| Default | `api.anthropic.com:443`, `api.openai.com:443`, `github.com:443`; or `tcp:` plus the `HTTPS_PROXY` (or `ALL_PROXY`) host when one is set |
 
 An empty list (`network_probe_hosts: []`) turns the probe off: the network always reads as up, so only agent transport errors are retried. Behind a proxy that the environment variables do not name, list the proxy here, since the default hosts are dialled directly.
 

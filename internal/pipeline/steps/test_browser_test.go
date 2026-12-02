@@ -270,3 +270,29 @@ func TestTestStep_BrowserFailureNamesTheTest(t *testing.T) {
 		t.Fatalf("finding does not name the failed test: %s", outcome.Findings)
 	}
 }
+
+// After a network-drop interruption, browser tests that failed in the
+// interrupted attempt run again; the ones that passed do not.
+func TestTestStep_AnInterruptedReRunRepeatsTheFailedBrowserTests(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
+	t.Parallel()
+	dir, baseSHA, headSHA := browserRepo(t)
+	log := filepath.Join(t.TempDir(), "log")
+	cmds := config.Commands{TestBrowser: fakeBrowserHarness(t, log, "FAIL_ID=e2e/b.browser.mjs::t3")}
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, cmds)
+	if outcome, err := (&TestStep{}).Execute(sctx); err != nil || !outcome.NeedsApproval {
+		t.Fatalf("first attempt = %+v, %v", outcome, err)
+	}
+	_ = os.Remove(log)
+	sctx.Config.Commands.TestBrowser = fakeBrowserHarness(t, log, "")
+	sctx.Interruptions = 1
+	outcome, err := (&TestStep{}).Execute(sctx)
+	if err != nil || outcome.NeedsApproval {
+		t.Fatalf("re-run = %+v, %v", outcome, err)
+	}
+	if got := logLines(t, log); !slices.Equal(got, []string{"e2e/b.browser.mjs::t3"}) {
+		t.Fatalf("re-run ran %q, want only the failed t3", got)
+	}
+}

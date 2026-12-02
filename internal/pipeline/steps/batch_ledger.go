@@ -114,6 +114,16 @@ func (l *commandLedger) unfinished(universe []string) []string {
 	return out
 }
 
+// forgetFailures clears every fail result, so those files run again.
+func (l *commandLedger) forgetFailures() {
+	for _, e := range l.Files {
+		if e.Result == ledgerFail {
+			e.Result = ""
+		}
+	}
+	l.Failures = nil
+}
+
 // failedFiles lists every file with a fail result, sorted.
 func (l *commandLedger) failedFiles() []string {
 	var out []string

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -66,6 +67,9 @@ type Executor struct {
 	// interrupt holds the network-drop seams (interrupt.go); zero values
 	// mean the production probe and timings.
 	interrupt interruptSeams
+	// agentTurns counts agent turns in flight, so a network drop cancels an
+	// attempt only while an agent is running - never mid-commit or mid-push.
+	agentTurns atomic.Int32
 
 	mu                     sync.Mutex
 	approvalCh             chan approvalResponse // buffered channel for approval responses
@@ -908,7 +912,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 			stepAgent = &noWriteAgent{inner: stepAgent, workDir: workDir, step: stepName}
 		}
 		stepAgent = &gateStepBoundaryAgent{inner: stepAgent, phase: stepName}
-		stepAgent = &lifecycleAgent{inner: stepAgent, onLifecycle: onAgentLifecycle}
+		stepAgent = &lifecycleAgent{inner: stepAgent, onLifecycle: onAgentLifecycle, inflight: &e.agentTurns}
 		stepAgent = &perfRecordingAgent{
 			inner:    stepAgent,
 			db:       e.db,
@@ -1439,6 +1443,7 @@ func (a *gateStepBoundaryAgent) NeutralizesGateInstructions() bool {
 type lifecycleAgent struct {
 	inner       agent.Agent
 	onLifecycle func(agent.LifecycleEvent)
+	inflight    *atomic.Int32
 }
 
 func (a *lifecycleAgent) Name() string {
@@ -1454,6 +1459,10 @@ func (a *lifecycleAgent) Run(ctx context.Context, opts agent.RunOpts) (*agent.Re
 		if a.onLifecycle != nil {
 			a.onLifecycle(event)
 		}
+	}
+	if a.inflight != nil {
+		a.inflight.Add(1)
+		defer a.inflight.Add(-1)
 	}
 	return a.inner.Run(ctx, opts)
 }

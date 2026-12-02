@@ -306,13 +306,22 @@ func runBrowserTests(sctx *pipeline.StepContext, r *testRun, browserCmd string, 
 	}
 	head := sctx.Run.HeadSHA
 	own := loadBrowserCoverage(sctx, sctx.Run.ID, head)
-	retrying := own != nil && len(own.Pending) > 0
+	var rerun []string
+	if own != nil {
+		rerun = own.Pending
+		if sctx.Interruptions > 0 {
+			// The network dropped during the attempt that recorded these
+			// failures, so they may be its doing: run them again.
+			rerun = append(append([]string{}, own.Pending...), own.failedInRun(sctx.Run.ID)...)
+		}
+	}
+	retrying := len(rerun) > 0
 	sel := browserSelection{all: true}
 	var base, prev *browserCoverage
 	var current []plannedTest
 	switch {
 	case retrying:
-		sel = browserSelection{ids: own.Pending, reason: fmt.Sprintf("running the %d browser test(s) the timed-out run did not finish", len(own.Pending))}
+		sel = browserSelection{ids: rerun, reason: fmt.Sprintf("running the %d browser test(s) the interrupted attempt did not finish or that failed while the network dropped", len(rerun))}
 		base = own
 	case sctx.Resume != nil:
 		prev = loadBrowserCoverage(sctx, sctx.Resume.FromRunID, sctx.Resume.PrevHead)
