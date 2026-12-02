@@ -31,11 +31,18 @@ Review flags every newly added violation and requires same-pattern tests encount
 
 ## Network drops
 
-A step can stop part-way when the network drops (wifi lost, laptop asleep). When a step fails, the executor probes the network ([`network_probe_hosts`](/no-mistakes/reference/global-config/#network_probe_hosts)). While no probe host answers, the failure is an interruption, not a result: the run stays on that step, logs that it is waiting, probes every 15 seconds, and once the network is back runs the same step again. Earlier steps never re-run, because the run never left the step. The wait is bounded by [`network_wait`](/no-mistakes/reference/global-config/#network_wait). An agent call that failed with a transport error while the network is reachable (a reset connection, a DNS failure, an overloaded provider) is retried three times with backoff after the adapter's own retries, then fails as before. A configured command's exit code is always a result, and a [read-only guard](#read-only-agent-turns) violation always fails.
+A step can stop part-way when the network drops (wifi lost, laptop asleep). While every step runs, the executor probes the network every 30 seconds with a verified TLS handshake to [`network_probe_hosts`](/no-mistakes/reference/global-config/#network_probe_hosts), which a captive portal cannot fake. An attempt is an interruption, not a result, when:
+
+- it failed and the network is down now, or went down at any point during the attempt, which covers an agent that hung on a dead connection and only timed out after the network returned;
+- an agent turn is running and two probes in a row failed: the attempt is cancelled at once instead of running into the agent's timeout. Only a running agent turn is cut short, never a commit or a push in progress;
+- it is Lint or Test, it parked on failures, the network was up when it started, and it went down during it. A failure that began offline is a result, so working offline still reports real failures;
+- an agent call failed with a transport error (a reset connection, a DNS failure, an overloaded provider) while the network is up, at most three times.
+
+On an interruption the run stays on that step, logs that it is waiting, probes every 15 seconds, and once the network is back runs the same step again. Earlier steps never re-run, because the run never left the step. The wait is bounded by [`network_wait`](/no-mistakes/reference/global-config/#network_wait). A cancelled run, a [read-only guard](#read-only-agent-turns) violation, and every other failure are results as before.
 
 The re-run resumes from the step's recorded progress rather than starting over:
 
-- **Lint, Test:** the results ledger and the browser coverage record keep every finished batch and test.
+- **Lint, Test:** the results ledger and the browser coverage record keep every finished batch and test that passed. What failed during the interrupted attempt runs again, since the drop may have caused it.
 - **Review:** the reviewer appends one line per judged file to a progress journal in the run's evidence directory, outside the worktree and never published. The resumed turn carries those files, with their findings, into the result and reviews only the rest; the coverage gate still decides certification on the union. A line cut off by the drop, or one carrying an invalid finding, is ignored, so that file is reviewed again. A resumed review never takes the deep review.
 - **Screenshots:** per-image verdicts go to a journal the same way, and only unjudged images are judged.
 - **Document:** the first attempt's starting tree is kept, so edits the agent made before the drop are checked and committed as its own.

@@ -207,6 +207,11 @@ func resumeScope(sctx *pipeline.StepContext) []string {
 // untouched file. Otherwise every file runs.
 func startLedger(sctx *pipeline.StepContext, step types.StepName, key string, universe, touched []string, prevPassed bool) *commandLedger {
 	if l := loadCommandLedger(sctx, sctx.Run.ID, step, key, sctx.Run.HeadSHA); l != nil {
+		if sctx.Interruptions > 0 {
+			// The network dropped during the attempt that recorded these
+			// failures, so they may be its doing: run them again.
+			l.forgetFailures()
+		}
 		return l
 	}
 	l := newCommandLedger(sctx.Run.HeadSHA)
