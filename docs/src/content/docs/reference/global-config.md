@@ -62,6 +62,12 @@ session_reuse: true
 
 resume_after_fix: true
 
+network_wait: 12h
+
+network_probe_hosts:
+  - api.anthropic.com:443
+  - github.com:443
+
 worktree_roots:
   /Users/you/src/my-repo: /Users/you/work/my-repo-runs
 
@@ -651,13 +657,36 @@ Daemon log verbosity.
 
 Maximum wall-clock time for one configured command invocation: `commands.prepare`, `commands.lint_program`, `commands.lint`, the Test commands, a repository gate's command, and `commands.format`.
 Default `60m`.
-A command that runs past it is incomplete - neither a pass nor a fail. Lint and repository gates park on a `command-timeout` finding: approval is refused, and `retry` runs the command again. A second timeout of the same command in the same step fails the step as an infrastructure problem rather than a code failure.
+A command that runs past it is incomplete - neither a pass nor a fail. Lint, Test, and repository gates park on a `command-timeout` finding: approval is refused, and `retry` runs the command again. A second timeout of the same command in the same step fails the step as an infrastructure problem rather than a code failure.
+A `{files}` command ([`commands.lint`](/no-mistakes/reference/repo-config/#commandslint), [`commands.test`](/no-mistakes/reference/repo-config/#commandstest)) is bounded per batch and keeps every finished batch's result, so `retry` runs only the files with no result, and the same files timing out twice is the infrastructure failure; browser tests with a [coverage record](/no-mistakes/reference/repo-config/#commandstest_browser) keep every finished test the same way. Whole-program commands always re-run whole.
 
 ### resume_after_fix
 
 Whether a run started by the coding agent's fix commit resumes the previous run instead of validating from the start. Default `true`; set `false` to always validate everything.
-A run resumes only when every condition of the fence holds: the previous run on the branch failed or was cancelled without publishing anything; the new head strictly descends from the head the previous run validated, so every added commit is the fix; the trusted config, intent, PR base, and skips are unchanged; the previous run passed its base check; and the new run's base check sees the same base tip. Any mismatch validates everything.
-A resumed run re-checks only what the fix affects: the per-file lint prong checks only the fix commit's files when the previous lint passed (the whole-program prong always runs); when the previous Test passed, a fix that changed no product file (documentation, or whitespace outside Python, YAML, and Makefiles) carries the Test result, and a product change runs `commands.test_related` with the fix commit's files when it is configured (browser tests re-run whole); and when the previous run's review ran, Review reviews only the fix commit, under a rule that reports only problems the commit introduces or causes and re-raises an earlier finding only when the commit fails to fix it or reintroduces it.
+A run resumes only when every condition of the fence holds: the previous run on the branch failed or was cancelled without publishing anything; the new head strictly descends from the head the previous run validated, and the fix's first-parent history starts there, so every added commit is the fix (an octopus merge refuses); the trusted config, intent, PR base, and skips are unchanged; the previous run passed its base check; and the new run's base check sees the same base tip, or a moved one the fix merged (below). Any mismatch validates everything.
+**An interrupted run on the same head (NM-I3).** When the previous run was cut short at a step - [`network_wait`](#network_wait) expired, or the daemon restarted mid-step - a new run on the same head resumes it even though nothing was committed. Its base check runs as always. Every later step that run finished on its own (not one a human approved or overrode) is carried with its status and findings, and Review only with its recorded approved head, so nothing it covered runs again. The interrupted step resumes from that run's progress: its results ledgers, coverage map, and review or screenshot journal. Steps after it run normally.
+**A merge of the base (NM-F3).** When the base check or Push's dry merge stopped the previous run on a conflict, the coding agent merges the base into its branch and re-attaches. The resume holds when the new head contains the base tip this run's base check saw and every merge's second parent is on the base, so a merge brings in nothing but the base. A base that moved again past the merge, or a merge of anything else, validates everything.
+A resumed run re-checks only what the fix affects. The fix's files are the net diff from the validated head; with a merge, they are the files the fix's own commits changed, plus each merge's conflict resolution (`git show --remerge-diff`), plus, for tests and lint, the files both sides of the merge changed. Then:
+- **Lint:** the whole-program prong always runs. The per-file prong checks the fix's files plus every file without a pass in the previous run's results ledger; a previous run that passed lint without a ledger carries every untouched file.
+- **Test:** when the previous Test passed or was carried, a fix that changed no product file (documentation, or whitespace outside Python, YAML, and Makefiles) carries the Test result. Otherwise unit tests run `commands.test_related` with the fix's files, plus, for a `{files}` command, the test files without a pass in the previous ledger; a passing untouched test file is kept only when `commands.test_related` exists to catch what the fix affects. Browser tests run what the [coverage record](/no-mistakes/reference/repo-config/#commandstest_browser) selects.
+- **Review:** when the previous run's review ran, Review reviews only the fix, under a rule that reports only problems it introduces or causes and re-raises an earlier finding only when the fix fails to fix it or reintroduces it. A merge is reviewed by its conflict resolution alone, never by what it brought in from the base.
+- **Screenshots:** only the screenshots the re-run browser tests retook are judged.
+
+### network_wait
+
+How long a run waits for the network when a step failed while it was down, before failing the run. Default `12h`.
+While it waits, the run stays on the interrupted step and nothing earlier re-runs; once the network is back the step runs again from its recorded progress ([Network drops](/no-mistakes/reference/pipeline-steps/#network-drops)). A run that waits out the whole budget records the interrupted step, so re-attaching on the same head resumes there.
+
+### network_probe_hosts
+
+The `host:port` pairs whose reachability decides that the network is down. A TCP connection to any one of them means it is up.
+
+|         |                                                                                       |
+| ------- | ------------------------------------------------------------------------------------- |
+| Type    | list of `host:port`                                                                   |
+| Default | `api.anthropic.com:443`, `api.openai.com:443`, `github.com:443`; or the `HTTPS_PROXY` (or `ALL_PROXY`) host when one is set |
+
+An empty list (`network_probe_hosts: []`) turns the probe off: the network always reads as up, so only agent transport errors are retried. Behind a proxy that the environment variables do not name, list the proxy here, since the default hosts are dialled directly.
 
 ### session_reuse
 
@@ -767,7 +796,6 @@ Template functions, control actions, named templates, unknown placeholders, malf
 The blocked format set includes every Unicode `Bidi_Control` code point plus `U+00AD`, `U+180E`, `U+200B`, `U+2060` through `U+2064`, the deprecated bidi controls `U+206A` through `U+206F`, `U+FEFF`, `U+FFF9` through `U+FFFB`, and Unicode tag characters in `U+E0000` through `U+E007F`.
 Legitimate `U+200C` zero-width non-joiner and `U+200D` zero-width joiner text shaping remains allowed.
 The final rendered subject is validated again, so unsafe characters in an agent-provided summary are also rejected.
-The setting does not change the Push step's commit of leftover uncommitted changes, which uses the fixed subject `no-mistakes: commit formatter output`.
 A per-repo [`commit.fix_message`](/no-mistakes/reference/repo-config/#commitfix_message) value overrides this global setting.
 
 ### commit.branch_pattern

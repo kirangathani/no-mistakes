@@ -53,10 +53,17 @@ const (
 	// test_agent_timeout key keeps its name), so a stalled agent cannot leave a
 	// run active forever.
 	DefaultTestAgentTimeout = 30 * time.Minute
+	// DefaultCommandBatchSize is how many files one invocation of a command
+	// naming {files} (commands.lint, commands.test) gets when
+	// commands.batch_size is unset.
+	DefaultCommandBatchSize = 25
 	// DefaultCommandTimeout bounds one configured command invocation (lint,
 	// tests, gates, prepare, format). A command that runs past it is
 	// incomplete: never a pass and never a fail (NM-G).
 	DefaultCommandTimeout = 60 * time.Minute
+	// DefaultNetworkWait bounds how long a run waits for the network to come
+	// back before failing a step that failed while it was down (NM-I1).
+	DefaultNetworkWait = 12 * time.Hour
 	// DefaultDaemonConnectTimeout bounds client IPC connection attempts to a
 	// daemon socket that exists but is not accepting connections.
 	DefaultDaemonConnectTimeout = 3 * time.Second
@@ -166,8 +173,15 @@ type GlobalConfig struct {
 	// previous run, re-checking only what the fix affects, instead of
 	// validating from the start. The fence and the
 	// carry rules are owned by internal/pipeline/resume_after_fix.go.
-	ResumeAfterFix bool          `yaml:"-"`
-	ForgeProfiles  ForgeProfiles `yaml:"forge_profiles"`
+	ResumeAfterFix bool `yaml:"-"`
+	// NetworkWait (fork-only) bounds how long a run waits on a step that
+	// failed while the network was down before it fails the run (NM-I1).
+	NetworkWait time.Duration `yaml:"-"`
+	// NetworkProbeHosts (fork-only) are the host:port pairs whose
+	// reachability decides that the network is down. Nil means netprobe's
+	// defaults; an empty list turns the probe off.
+	NetworkProbeHosts []string      `yaml:"-"`
+	ForgeProfiles     ForgeProfiles `yaml:"forge_profiles"`
 	// RepositoryOverrides scopes machine-local commit and PR-title formats to
 	// canonicalized remote host/owner/repository identities.
 	RepositoryOverrides RepositoryOverrides `yaml:"repository_overrides"`
@@ -216,6 +230,8 @@ type globalConfigRaw struct {
 	LogLevel                string                     `yaml:"log_level"`
 	SessionReuse            *bool                      `yaml:"session_reuse"`
 	ResumeAfterFix          *bool                      `yaml:"resume_after_fix"`
+	NetworkWait             string                     `yaml:"network_wait"`
+	NetworkProbeHosts       *[]string                  `yaml:"network_probe_hosts"`
 	AutoFix                 AutoFixRaw                 `yaml:"auto_fix"`
 	CI                      CIRaw                      `yaml:"ci"`
 	Rebase                  RebaseRaw                  `yaml:"rebase"`
@@ -582,9 +598,19 @@ type Commands struct {
 	// to check again.
 	LintProgram string `yaml:"lint_program"`
 	// Lint is the per-file lint prong. A literal {files} in it is replaced
-	// with the branch's changed (non-deleted) files, each shell-quoted.
+	// with the branch's changed (non-deleted) files, each shell-quoted, and it
+	// then runs once per batch of BatchSize files.
 	Lint string `yaml:"lint"`
+	// Test is the unit-test command. A literal {files} in it is replaced with
+	// test files listed by TestFiles, and it then runs once per batch of
+	// BatchSize files.
 	Test string `yaml:"test"`
+	// TestFiles prints every unit test file, one repository-relative path per
+	// line. Required when Test names {files}.
+	TestFiles string `yaml:"test_files"`
+	// BatchSize is how many files one invocation of a {files} command gets.
+	// Zero means DefaultCommandBatchSize; a negative value fails the config.
+	BatchSize int `yaml:"batch_size"`
 	// TestRelated is the cheap related-tests command test.mode weak runs in
 	// place of Test. It sees NO_MISTAKES_BASE_SHA and NO_MISTAKES_CHANGED_FILES
 	// (newline-separated) and is ignored in the default full mode.
@@ -595,6 +621,21 @@ type Commands struct {
 	// <name>.txt expectation for the Screenshots step to judge.
 	TestBrowser string `yaml:"test_browser"`
 	Format      string `yaml:"format"`
+}
+
+// filesPlaceholder in commands.lint and commands.test is replaced with the
+// files one batch checks.
+const filesPlaceholder = "{files}"
+
+// validateCommands fails a commands block whose {files} batching cannot work.
+func validateCommands(c Commands) error {
+	if c.BatchSize < 0 {
+		return fmt.Errorf("commands.batch_size must not be negative, got %d", c.BatchSize)
+	}
+	if strings.Contains(c.Test, filesPlaceholder) && strings.TrimSpace(c.TestFiles) == "" {
+		return errors.New("commands.test names {files}, so commands.test_files must list the test files")
+	}
+	return nil
 }
 
 // AutoFixRaw is the retired auto_fix block, kept as a parse-only tombstone so
@@ -667,6 +708,8 @@ type Config struct {
 	LogLevel              string
 	SessionReuse          bool
 	ResumeAfterFix        bool
+	NetworkWait           time.Duration
+	NetworkProbeHosts     []string
 	Eval                  Eval
 	Commands              Commands
 	// Gates are the repository's extra checks, already trusted-only by the
@@ -1224,6 +1267,14 @@ test_agent_timeout: "30m"
 # its step parks, approval is refused, and retry runs it again; a second
 # timeout of the same command stops the run as an infrastructure problem.
 command_timeout: "60m"
+
+# How long a run waits for the network when a step failed while it was down
+# (wifi dropped, laptop asleep). The run stays on that step and re-runs it
+# from its recorded progress once the network is back; earlier steps never
+# re-run. Reachability is a TCP probe of network_probe_hosts (default: the
+# agent providers and github.com, or the HTTPS proxy when one is set; an empty
+# list turns the probe off).
+network_wait: "12h"
 
 # Maximum time a CLI client waits for an existing daemon socket to accept a
 # connection before failing instead of hanging.
@@ -2054,6 +2105,7 @@ func DefaultGlobalConfig() *GlobalConfig {
 		LogLevel:                "info",
 		SessionReuse:            true,
 		ResumeAfterFix:          true,
+		NetworkWait:             DefaultNetworkWait,
 		Eval:                    evalDefaults(),
 	}
 }
@@ -2356,6 +2408,16 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	if raw.SessionReuse != nil {
 		cfg.SessionReuse = *raw.SessionReuse
 	}
+	if raw.NetworkWait != "" {
+		d, err := parsePositiveDuration("network_wait", raw.NetworkWait)
+		if err != nil {
+			return nil, err
+		}
+		cfg.NetworkWait = d
+	}
+	if raw.NetworkProbeHosts != nil {
+		cfg.NetworkProbeHosts = append([]string{}, *raw.NetworkProbeHosts...)
+	}
 	if raw.ResumeAfterFix != nil {
 		cfg.ResumeAfterFix = *raw.ResumeAfterFix
 	}
@@ -2515,6 +2577,9 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 		cfg.ProtectedPaths[i] = pattern
 	}
 	if err := validateTestRaw(cfg.Test); err != nil {
+		return nil, fmt.Errorf("parse repo config: %w", err)
+	}
+	if err := validateCommands(cfg.Commands); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
 	}
 	// Weak delegates the full suite to CI; with no CI nothing would run it.
@@ -3176,6 +3241,8 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		LogLevel:              global.LogLevel,
 		SessionReuse:          global.SessionReuse,
 		ResumeAfterFix:        global.ResumeAfterFix,
+		NetworkWait:           global.NetworkWait,
+		NetworkProbeHosts:     global.NetworkProbeHosts,
 		// Eval is global-only by design (see GlobalConfig.Eval), so it is
 		// copied straight through with no repository override step.
 		Eval:           global.Eval,

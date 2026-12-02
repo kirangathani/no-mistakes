@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -97,6 +98,38 @@ func TestDocumentStep_RenameRunsTheChecksAndTheirFailureFailsDocs(t *testing.T) 
 	_, err := (&DocumentStep{}).Execute(sctx)
 	if err == nil || !strings.Contains(err.Error(), "broke the tests") {
 		t.Fatalf("err = %v, want the failing test check", err)
+	}
+}
+
+// After a rename, commands.test_related gets the renamed files the way the
+// Test step gives them, and a {files} commands.test runs over its test list.
+func TestDocumentStep_RenameChecksRunTheRealTests(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
+	t.Parallel()
+	for _, tc := range []struct {
+		cmds config.Commands
+		want string
+	}{
+		{config.Commands{TestRelated: `echo "related $NO_MISTAKES_CHANGED_FILES" > LOG`}, "related x.go"},
+		{config.Commands{Test: `echo batch {files} > LOG`, TestFiles: `echo x_test.go`}, "batch x_test.go"},
+	} {
+		dir, baseSHA, headSHA := documentGuardRepo(t)
+		ag := documentAgent(dir, func() {
+			_ = os.WriteFile(filepath.Join(dir, "x.go"), []byte(strings.ReplaceAll(documentGuardGo, "Add", "Sum")), 0o644)
+		})
+		log := filepath.Join(t.TempDir(), "log")
+		cmds := tc.cmds
+		cmds.TestRelated = strings.ReplaceAll(cmds.TestRelated, "LOG", log)
+		cmds.Test = strings.ReplaceAll(cmds.Test, "LOG", log)
+		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, cmds)
+		if _, err := (&DocumentStep{}).Execute(sctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(log); strings.TrimSpace(string(got)) != tc.want {
+			t.Fatalf("ran %q, want %q", got, tc.want)
+		}
 	}
 }
 

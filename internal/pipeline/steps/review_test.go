@@ -1054,7 +1054,8 @@ func reviewPromptFor(t *testing.T, rules []config.PathInstruction) string {
 	if len(ag.calls) != 1 {
 		t.Fatalf("expected 1 review call, got %d", len(ag.calls))
 	}
-	return strings.ReplaceAll(ag.calls[0].Prompt, dir, "<WORKDIR>")
+	// The worktree and evidence paths are per-context temp dirs.
+	return strings.ReplaceAll(strings.ReplaceAll(ag.calls[0].Prompt, dir, "<WORKDIR>"), sctx.EvidenceDir, "<EVIDENCE>")
 }
 
 // A repository with no review.path_instructions must get the review prompt it
@@ -1500,7 +1501,7 @@ func TestReviewStep_BrowserCoverageClauseOnlyWithBrowserTests(t *testing.T) {
 		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
 			t.Fatal(err)
 		}
-		return ag.calls[0].Prompt
+		return strings.ReplaceAll(ag.calls[0].Prompt, sctx.EvidenceDir, "<EVIDENCE>")
 	}
 	off, on := prompt(""), prompt("npm run e2e")
 	clause := browserCoverageReviewClause(&pipeline.StepContext{Config: &config.Config{Commands: config.Commands{TestBrowser: "npm run e2e"}}})

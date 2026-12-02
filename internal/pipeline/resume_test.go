@@ -204,7 +204,7 @@ func TestConfirmResume_DropsTheResumeWhenTheBaseMoved(t *testing.T) {
 			t.Fatal(err)
 		}
 		e := &Executor{db: f.database, resume: resume}
-		e.confirmResume(f.run)
+		e.confirmResume(context.Background(), f.run, f.dir)
 		if got := e.confirmedResume() != nil; got != tc.keep {
 			t.Fatalf("base tip %q: resume kept = %v, want %v", tc.tip, got, tc.keep)
 		}

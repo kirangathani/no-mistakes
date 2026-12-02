@@ -183,7 +183,7 @@ no-mistakes axi abort --run <id>
 
 No Mistakes runs no fixer.
 At a gate with findings, the driving agent fixes them in its own worktree, commits on the same feature branch, and re-attaches with `no-mistakes axi run --intent "..."`; the new run validates the new head and supersedes the parked one.
-`axi respond` takes `approve`, `retry`, or `skip`; `retry` applies only to a protected-path refusal or leftover Test work, and `--yes` approves only gates with no actionable findings.
+`axi respond` takes `approve`, `retry`, or `skip`; `retry` applies only to a protected-path refusal or a timed-out command, and `--yes` approves only gates with no actionable findings.
 See [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) for the gate actions.
 
 Before any post-pipeline local commit or fresh run, read `branch_sync` and follow its exact `next_action.command`.

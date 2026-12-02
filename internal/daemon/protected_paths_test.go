@@ -386,6 +386,11 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 	t.Fatal("clean worktree was not removed after successful publication")
 }
 
+// protectedPathCommitStep stands in for a step whose staging guard refused a
+// protected edit (the Document step's stagePaths is the one such guard now
+// that Push commits nothing): it leaves a staged and an unstaged edit to a
+// protected file and returns the refusal, so these tests exercise the daemon's
+// handling of the park, not a step's commit path.
 type protectedPathCommitStep struct {
 	step pipeline.Step
 }
@@ -403,7 +408,7 @@ func (s protectedPathCommitStep) Execute(sctx *pipeline.StepContext) (*pipeline.
 	if err := os.WriteFile(file, []byte("unstaged edit\n"), 0o644); err != nil {
 		return nil, err
 	}
-	return s.step.Execute(sctx)
+	return nil, &pipeline.ProtectedPathError{Path: "test.txt", Rule: "*.txt"}
 }
 
 func TestProtectedPathRefusalParksBeforeManagerCleanup(t *testing.T) {

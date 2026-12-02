@@ -490,8 +490,17 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundSilenceKeepsAnUnrelatedFinding
 		t.Fatalf("the withdrawn finding survived its own retraction: %s", *steps[0].FindingsJSON)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove); err != nil {
-		t.Fatal(err)
+	// The findings land in the database before the executor registers the
+	// park, so the approval is retried until the gate is waiting for it.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		err := exec.Respond(types.StepReview, types.ActionApprove)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	waitExecutorDone(t, done)
 }
