@@ -51,10 +51,11 @@ Full documentation: <https://kunchenguid.github.io/no-mistakes/>
         your branch
             │  git push no-mistakes
             ▼
-   ┌────────────────────────────────────────────────┐
-   │  disposable worktree — your work stays put     │
-   │  lint → test → review → docs → push → PR → CI  │
-   └────────────────────────────────────────────────┘
+   ┌──────────────────────────────────────────────────────────────┐
+   │  disposable worktree — your work stays put                   │
+   │  base check → lint → test → review → screenshots → docs      │
+   │  → push → PR → CI                                            │
+   └──────────────────────────────────────────────────────────────┘
             │  every check green
             ▼
         clean PR, opened for you

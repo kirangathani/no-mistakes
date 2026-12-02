@@ -8,17 +8,12 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// This file owns how the Test step's live-validation contract - the derived
-// scenarios and the run's verdict - reaches a human reviewer.
-//
-// The contract exists because "tests passed" answered a question nobody asked:
-// a reviewer wants to know which end-user scenarios were driven against the
-// real product, which were only asserted against stubs, and which could not be
-// driven here at all. So every surface renders the same three facts per
-// scenario (what was exercised, what happened, whether it was live) plus the
-// step's own verdict, and the machine-readable half of the same answer rides
-// the PR attestation as live_validation for a consumer that must decide
-// whether this change was live validated without reading prose.
+// This file owns how the Test and Screenshots steps' checks - one scenario per
+// configured test command and per judged screenshot, plus each step's verdict -
+// reach a human reviewer. Every surface renders the same facts per scenario
+// (what was checked, what happened, whether it drove the real product) plus
+// the verdict, and the machine-readable half of the same answer rides the PR
+// attestation as live_validation.
 
 // collectTestingScenarios returns the scenarios recorded for the test step,
 // reading the same findings payload the rest of the Testing section reads so a
@@ -58,33 +53,12 @@ func collectTestingVerdict(sr *db.StepResult, rounds []*db.StepRound) string {
 	return ""
 }
 
-// collectTestingEvidenceReason returns the Test step's recorded account of
-// which path its diff-class gate took, or "" for a step that predates the gate.
-func collectTestingEvidenceReason(sr *db.StepResult, rounds []*db.StepRound) string {
-	for _, raw := range testingEvidenceFindingsJSON(sr, rounds) {
-		if raw == nil || strings.TrimSpace(*raw) == "" {
-			continue
-		}
-		findings, err := types.ParseFindingsJSON(*raw)
-		if err != nil {
-			continue
-		}
-		if reason := strings.TrimSpace(findings.EvidenceReason); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
-// renderLiveValidationLine is the one-line answer to "was this live
-// validated": the verdict, how much of the scenario list was actually driven
-// against the product, and - because a verdict the agent never re-derived
-// reads identically otherwise - which path the diff-class gate took to get
-// it. It returns "" when none of the three is recorded.
-func renderLiveValidationLine(scenarios []types.TestScenario, verdict, evidenceReason string) string {
+// renderLiveValidationLine is the one-line answer to "was this validated":
+// the verdict and how much of the scenario list drove the real product. It
+// returns "" when neither is recorded.
+func renderLiveValidationLine(scenarios []types.TestScenario, verdict string) string {
 	live, total := types.LiveScenarioCounts(scenarios)
-	evidenceReason = strings.TrimSpace(evidenceReason)
-	if !types.IsKnownTestVerdict(verdict) && total == 0 && evidenceReason == "" {
+	if !types.IsKnownTestVerdict(verdict) && total == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -98,9 +72,6 @@ func renderLiveValidationLine(scenarios []types.TestScenario, verdict, evidenceR
 	}
 	if total > 0 {
 		b.WriteString(fmt.Sprintf(" - %d of %d scenarios driven live against the product", live, total))
-	}
-	if evidenceReason != "" {
-		b.WriteString(" (" + evidenceReason + ")")
 	}
 	return b.String()
 }

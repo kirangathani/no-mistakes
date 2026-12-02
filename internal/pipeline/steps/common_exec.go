@@ -207,10 +207,6 @@ func stepGitRunRaw(sctx *pipeline.StepContext, args ...string) (string, error) {
 	return string(out), nil
 }
 
-func stepGitHeadSHA(sctx *pipeline.StepContext) (string, error) {
-	return stepGitRun(sctx, "rev-parse", "HEAD")
-}
-
 func stepGitPush(sctx *pipeline.StepContext, remote, ref, expectedSHA string, forceWithLease bool) error {
 	args := []string{"push", remote}
 	if forceWithLease {

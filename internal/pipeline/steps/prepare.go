@@ -21,7 +21,7 @@ var (
 )
 
 // ensurePrepared runs the trusted preparation command before the first
-// configured Test, Lint, or Format command, or an opted-in agent-only Test.
+// configured Test, Lint, or Format command.
 // Successful preparation is shared
 // for the executor lifetime. Only ignored materialization (for example
 // node_modules) survives preparation; its tracked and ordinary untracked

@@ -8,12 +8,12 @@ Per-repo configuration lives in `.no-mistakes.yaml` at the root of your reposito
 :::caution[Security: gate-control fields are read from the default branch]
 `commands.*` and `gates[].command` execute arbitrary shell on the daemon host via `sh -c` / `cmd.exe /c`, and `agent` selects which process launches there (including ordered fallback lists, ACP aliases such as `cursor` and `devin`, and `acp:` targets) with the maintainer's credentials.
 To prevent a supply-chain attack where a contributor lands a hostile value on a gated branch, the daemon always reads **`commands` and `agent` from your default branch** (e.g. `origin/main`), never from the pushed SHA, and reads them at the exact commit a fresh fetch resolved (so a stale `origin/<default>` ref cannot serve a value the live default branch removed).
-The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
+The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `test.instructions`, `test.allow_approve_over_failure`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
 `pr.base_branch` is trusted-default-branch-only as well, but unlike those fields it follows the same `allow_repo_commands: true` opt-in exception as `commands`/`agent` (see [`pr.base_branch`](#prbase_branch) below).
 If the default branch cannot be fetched and resolved to a readable commit, or its present `.no-mistakes.yaml` cannot be read and parsed, the run aborts before launching an agent.
 A readable default-branch tree with no `.no-mistakes.yaml` is valid and uses defaults.
 Commit the gate-control settings you want to your default branch.
-Non-executing fields (`ignore_patterns`, `commit`, `intent`, `test`, `pr.title_format`, and `providers`) are still read from the pushed branch, except `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, and `test.evidence.branch`.
+Non-executing fields (`ignore_patterns`, `commit`, `intent`, `test`, `pr.title_format`, and `providers`) are still read from the pushed branch, except `test.instructions`, `test.allow_approve_over_failure`, `test.mode`, and `test.evidence.branch`.
 
 If you genuinely want per-branch `commands` and `agent` (for example, a single-developer repo where you trust your own feature branches), opt in with [`allow_repo_commands: true`](#allow_repo_commands) in this same file on your default branch. This re-enables the previous behavior with eyes open. The switch is read only from the trusted default-branch copy, so a contributor cannot self-enable it from a pushed branch.
 :::
@@ -27,8 +27,9 @@ commands:
   prepare: "go mod download"
   lint_program: "go build ./..."     # whole-program prong; runs first
   lint: "golangci-lint run ./..."    # per-file prong; may name {files}
-  # Targeted local validation only - not a full-repo CI-parity suite.
-  test: "go test ./internal/cli -run '^TestDoctor' -count=1"
+  test: "go test ./..."
+  # Browser tests; screenshots go to $NO_MISTAKES_SCREENSHOT_DIR.
+  test_browser: "npx playwright test"
   format: "gofmt -w ."
 
 ignore_patterns:
@@ -90,9 +91,9 @@ intent:
   disabled_readers: []
 
 test:
-  # Product startup and live-validation runbook, read only from the trusted default branch.
+  # Screenshot judging guidance, read only from the trusted default branch.
   instructions: |
-    Start the app with `make dev`, then drive the checkout flow in a browser.
+    Ignore the clock and the avatar in the header; they change between runs.
   evidence:
     store_in_repo: true
     attach_media: true
@@ -134,7 +135,7 @@ This per-repo `agent` value, including every fallback entry, is still read from 
 
 ### allow_repo_commands
 
-Opt in to honoring the code-executing selection fields (`commands.{prepare,test,lint,format}` and `agent`) from a contributor's pushed branch instead of the trusted default-branch copy.
+Opt in to honoring the code-executing selection fields (`commands.*` and `agent`) from a contributor's pushed branch instead of the trusted default-branch copy.
 
 | | |
 | --- | --- |
@@ -333,7 +334,7 @@ Optional dependency-preparation command for isolated run worktrees. Run via the 
 | Type | `string` |
 | Default | Empty (no preparation command) |
 
-When set, no-mistakes runs this command before the first configured `commands.test`, `commands.lint_program`, `commands.lint`, or `commands.format` command that the pipeline reaches. By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and [`test.prepare`](#testprepare) is false, `commands.prepare` alone does nothing. Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
+When set, no-mistakes runs this command before the first configured test, lint, or format command that the pipeline reaches. It is a lazy command hook rather than an additional pipeline step: when no configured command needs it, `commands.prepare` alone does nothing. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
 
 Use this for deterministic dependency materialization such as `npm ci --prefer-offline`. The run worktree starts with tracked files only, so ignored dependency directories such as `node_modules` are otherwise absent. no-mistakes keeps ignored files produced by preparation, while removing its tracked, ordinary untracked, and nested-repository mutations before continuing. Earlier pending tracked and ordinary untracked pipeline changes are restored exactly, so preparation can run before a later configured command without admitting setup artifacts into a pipeline commit.
 
@@ -341,20 +342,15 @@ Like every `commands.*` value, `commands.prepare` comes from the trusted default
 
 ### commands.test
 
-Explicit **targeted** local test command. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+Unit-test command the Test step runs. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (agent derives and drives targeted end-user scenarios) |
+| Default | Empty (no unit tests run) |
 
-`commands.test` is local **targeted validation** of the change and requested intent, not a CI-parity repository-wide regression command.
-Broad regression belongs in remote CI and remains mandatory before a PR is ready; do not put a complete-suite walk here just to mirror CI.
-no-mistakes does not guess whether an arbitrary shell string is "too broad" - the contract is documented and dogfooded, not enforced with language- or filename-specific heuristics.
-
-When set, the test step runs this exact command first as the baseline and checks the exit code.
-Whether the baseline passes, fails, or is absent, the agent then derives targeted end-user scenarios and drives the product itself under the same targeted-validation contract.
-A non-zero exit parks the Test step. Approving that gate records an explicit override on the step and on the PR attestation; the [`require-no-mistakes`](/no-mistakes/reference/pipeline-steps/#pipeline-step-attestation) check treats that as non-compliant unless [`test.allow_approve_over_failure`](#testallow_approve_over_failure) is set.
+The Test step runs this exact command and checks the exit code; no agent runs in that step. A non-zero exit is one `error` finding and parks the Test step for the coding agent. Approving that gate records an explicit override on the step and on the PR attestation; the [`require-no-mistakes`](/no-mistakes/reference/pipeline-steps/#pipeline-step-attestation) check treats that as non-compliant unless [`test.allow_approve_over_failure`](#testallow_approve_over_failure) is set.
+When neither this nor [`commands.test_browser`](#commandstest_browser) is set, the Test step is skipped.
 
 ### commands.test_related
 
@@ -365,7 +361,7 @@ Cheap related-tests command that [`test.mode: weak`](#testmode) runs **in place 
 | Type | `string` |
 | Default | Empty (weak mode runs no local test command) |
 
-It runs like `commands.test` (same shell, same baseline handling, a non-zero exit parks the Test step the same way) with two extra environment variables so it can select the tests the change touches:
+It runs like `commands.test` (same shell, a non-zero exit parks the Test step the same way) with two extra environment variables so it can select the tests the change touches:
 
 - `NO_MISTAKES_BASE_SHA` - the merge-base the run's diff is measured from.
 - `NO_MISTAKES_CHANGED_FILES` - the changed, non-deleted paths against that base, newline-separated and repository-relative.
@@ -376,6 +372,29 @@ test:
 commands:
   test: npm test                    # still what CI runs; not run locally in weak mode
   test_related: 'npx vitest related --run $NO_MISTAKES_CHANGED_FILES'
+```
+
+### commands.test_browser
+
+Browser-test command the Test step runs after `commands.test`. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty (no browser tests run, and Review does not ask about browser coverage) |
+
+It runs like `commands.test` (a non-zero exit is one `error` finding and parks the Test step) with one extra environment variable:
+
+- `NO_MISTAKES_SCREENSHOT_DIR` - an empty directory, `<run evidence dir>/screenshots`, outside the worktree, so screenshots never enter the branch.
+
+Each visual check saves its screenshot there (`.png`, `.jpg`, `.jpeg`, or `.webp`) with its one-line expectation in a sibling text file of the same name, for example `checkout-total.png` and `checkout-total.txt` holding `the cart total reads $42.00`. Each test should assert its own result and run on its own; the expectation is only for what a test cannot assert. The [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step then judges every saved image against its expectation, and an image without one parks that step. Screenshots are published with the run's other evidence (see [`test.evidence`](#testevidence)).
+
+When set, Review is also asked to report user-facing behavior that no browser test covers.
+
+```yaml
+commands:
+  test: npm test
+  test_browser: npx playwright test
 ```
 
 ### commands.lint_program
@@ -781,72 +800,36 @@ Valid `disabled_readers` values are `claude`, `codex`, `opencode`, `rovodev`, `p
 
 ### test.prepare
 
-**Type:** boolean. **Default:** `false`. Repository-only, trusted-default-branch-only, even with `allow_repo_commands: true`.
-
-```yaml
-commands:
-  prepare: "npm ci --prefer-offline"
-test:
-  prepare: true
-# commands.test remains unset: Test is agent-driven.
-```
-
-Opts agent-only Test into running `commands.prepare` before its first agent turn. Uses the same successful-worktree receipt, cleanup/restoration, failure reporting, and recovery behavior as configured Test/Lint/Format; later configured commands do not install again. A new worktree prepares separately. Existing dependencies or an agent's claim that installation succeeded do not count as managed preparation. An empty `commands.prepare` remains a no-op, and configured `commands.test` retains its existing preparation behavior.
-
-This is **eager**, not on-demand: opted-in repositories pay setup cost even when the evidence agent subsequently reports `no-surface`. Leave it off to retain lazy command-only preparation. Preparation does not replace fresh Test evidence or change verdict/approval policy. Failures stop Test before the agent launches and never record successful preparation.
-
-The trigger always comes from the trusted default branch; pushed-branch text cannot enable it. The executable `commands.prepare` value separately follows the existing `allow_repo_commands` policy.
+Retired. The Test step runs configured commands only, and every configured command runs [`commands.prepare`](#commandsprepare) first, so this key has no effect; a config that still sets it loads with a warning.
 
 ### test.instructions
 
-Repository-specific runbook for standing the product up during live validation.
+Repository-specific guidance for judging screenshots.
 
 | | |
 | --- | --- |
 | Type | `string` (multiline) |
 | Default | Empty |
 
-The Test step injects these instructions into its evidence prompt so the agent can start and drive the real product the way an end user would.
-Like `document.instructions`, this field steers its own gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot rewrite the runbook that validates that branch.
+The [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step injects these instructions into its prompt as the repository's judging guidance, for example which regions of a screen vary between runs and should be ignored.
+Like `document.instructions`, this field steers its own gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot rewrite the guidance of the judge that validates that branch.
 
 ### test.allow_approve_over_failure
 
-Recorded reason that opts this repository into letting the `PR must be raised via no-mistakes` check accept a Test step that was approved over a failing configured [`commands.test`](#commandstest).
+Recorded reason that opts this repository into letting the `PR must be raised via no-mistakes` check accept a Test step that was approved over a failing configured test command ([`commands.test`](#commandstest), [`commands.test_related`](#commandstest_related), or [`commands.test_browser`](#commandstest_browser)).
 
 | | |
 | --- | --- |
 | Type | `string` |
 | Default | Empty (off) |
 
-Off by default. When a Test step is approved while `commands.test` exited non-zero, no-mistakes records that as an override on the step and copies it onto the PR attestation as `steps[].override_reason`. The required check then refuses that attestation unless this field is a non-empty reason, which is copied into the attestation as `allow_test_command_override`.
+Off by default. When a Test step is approved while a configured test command exited non-zero, no-mistakes records that as an override on the step and copies it onto the PR attestation as `steps[].override_reason`. The required check then refuses that attestation unless this field is a non-empty reason, which is copied into the attestation as `allow_test_command_override`.
 
 Like `no_ci`, this field weakens a merge gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot waive the configured-test check that certifies it. The string is the recorded reason; whitespace-only is treated as unset.
 
 ### test.non_product_paths
 
-Which changed paths do **not** count as product or UI files, and therefore whether the Test step's live-evidence agent has anything to drive.
-
-| | |
-| --- | --- |
-| Type | `string[]` (glob patterns) |
-| Default | Documentation and markdown, test files and test fixtures, CI workflow definitions, scripts and tooling directories, lockfiles, and `.no-mistakes.yaml` |
-
-This is the Test step's diff-class gate. The configured [`commands.test`](#commandstest) is unaffected and still runs on every run; what this bounds is the separate live-evidence turn, which stands the product up and drives end-user scenarios. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the behavior this selects, including the reuse of an earlier `go` verdict on the same branch.
-
-Patterns follow the [`ignore_patterns`](#ignore_patterns) match rules, plus a leading `**/` that matches at any depth:
-
-```yaml
-test:
-  non_product_paths:
-    - "*.md"              # basename: markdown anywhere
-    - "docs/**"            # subtree at the repository root
-    - "**/testdata/**"     # that directory wherever it appears
-    - "gen/api.pb.go"      # one exact path
-```
-
-Setting the key **replaces** the whole default list rather than adding to it, so a narrowed list must restate the defaults it still wants. An explicitly empty list (`non_product_paths: []`) is the deliberate opt-out: every changed path is product code, so the evidence agent runs on every run. A pattern Git-style globbing would reject fails the config rather than silently matching nothing.
-
-Like `test.instructions`, this field decides how its own gate treats the pushed branch, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot declare its own product code non-product and skip the live validation of it.
+Retired with the Test step's evidence agent, whose run it decided; a config that still sets it loads with a warning and the key has no effect.
 
 ### test.mode
 
@@ -857,7 +840,7 @@ Whether the Test step runs the full configured suite locally.
 | Type | `string`: `full` or `weak` |
 | Default | `full` |
 
-`full` is the behavior described under [`commands.test`](#commandstest). `weak` is for a repository whose pull-request CI already runs the full suite: the Test step does **not** run `commands.test` locally, runs [`commands.test_related`](#commandstest_related) instead when one is set, and still runs the live-evidence agent exactly as in full mode. The suite is delegated to CI, where a red test check parks the CI step for the coding agent like any other failing check. The Testing summary on the step and in the PR body opens with a line naming the suite that was not run locally, and `tested` lists only what actually ran, so nothing reads a green Test step as a local suite pass.
+`full` is the behavior described under [`commands.test`](#commandstest). `weak` is for a repository whose pull-request CI already runs the full suite: the Test step does **not** run `commands.test` locally, runs [`commands.test_related`](#commandstest_related) instead when one is set, and runs [`commands.test_browser`](#commandstest_browser) exactly as in full mode. The suite is delegated to CI, where a red test check parks the CI step for the coding agent like any other failing check. The Testing summary on the step and in the PR body opens with a line naming the suite that was not run locally, and `tested` lists only what actually ran, so nothing reads a green Test step as a local suite pass.
 
 Any other value fails the config. `weak` combined with [`no_ci`](#no_ci) is refused, since nothing would run the suite. This field decides whether the suite gates the pushed branch at all, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`.
 

@@ -25,7 +25,7 @@ Pipeline agent prompts also include a workspace-boundary preamble and an executi
 It tells agents to keep intentional source, project, user-data, and system file writes inside the disposable worktree, use that exact path prefix when tools require absolute paths without guessing or re-resolving paths, avoid mutating system state such as Homebrew packages, `/Applications`, or global tool config, and treat that boundary as prompt steering rather than true enforcement.
 The only intentional out-of-worktree write it allows is test evidence under the run's managed evidence directory when a testing prompt asks for it.
 Incidental temp or cache writes from normal development tools are still allowed.
-The same preamble bounds the read side: agents may read outside the worktree and run read-only commands, but must not run filesystem-wide searches such as `find /` or `mdfind /`, and must not hunt the host filesystem for an installed tool. When a needed tool is not on `PATH` and no repository-local path is supplied, agents report the missing tool and blocked work in their normal result rather than searching the machine; the [Test step](/no-mistakes/reference/pipeline-steps/#test) has its own live-scenario guidance.
+The same preamble bounds the read side: agents may read outside the worktree and run read-only commands, but must not run filesystem-wide searches such as `find /` or `mdfind /`, and must not hunt the host filesystem for an installed tool. When a needed tool is not on `PATH` and no repository-local path is supplied, agents report the missing tool and blocked work in their normal result rather than searching the machine; the [Screenshots step](/no-mistakes/reference/pipeline-steps/#screenshots) only reads the images the browser tests saved.
 Testing prompts also ask agents to remove transient working-tree artifacts they created, such as downloaded models, caches, build outputs, large binaries, or generated data directories, before reporting completion.
 
 ## How to choose quickly
@@ -33,7 +33,7 @@ Testing prompts also ask agents to remove transient working-tree artifacts they 
 - Leave `agent: auto` if one good agent is already installed and you do not need repo-specific behavior.
 - Set a repo-level `agent` override when one codebase clearly works better with a different tool.
 - Use an ordered fallback list when you prefer one agent but want no-mistakes to try another if the first process is unavailable.
-- Set `commands.lint_program` or `commands.lint` to get a lint gate at all: Lint runs only configured commands and is skipped without one. Set a **targeted** `commands.test` if you want deterministic local baseline command execution regardless of agent choice. Test always follows its optional baseline with agent-driven end-user scenarios; remote CI owns broad regression. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the live-validation contract.
+- Set `commands.lint_program` or `commands.lint` to get a lint gate at all: Lint runs only configured commands and is skipped without one. Set `commands.test` or `commands.test_browser` to get a Test gate at all: Test runs only configured commands, never an agent, and is skipped without one. The one agent turn about tests is the [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) check over the screenshots the browser tests save.
 
 That last point matters: explicit repo commands make the baseline predictable, while the agent establishes whether the requested behavior works in the real product.
 That testing invocation must leave the worktree exactly as it found it, while preserving requested evidence files under the dedicated evidence directory.
@@ -59,15 +59,16 @@ That directory is always outside the worktree and is reaped by no-mistakes on a 
 
 A complete gate never degrades silently when its configured pipeline agent is unavailable.
 The daemon resolves the effective agent before creating pipeline step records, and the run fails immediately with setup guidance if the configured binary cannot run.
-This refusal also applies when deterministic test or lint commands are configured because review, test scenarios, and documentation always require agent judgment, and PR drafting uses the agent to generate content.
+This refusal also applies when deterministic test or lint commands are configured because review, the screenshot check, and documentation always require agent judgment, and PR drafting uses the agent to generate content.
 
 | Surface or capability | Works without a runnable pipeline agent? | Behavior |
 | --- | ---: | --- |
 | Install, `init`, daemon lifecycle, `status`, `runs`, and `doctor` | Yes | Local setup and diagnostics remain available. `doctor` reports that gate validation is unavailable. |
 | Start or rerun a validation gate | No | The run fails before any pipeline step starts. |
 | Review | No | Requires agent judgment and structured findings. |
-| Test with `commands.test` | No, as part of a full gate | The command is deterministic, but the gate refuses before steps start rather than presenting command-only validation as a complete pass. |
-| Test, with or without `commands.test` | No | The optional command is only a baseline; the agent must derive and drive end-user scenarios. |
+| Test with `commands.test` or `commands.test_browser` | No, as part of a full gate | The commands are deterministic, but the gate refuses before steps start rather than presenting command-only validation as a complete pass. |
+| Test without either command | n/a | Test is skipped. It runs configured commands only and never invokes an agent. |
+| Screenshots | No | Requires the agent to judge each saved screenshot against its expectation. |
 | Document | No | Requires the agent to discover and update documentation gaps. |
 | Lint with `commands.lint_program` or `commands.lint` | No, as part of a full gate | The command is deterministic, but the full gate still requires an agent. |
 | Lint with neither command | n/a | Lint is skipped. It runs configured commands only and never invokes an agent. |

@@ -124,11 +124,12 @@ The pipeline runs these steps in order:
 1. **Intent** - use agent-supplied intent when present, otherwise infer author intent from recent local agent transcripts
 2. **Rebase** - the base check: the branch must merge cleanly with the latest base; nothing is merged in
 3. **Lint** - your configured lint commands (skipped when none is configured)
-4. **Test** - baseline tests plus evidence checks when intent is known
+4. **Test** - your configured test commands, with no agent (skipped when none is configured)
 5. **Review** - AI code review of your diff
-6. **Document** - updates docs and comments and notes unresolved gaps
-7. **Push** - re-checks the merge with the latest base, then pushes to the configured push target
-8. **PR** - create or update the pull request
-9. **CI** - poll CI and watch PR mergeability; a failing check or merge conflict parks for you to fix
+6. **Screenshots** - an agent judges each screenshot your browser tests saved against its expectation (skipped when there are none)
+7. **Document** - updates docs and comments and notes unresolved gaps
+8. **Push** - re-checks the merge with the latest base, then pushes to the configured push target
+9. **PR** - create or update the pull request
+10. **CI** - poll CI and watch PR mergeability; a failing check or merge conflict parks for you to fix
 
 Steps that find issues pause for your approval. See the [Pipeline concept page](/no-mistakes/concepts/pipeline/) for the overview and [Pipeline Steps](/no-mistakes/reference/pipeline-steps/) for each step's exact behavior.

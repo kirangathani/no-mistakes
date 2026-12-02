@@ -69,10 +69,10 @@ These blocks steer a gate agent, so they are read from your default branch rathe
 
 ## Explicit commands
 
-Explicit `commands.test`, `commands.lint_program`, and `commands.lint` give you deterministic local baseline behavior. Test always follows its optional command with agent-driven end-user scenarios; Lint runs only its configured commands and is skipped when both are empty.
-When a clean run worktree needs ignored dependencies, configure `commands.prepare` once instead of repeating installation. Its [repository reference](/no-mistakes/reference/repo-config/#commandsprepare) owns sharing across configured commands and the trusted agent-only Test opt-in.
+Explicit `commands.test`, `commands.test_browser`, `commands.lint_program`, and `commands.lint` give you deterministic local checks. Test and Lint run only their configured commands and are skipped when none is set; the screenshots `commands.test_browser` saves are judged by the [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step.
+When a clean run worktree needs ignored dependencies, configure `commands.prepare` once instead of repeating installation. Its [repository reference](/no-mistakes/reference/repo-config/#commandsprepare) owns sharing across configured commands.
 An empty `commands.format` runs no formatter, so configure it explicitly when the Push step must format the worktree before it commits leftover changes.
-Test evidence is collected locally; GitHub.com/GHEC PRs also upload supported screenshots and recordings unless that is turned off. The [Test step reference](/no-mistakes/reference/pipeline-steps/#test) owns the live-validation behavior, and the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns evidence location, cleanup, GitHub attachments, orphan-branch publication, and fail-closed behavior.
+Test evidence is collected locally; GitHub.com/GHEC PRs also upload supported screenshots and recordings unless that is turned off. The [Screenshots step reference](/no-mistakes/reference/pipeline-steps/#screenshots) owns how saved screenshots are judged, and the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns evidence location, cleanup, GitHub attachments, orphan-branch publication, and fail-closed behavior.
 The [Repo Config Reference](/no-mistakes/reference/repo-config/) owns the exact per-command semantics (including that `commands.test` is targeted, not CI-parity), command process lifetime, and the `ignore_patterns` match rules.
 
 Before a new validation gate starts, its effective agent configuration must resolve to a runnable native agent or ACP runner; otherwise the gate fails before its first pipeline step, even when explicit commands are configured.

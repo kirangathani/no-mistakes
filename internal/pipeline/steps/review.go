@@ -120,7 +120,7 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -748,6 +748,20 @@ Fix-round provenance:
 func approvedReviewOutcome(reviewTargetSHA string, outcome *pipeline.StepOutcome) (*pipeline.StepOutcome, error) {
 	outcome.ReviewApprovedHeadSHA = reviewTargetSHA
 	return outcome, nil
+}
+
+// browserCoverageReviewClause asks the reviewer to judge browser-test
+// coverage, but only for a repository whose trusted config runs browser tests
+// (commands.test_browser): otherwise there is nothing to cover with, and the
+// prompt stays exactly as it was.
+func browserCoverageReviewClause(sctx *pipeline.StepContext) string {
+	if sctx.Config == nil || strings.TrimSpace(sctx.Config.Commands.TestBrowser) == "" {
+		return ""
+	}
+	return `
+Browser-test coverage:
+- This repository runs browser tests (commands.test_browser) in the Test step before review. If the change has user-facing behavior that no browser test covers, report one finding with severity "warning" and action "auto-fix" that names each uncovered behavior. Do not report this for a change with no user-facing behavior.
+`
 }
 
 func sanitizePromptText(text string) string {

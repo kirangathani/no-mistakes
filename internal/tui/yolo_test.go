@@ -16,19 +16,11 @@ import (
 )
 
 func TestModel_Yolo_RefusalGatesSendNoAutomaticResponse(t *testing.T) {
-	unvalidatedWork, err := types.MarshalFindingsJSON(types.Findings{Items: []types.Finding{
-		{ID: types.FindingIDTestAgentTimeout, Severity: "warning", Action: types.ActionAskUser, Description: "budget cut"},
-		{ID: types.FindingIDTestAgentUnvalidatedWork, Severity: "error", Action: types.ActionAskUser, Description: "uncommitted changes to fix_test.go"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, refusal := range []struct {
 		step     types.StepName
 		findings string
 	}{
 		{types.StepDocument, pipeline.ProtectedPathOutcome(&pipeline.ProtectedPathError{Path: "ledger.json", Rule: "ledger.json"}).Findings},
-		{types.StepTest, unvalidatedWork},
 	} {
 		for _, status := range []types.StepStatus{types.StepStatusAwaitingApproval, types.StepStatusFixReview} {
 			t.Run(string(refusal.step)+"/"+string(status), func(t *testing.T) {

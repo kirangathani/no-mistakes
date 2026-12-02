@@ -289,30 +289,6 @@ func (s stepView) findingCount() int {
 	return len(parsed.Items)
 }
 
-// liveEvidenceSource reports which path the Test step's diff-class gate took
-// for this run, so an agent reading a green Test step can tell a fresh
-// live-evidence turn from a reused verdict or a diff with no product file in
-// it. Empty for a run without a Test step, or one recorded before the gate.
-func (rv runView) liveEvidenceSource() string {
-	for _, s := range rv.Steps {
-		if s.Name != string(types.StepTest) || s.FindingsJSON == "" {
-			continue
-		}
-		parsed, err := types.ParseFindingsJSON(s.FindingsJSON)
-		if err != nil {
-			continue
-		}
-		if parsed.EvidenceSource == "" {
-			return ""
-		}
-		if reason := strings.TrimSpace(parsed.EvidenceReason); reason != "" {
-			return parsed.EvidenceSource + ": " + reason
-		}
-		return parsed.EvidenceSource
-	}
-	return ""
-}
-
 // findingsTally summarizes a run's findings across all steps by action, so an
 // agent sees the shape of outstanding work without a follow-up call.
 func (rv runView) findingsTally() string {
@@ -526,9 +502,6 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 		fields = append(fields, toon.Field{Key: "pr", Value: rv.PRURL})
 	}
 	fields = append(fields, toon.Field{Key: "findings", Value: rv.findingsTally()})
-	if source := rv.liveEvidenceSource(); source != "" {
-		fields = append(fields, toon.Field{Key: "live_evidence", Value: source})
-	}
 
 	rows := make([]stepRow, 0, len(rv.Steps))
 	sharedRows := make([]sharedWorkRow, 0, 1)
@@ -588,16 +561,8 @@ func gateFields(gate stepView) []toon.Field {
 			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `no-mistakes axi respond --action retry` to re-run the refused step, including its commit and publication.",
 		}
 	}
-	skip := "Run `no-mistakes axi respond --action skip` to skip this step"
-	if pipeline.HasUnvalidatedWorkRefusal(gate.FindingsJSON) {
-		help = []string{
-			"Approve is rejected: the run worktree holds work a timed-out Test agent left that no Test turn validated, and approval would publish it. The findings name that work and how to inspect it.",
-			"Run `no-mistakes axi respond --action retry` to re-run Test over that work (do not edit files in the run worktree), or `no-mistakes axi abort` to stop the run",
-		}
-		skip = "Do not skip this step: the steps after Test would commit and publish the unvalidated work, so skipping needs the operator's explicit decision"
-	}
 	return gateFieldsWithHelp(gate, append(help,
-		skip,
+		"Run `no-mistakes axi respond --action skip` to skip this step",
 		fmt.Sprintf("Run `%s` to read the complete step summary and log", axiLogsFullCommand(gate.Name, "")),
 		"A long-running call is working, not stalled - background it if your harness needs to, but the run never advances past a gate on its own. Read every return; on a `gate:`, respond; loop until an `outcome:`.",
 		preservePipelineCommitsGuidance,

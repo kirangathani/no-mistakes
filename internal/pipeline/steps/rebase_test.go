@@ -1,7 +1,6 @@
 package steps
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,9 +76,6 @@ func TestRebaseStep_DivergedPushBranchFailsWithoutIntegratingAnything(t *testing
 	// Nothing is integrated: neither the remote branch tip nor the moved base.
 	if headLog := gitCmd(t, dir, "log", "--oneline"); strings.Contains(headLog, "main non-conflicting update") || strings.Contains(headLog, "feature origin change") {
 		t.Fatalf("base check integrated a target into the head:\n%s", headLog)
-	}
-	if rebaseInProgress(context.Background(), dir) || mergeInProgress(context.Background(), dir) {
-		t.Fatal("base check left a rebase or merge in progress")
 	}
 	if status := gitStatusPorcelain(t, dir); status != "" {
 		t.Fatalf("expected clean worktree, got: %s", status)

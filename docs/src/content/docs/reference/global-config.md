@@ -530,7 +530,7 @@ For older active runs that do not yet have activity rows, AXI falls back to the 
 
 Maximum wall-clock time for one pipeline agent invocation that does not already have a more specific deadline.
 This is the default-by-construction budget: Document, PR drafting, and any future agent-spawning step are bounded even if they forget to install their own timer.
-Review still uses [`review_agent_timeout`](#review_agent_timeout) for each review invocation, Test still uses [`test_agent_timeout`](#test_agent_timeout) per invocation, and Intent keeps its five-minute extraction cap and its ten-minute reconciliation cap; any existing deadline is honored rather than capped.
+Review still uses [`review_agent_timeout`](#review_agent_timeout) for each review invocation, Screenshots uses [`test_agent_timeout`](#test_agent_timeout) for its judging turn, and Intent keeps its five-minute extraction cap and its ten-minute reconciliation cap; any existing deadline is honored rather than capped.
 When this deadline expires, the agent is cancelled and the invocation returns a timeout diagnostic instead of remaining active indefinitely. Document fails the run, and PR drafting follows its existing agent-error fallback and continues with deterministic content.
 A late successful return after the deadline is rejected, so post-agent commits and PR content cannot use work from a timed-out turn.
 
@@ -572,17 +572,10 @@ Raise it for repositories whose reviews legitimately run long; it bounds only th
 
 ### test_agent_timeout
 
-Maximum wall-clock time for one Test-step agent invocation.
-The budget covers the post-test evidence-gathering turn.
-When the deadline expires, the test agent is cancelled and the Test step parks for a decision with an ask-user finding rather than failing the run as a code defect.
-That finding carries the same measured evidence and adapter report described under [`agent_timeout`](#agent_timeout).
-A late structured result from the expired turn is still not used as a successful Test pass.
-The park keeps the configured `commands.test` result from the same execution, so approving over a failing command is still recorded as a configured-command override.
-The Test agent may not edit the worktree: a turn that changes it fails the step under the [read-only rule](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns).
-While the run worktree holds uncommitted changes or commits past the head this Test execution started from, the park names them with the commands to inspect them and approval is refused, because the steps after Test would commit and publish them. A commit found past that head is recorded locally for custody and is not pushed, unless an unfinished rebase or merge leaves only a partial HEAD.
-Otherwise approving the park is a Test exception (`passed-with-override`), not a silent green pass.
-A `retry` response re-runs Test with a fresh budget over whatever the cut left, with nothing handed to a repair agent; it is accepted only while the park reports work no Test turn validated (see [Gate actions](/no-mistakes/concepts/gate-model/#gate-actions)).
-You can also abort, raise this value, and re-attach.
+Maximum wall-clock time for the [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step's agent turn, which judges the screenshots the browser tests saved (the key keeps its name; the Test step itself runs no agent).
+When the deadline expires, the agent is cancelled and the Screenshots step fails with the same measured evidence and adapter report described under [`agent_timeout`](#agent_timeout).
+A late structured result from the expired turn is not used.
+The turn may not edit the worktree: a turn that changes it fails the step under the [read-only rule](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns).
 
 |         |                        |
 | ------- | ---------------------- |
@@ -591,9 +584,8 @@ You can also abort, raise this value, and re-attach.
 
 Accepts any positive Go `time.ParseDuration` string: `5m`, `30m`, `1h`, etc.
 Non-positive values are rejected when loading the global config.
-Raise it for repositories whose targeted tests or evidence gathering legitimately run long; a suite that itself takes close to 30 minutes leaves almost no slack against provider slowness under the default.
 The shipped default stays a stall bound and is not raised automatically.
-It bounds only the Test step, and no other step or environment variable overrides it.
+It bounds only the Screenshots step's turn, and no other step or environment variable overrides it.
 
 ### daemon_connect_timeout
 

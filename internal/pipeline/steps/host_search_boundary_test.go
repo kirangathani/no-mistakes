@@ -19,8 +19,7 @@ import (
 // on an agent-authored `find / -maxdepth 4` that blocked at 0% CPU in a macOS
 // directory-service automount under /home, so no scenario ever ran. The exact
 // observed command shape must be disallowed, bounded repository/evidence reads
-// must stay allowed, and the missing-tool fallback must stay role-neutral:
-// only the Test step has scenarios and an "untested" state.
+// must stay allowed, and the missing-tool fallback must stay role-neutral.
 func assertRoleNeutralHostSearchBoundary(t *testing.T, prompt string) {
 	t.Helper()
 	normalized := strings.Join(strings.Fields(prompt), " ")
@@ -41,25 +40,6 @@ func assertRoleNeutralHostSearchBoundary(t *testing.T, prompt string) {
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("emitted pipeline prompt missing role-neutral host-search boundary %q:\n%s", want, prompt)
-		}
-	}
-}
-
-// assertTestScenarioUntestedFallback checks the Test-only half of the missing
-// tool rule. The Test prompt owns it because only the Test result schema has
-// scenarios and an "untested" state.
-func assertTestScenarioUntestedFallback(t *testing.T, prompt string) {
-	t.Helper()
-	normalized := strings.Join(strings.Fields(prompt), " ")
-	for _, want := range []string{
-		"not on PATH and has no repository-local path",
-		"do not search the host machine for it or install it system-wide or globally",
-		"Try another available route or obtain, install, or build the tool inside the disposable workspace and use it there",
-		`Only if no workspace-local route can drive the scenario live, report the affected scenario as "untested"`,
-		"with what you tried and why it could not work",
-	} {
-		if !strings.Contains(normalized, want) {
-			t.Errorf("emitted test prompt missing scenario untested fallback %q:\n%s", want, prompt)
 		}
 	}
 }
@@ -97,43 +77,4 @@ func TestReviewPromptCarriesBoundedHostSearchBoundary(t *testing.T) {
 		t.Fatalf("review prompt does not lead with the workspace-boundary preamble from agent.WorktreeSteering:\n%s", prompt)
 	}
 	assertRoleNeutralHostSearchBoundary(t, prompt)
-	// Review has no scenarios or disposable-tool cleanup duty. The Test-only
-	// permission to install a tool must not leak into its delivered prompt.
-	if strings.Contains(prompt, "obtain, install, or build the tool inside the disposable workspace") {
-		t.Errorf("review prompt carries the Test-only tool setup permission:\n%s", prompt)
-	}
-	if strings.Contains(prompt, `report the affected scenario as "untested"`) {
-		t.Errorf("review prompt carries the Test-only scenario untested fallback:\n%s", prompt)
-	}
-}
-
-// TestTestPromptCarriesBoundedHostSearchBoundary is the Test half of the same
-// forwarding proof: the evidence turn that drives live scenarios, and that hung
-// in the incident, must carry the shared boundary plus its own scenario-shaped
-// missing-tool fallback.
-func TestTestPromptCarriesBoundedHostSearchBoundary(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-
-	inner := &mockAgent{
-		name: "test",
-		runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-			return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, inner, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Agent = agent.WithSteering(inner, sctx.EvidenceDir)
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(inner.calls) != 1 {
-		t.Fatalf("expected 1 evidence call, got %d", len(inner.calls))
-	}
-	prompt := inner.calls[0].Prompt
-	if !strings.HasPrefix(prompt, agent.WorktreeSteering(sctx.EvidenceDir)) {
-		t.Fatalf("test prompt does not lead with the workspace-boundary preamble from agent.WorktreeSteering:\n%s", prompt)
-	}
-	assertRoleNeutralHostSearchBoundary(t, prompt)
-	assertTestScenarioUntestedFallback(t, prompt)
 }

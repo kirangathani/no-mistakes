@@ -135,7 +135,7 @@ func newAxiRunCmd() *cobra.Command {
 			"prints it. With --yes it approves gates that hold no actionable findings\n" +
 			"and returns at the first gate with one: fix those yourself, commit, and\n" +
 			"re-attach. No Mistakes has no fixer.\n" +
-			"Protected-path and Test unvalidated-work refusals require an explicit\n" +
+			"Protected-path refusals require an explicit\n" +
 			"response, even with --yes.\n\n" +
 			"--intent is required when starting a new run: pass what the user set out\n" +
 			"to accomplish (the goal behind the change, not a description of the diff)\n" +
@@ -188,7 +188,7 @@ func newAxiRunCmd() *cobra.Command {
 				skipSteps, err := parseSkipSteps(skipValue)
 				if err != nil {
 					return emitError(cmd, 2, err.Error(),
-						"Valid steps: intent, rebase, lint, test, review, document, push, pr, ci")
+						"Valid steps: intent, rebase, lint, test, review, screenshots, document, push, pr, ci")
 				}
 				profile, err := piProfileFromFlags(cmd, model, effort)
 				if err != nil {
@@ -198,7 +198,7 @@ func newAxiRunCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path and Test unvalidated-work refusals require an explicit response")
+	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path refusals require an explicit response")
 	cmd.Flags().StringVar(&skipValue, "skip", "", "comma-separated pipeline steps to skip")
 	cmd.Flags().StringVar(&intent, "intent", "", "what the user set out to accomplish (not a description of the diff); used instead of inferring from transcripts (required to start a run)")
 	cmd.Flags().StringVar(&launchNonce, "launch-nonce", "", "opaque nonce for a daemon-bound pre-drive launch receipt")
@@ -931,7 +931,7 @@ func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
 //
 // Auto-resolution approves only a gate with no actionable findings; a gate with
 // an actionable finding returns, because the coding agent fixes it, commits,
-// and re-attaches. Protected-path and Test unvalidated-work refusals always
+// and re-attaches. Protected-path refusals always
 // return their gate for an explicit response, including under --yes.
 //
 // The CI step monitors an open PR until a human merges or closes it (a live
@@ -986,10 +986,6 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 			// carry because the answer-first help would be wrong for it.
 			if pipeline.HasUnreadableReviewQuestionHistory(gate.FindingsJSON) {
 				fmt.Fprintf(progress, "%s: the reviewer's question history could not be read in full, so only a human can decide this gate; --yes leaves it awaiting a response\n", gate.Name)
-				return run, false, nil
-			}
-			if pipeline.HasUnvalidatedWorkRefusal(gate.FindingsJSON) {
-				fmt.Fprintf(progress, "%s: unvalidated work in the run worktree requires an explicit response; --yes leaves this gate awaiting a response\n", gate.Name)
 				return run, false, nil
 			}
 			gateKey := gate.Name + "\x00" + gate.Status
@@ -1256,7 +1252,7 @@ func newAxiRespondCmd() *cobra.Command {
 	cmd.Flags().StringVar(&action, "action", "", "approve | retry | skip (required); retry applies only to a protected-path refusal or leftover Test work")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
 	cmd.Flags().StringVar(&reason, "reason", "", "exception reason preserved with Test approval (with --action approve)")
-	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve subsequent gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path and Test unvalidated-work refusals require an explicit response")
+	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve subsequent gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path refusals require an explicit response")
 	bindAxiWaitFlag(cmd, &wait)
 	return cmd
 }

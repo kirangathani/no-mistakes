@@ -33,7 +33,7 @@ func TestWithCustomGates_InsertsAfterAnchorAndPreservesCore(t *testing.T) {
 	}))
 	want := []string{
 		"intent", "rebase", "lint", "test", "gate.test.mutation-budget",
-		"review", "gate.review.arch-fitness", "document", "push", "pr", "ci",
+		"review", "gate.review.arch-fitness", "screenshots", "document", "push", "pr", "ci",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("sequence =\n %v\nwant\n %v", got, want)

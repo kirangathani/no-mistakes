@@ -72,29 +72,6 @@ func TestReviewStep_PromptKeepsMemoryFilesHandsOff(t *testing.T) {
 	requirePromptContains(t, ag.calls[0].Prompt, memoryHandsOffProbe, memoryHandsOffNoEdit, memoryHandsOffNoFix, memoryReviewNormally, memoryReviewNoTouchFinding, memoryReviewAccuracy)
 }
 
-// The test evidence turn can write to the worktree (building scratch surfaces
-// to drive scenarios), so its prompt carries the rule.
-func TestTestStep_PromptKeepsMemoryFilesHandsOff(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-			return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) == 0 {
-		t.Fatal("expected the test evidence turn to run")
-	}
-	requirePromptContains(t, ag.calls[0].Prompt, memoryHandsOffProbe, memoryHandsOffNoEdit, memoryHandsOffNoFix)
-}
-
 // PR drafting is output-oriented, but the same agent can still write to the
 // worktree while drafting, and the push step would commit the leftovers.
 func TestPRStep_DraftPromptKeepsMemoryFilesHandsOff(t *testing.T) {

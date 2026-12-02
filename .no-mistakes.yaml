@@ -1,7 +1,6 @@
 # no-mistakes' own dogfood config.
-# Local Test is intentionally empty: the Test step is targeted validation of the
-# requested intent (agent-driven smallest relevant checks + evidence), never a
-# repository-wide regression suite. Broad race-enabled Go coverage stays in
+# Local Test is intentionally empty, so the Test step (which only runs
+# configured commands) is skipped here. Broad race-enabled Go coverage stays in
 # remote CI (`go test -race ./...` in .github/workflows/ci.yml) and remains
 # mandatory before a PR is ready. See docs/src/content/docs/reference/repo-config.md
 # (commands.test) and docs/src/content/docs/reference/pipeline-steps.md (Test).

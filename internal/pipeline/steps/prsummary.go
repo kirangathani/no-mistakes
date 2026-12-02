@@ -49,11 +49,11 @@ const (
 type pipelineAttestation struct {
 	HeadSHA string                    `json:"head_sha"`
 	Steps   []pipelineAttestationStep `json:"steps"`
-	// LiveValidation is the machine-readable half of the Test step's
-	// live-validation contract, so a consumer asking "was this change live
-	// validated?" reads a field instead of parsing the Testing prose. It is
-	// omitted entirely for a run whose test step recorded no verdict (every
-	// run from before the contract), which is itself the answer: unknown.
+	// LiveValidation is the machine-readable summary of the Test and
+	// Screenshots steps' checks (see attestedLiveValidation), so a consumer
+	// reads a field instead of parsing the Testing prose. It is omitted
+	// entirely for a run whose Test step recorded no verdict, which is itself
+	// the answer: unknown.
 	LiveValidation *pipelineAttestationLiveValidation `json:"live_validation,omitempty"`
 	// AllowTestCommandOverride is the trusted repo-config reason that opts
 	// this repository into letting require-no-mistakes accept a Test step
@@ -230,12 +230,41 @@ func newPipelineAttestation(steps []*db.StepResult, rounds map[string][]*db.Step
 	return attestation
 }
 
-// attestedLiveValidation derives the live-validation payload from the test
-// step's recorded findings. It returns nil - and the field is then omitted -
-// whenever no verdict was recorded or the verdict belongs to another head.
+// attestedLiveValidation derives the live-validation payload from the Test
+// step's recorded findings plus the Screenshots step's, when it judged any:
+// their scenarios are counted together, and a no-go from either is the
+// verdict. It returns nil - and the field is then omitted - whenever the Test
+// step recorded no verdict or either verdict belongs to another head.
 func attestedLiveValidation(steps []*db.StepResult, rounds map[string][]*db.StepRound, headSHA string) *pipelineAttestationLiveValidation {
+	var combined *pipelineAttestationLiveValidation
+	for _, name := range []types.StepName{types.StepTest, types.StepScreenshots} {
+		findings, recorded := attestedStepVerdict(steps, rounds, name)
+		if !recorded {
+			if name == types.StepTest {
+				return nil
+			}
+			continue
+		}
+		if !types.IsKnownTestVerdict(findings.Verdict) || findings.TestedHeadSHA != headSHA {
+			return nil
+		}
+		live, total := types.LiveScenarioCounts(findings.Scenarios)
+		if combined == nil {
+			combined = &pipelineAttestationLiveValidation{Verdict: findings.Verdict}
+		} else if findings.Verdict == types.TestVerdictNoGo {
+			combined.Verdict = types.TestVerdictNoGo
+		}
+		combined.Live += live
+		combined.Total += total
+	}
+	return combined
+}
+
+// attestedStepVerdict returns the findings the named step recorded its
+// evidence in, and false when the step is absent or recorded none.
+func attestedStepVerdict(steps []*db.StepResult, rounds map[string][]*db.StepRound, name types.StepName) (types.Findings, bool) {
 	for _, sr := range steps {
-		if sr == nil || sr.StepName != types.StepTest {
+		if sr == nil || sr.StepName != name {
 			continue
 		}
 		for _, raw := range testingEvidenceFindingsJSON(sr, rounds[sr.ID]) {
@@ -243,19 +272,11 @@ func attestedLiveValidation(steps []*db.StepResult, rounds map[string][]*db.Step
 				continue
 			}
 			findings, err := types.ParseFindingsJSON(*raw)
-			if err != nil || !types.IsKnownTestVerdict(findings.Verdict) || findings.TestedHeadSHA != headSHA {
-				return nil
-			}
-			live, total := types.LiveScenarioCounts(findings.Scenarios)
-			return &pipelineAttestationLiveValidation{
-				Verdict: findings.Verdict,
-				Live:    live,
-				Total:   total,
-			}
+			return findings, err == nil
 		}
-		return nil
+		return types.Findings{}, false
 	}
-	return nil
+	return types.Findings{}, false
 }
 
 // rebindPipelineAttestationHead rewrites the first live v1 attestation
@@ -379,8 +400,10 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 		tested := collectTestingDetails(sr, stepRounds)
 		artifacts := collectTestingArtifacts(sr, stepRounds, opts)
 		scenarios := collectTestingScenarios(sr, stepRounds)
-		liveValidation := renderLiveValidationLine(scenarios, collectTestingVerdict(sr, stepRounds), collectTestingEvidenceReason(sr, stepRounds))
-		if testingSummary == "" && len(tested) == 0 && len(artifacts) == 0 && liveValidation == "" {
+		liveValidation := renderLiveValidationLine(scenarios, collectTestingVerdict(sr, stepRounds))
+		renderState := testingArtifactRenderState{remainingEmbeddedBytes: maxEmbeddedArtifactsTotalBytes}
+		screenshots := buildScreenshotTesting(steps, rounds, opts, &renderState)
+		if testingSummary == "" && len(tested) == 0 && len(artifacts) == 0 && liveValidation == "" && screenshots == "" {
 			return "## Testing\n\n- " + line
 		}
 
@@ -421,7 +444,6 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 				b.WriteString("\n")
 			}
 		}
-		renderState := testingArtifactRenderState{remainingEmbeddedBytes: maxEmbeddedArtifactsTotalBytes}
 		previousArtifact := ""
 		for _, artifact := range artifacts {
 			rendered := renderTestingArtifact(artifact, opts, &renderState)
@@ -442,10 +464,55 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 			b.WriteString(outcome)
 			b.WriteString("\n")
 		}
+		if screenshots != "" {
+			b.WriteString("\n")
+			b.WriteString(screenshots)
+		}
 
 		return strings.TrimSpace(b.String())
 	}
 
+	return ""
+}
+
+// buildScreenshotTesting renders the Screenshots step's part of the Testing
+// section: its summary, one table row per judged screenshot, and each image
+// labelled with its expectation. It returns "" when the step judged nothing.
+func buildScreenshotTesting(steps []*db.StepResult, rounds map[string][]*db.StepRound, opts testingSummaryOptions, state *testingArtifactRenderState) string {
+	for _, sr := range steps {
+		if sr.StepName != types.StepScreenshots {
+			continue
+		}
+		stepRounds := rounds[sr.ID]
+		summary := collectTestingSummary(sr, stepRounds)
+		scenarios := collectTestingScenarios(sr, stepRounds)
+		artifacts := collectTestingArtifacts(sr, stepRounds, opts)
+		if summary == "" && len(scenarios) == 0 && len(artifacts) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		if rendered := renderTestingSummaryFor(summary, opts.flavor); rendered != "" {
+			b.WriteString("- ")
+			b.WriteString(rendered)
+			b.WriteString("\n")
+		}
+		if table := renderScenarioTable(scenarios, opts.flavor); table != "" {
+			b.WriteString("\n")
+			b.WriteString(table)
+			b.WriteString("\n")
+		}
+		for _, artifact := range artifacts {
+			rendered := renderTestingArtifact(artifact, opts, state)
+			if rendered == "" {
+				continue
+			}
+			b.WriteString(rendered)
+			if !strings.HasSuffix(rendered, "\n") {
+				b.WriteString("\n")
+			}
+		}
+		return b.String()
+	}
 	return ""
 }
 
@@ -1555,19 +1622,19 @@ func writeFindingItems(b *strings.Builder, sr *db.StepResult, findings *types.Fi
 	writeTestedDetails(b, sr, findings, flavor)
 }
 
-// writeTestedDetails lists what the test step exercised: its live-validation
+// writeTestedDetails lists what the Test or Screenshots step checked: its
 // verdict, the scenario table, and the commands it ran. It is a no-op for
-// non-test steps.
+// every other step.
 //
 // The scenario table is rendered here as well as in the Testing section
 // because the Pipeline fold is the per-round story: a reader following a
 // fix round wants to see which scenario changed result between rounds, which
 // the single collapsed Testing section cannot show.
 func writeTestedDetails(b *strings.Builder, sr *db.StepResult, findings *types.Findings, flavor prBodyFlavor) {
-	if sr.StepName != types.StepTest {
+	if sr.StepName != types.StepTest && sr.StepName != types.StepScreenshots {
 		return
 	}
-	if line := renderLiveValidationLine(findings.Scenarios, findings.Verdict, findings.EvidenceReason); line != "" {
+	if line := renderLiveValidationLine(findings.Scenarios, findings.Verdict); line != "" {
 		b.WriteString("- ")
 		b.WriteString(line)
 		b.WriteString("\n")
@@ -1734,6 +1801,8 @@ func stepDisplayName(name types.StepName) string {
 		return "Review"
 	case types.StepTest:
 		return "Test"
+	case types.StepScreenshots:
+		return "Screenshots"
 	case types.StepDocument:
 		return "Document"
 	case types.StepLint:

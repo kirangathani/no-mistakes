@@ -91,6 +91,8 @@ func stepLabel(name types.StepName) string {
 		return "Review"
 	case types.StepTest:
 		return "Test"
+	case types.StepScreenshots:
+		return "Screenshots"
 	case types.StepLint:
 		return "Lint"
 	case types.StepDocument:
@@ -232,7 +234,7 @@ func renderActionBar(steps []ipc.StepResultInfo, showDiff bool, confirmAbort boo
 
 // renderApprovalActions lists the keys a parked gate accepts. There is no fix
 // key: the coding agent fixes, commits, and re-attaches. retryGate adds the
-// retry key at the two gates that accept it (pipeline.RetryAllowed).
+// retry key at the gate that accepts it (pipeline.RetryAllowed).
 func renderApprovalActions(showDiff bool, confirmAbort bool, hasDiff bool, approvalReady bool, retryAvailable bool, retryGate bool) string {
 	boldKey := lipgloss.NewStyle().Bold(true)
 	renderAction := func(key, label string) string {

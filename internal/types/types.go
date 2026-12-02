@@ -49,15 +49,18 @@ func (s RunStatus) Terminal() bool {
 type StepName string
 
 const (
-	StepIntent   StepName = "intent"
-	StepRebase   StepName = "rebase"
-	StepReview   StepName = "review"
-	StepTest     StepName = "test"
-	StepDocument StepName = "document"
-	StepLint     StepName = "lint"
-	StepPush     StepName = "push"
-	StepPR       StepName = "pr"
-	StepCI       StepName = "ci"
+	StepIntent StepName = "intent"
+	StepRebase StepName = "rebase"
+	StepReview StepName = "review"
+	StepTest   StepName = "test"
+	// StepScreenshots judges the screenshots the browser tests saved against
+	// their one-line expectations: the only agent turn about tests.
+	StepScreenshots StepName = "screenshots"
+	StepDocument    StepName = "document"
+	StepLint        StepName = "lint"
+	StepPush        StepName = "push"
+	StepPR          StepName = "pr"
+	StepCI          StepName = "ci"
 )
 
 func normalizeStepName(s StepName) StepName {
@@ -114,25 +117,27 @@ func (s StepName) Order() int {
 		return 4
 	case StepReview:
 		return 5
-	case StepDocument:
+	case StepScreenshots:
 		return 6
-	case StepPush:
+	case StepDocument:
 		return 7
-	case StepPR:
+	case StepPush:
 		return 8
-	case StepCI:
+	case StepPR:
 		return 9
+	case StepCI:
+		return 10
 	default:
 		return 0
 	}
 }
 
 // AllSteps returns all core pipeline steps in execution order: the base check,
-// then the deterministic steps (lint, tests), then review, then docs, then
-// publication. Lint and tests run before review so the reviewer sees a change
-// that already passes the deterministic checks.
+// then the deterministic steps (lint, tests), then review, then the screenshot
+// check, then docs, then publication. Lint and tests run before review so the
+// reviewer sees a change that already passes the deterministic checks.
 func AllSteps() []StepName {
-	return []StepName{StepIntent, StepRebase, StepLint, StepTest, StepReview, StepDocument, StepPush, StepPR, StepCI}
+	return []StepName{StepIntent, StepRebase, StepLint, StepTest, StepReview, StepScreenshots, StepDocument, StepPush, StepPR, StepCI}
 }
 
 func (s StepName) IsCustomGateAnchor() bool {
@@ -279,8 +284,8 @@ type ApprovalAction string
 const (
 	ActionApprove ApprovalAction = "approve"
 	// ActionRetry re-runs the parked step from the top with nothing handed to
-	// an agent. It is accepted only at a protected-path refusal or leftover
-	// Test work (pipeline.RetryAllowed); it never fixes anything.
+	// an agent. It is accepted only at a protected-path refusal
+	// (pipeline.RetryAllowed); it never fixes anything.
 	ActionRetry ApprovalAction = "retry"
 	ActionSkip  ApprovalAction = "skip"
 	ActionAbort ApprovalAction = "abort"

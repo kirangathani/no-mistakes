@@ -1480,3 +1480,31 @@ func TestSupersededRoundsDoNotClaimTheCommitsAreTheAuthors(t *testing.T) {
 		}
 	}
 }
+
+// NM-D4: with browser tests configured the reviewer is asked to report
+// user-facing behavior no browser test covers; without them the prompt is
+// exactly what it was.
+func TestReviewStep_BrowserCoverageClauseOnlyWithBrowserTests(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	findingsJSON, _ := json.Marshal(cleanReviewFindings())
+	prompt := func(browser string) string {
+		t.Helper()
+		ag := &mockAgent{name: "test", runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
+			return &agent.Result{Output: findingsJSON}, nil
+		}}
+		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{TestBrowser: browser})
+		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
+			t.Fatal(err)
+		}
+		return ag.calls[0].Prompt
+	}
+	off, on := prompt(""), prompt("npm run e2e")
+	clause := browserCoverageReviewClause(&pipeline.StepContext{Config: &config.Config{Commands: config.Commands{TestBrowser: "npm run e2e"}}})
+	if !strings.Contains(on, "user-facing behavior that no browser test covers") || !strings.Contains(on, `severity "warning" and action "auto-fix"`) {
+		t.Fatalf("review prompt with browser tests lacks the coverage clause:\n%s", on)
+	}
+	if strings.Replace(on, clause, "", 1) != off {
+		t.Fatal("the browser coverage clause changed the review prompt beyond itself")
+	}
+}

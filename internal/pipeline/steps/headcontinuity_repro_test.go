@@ -198,6 +198,7 @@ func TestCommitAgentFixes_AllowsForwardAgentCommit(t *testing.T) {
 
 func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 	postReviewSteps := []pipeline.Step{
+		&ScreenshotsStep{},
 		&DocumentStep{},
 		&PushStep{},
 		&PRStep{},

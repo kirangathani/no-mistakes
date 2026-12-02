@@ -570,27 +570,6 @@ func TestDocumentPromptCarriesRecordedHumanDecisions(t *testing.T) {
 	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
 }
 
-// The Test evidence turn must carry the recorded decisions: it drives the
-// change and judges it against what the human decided.
-func TestTestPromptsCarryRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"ok","scenarios":[{"name":"s","result":"pass","live":true,"evidence":"e","reason":"drove it"}],"verdict":"go","tested":["x"],"artifacts":[],"testing_summary":"ok"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepTest)
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected one evidence turn, got %d calls", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
 // A step's own earlier gate decisions bind its later rounds just as another
 // step's do: a fix turn must not undo a fix the human chose at this step's
 // earlier gate.

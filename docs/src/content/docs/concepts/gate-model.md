@@ -19,7 +19,7 @@ flowchart TD
   admission --> daemon["Daemon"]
   hook --> daemon
   daemon --> worktree["Disposable worktree"]
-  worktree --> pipeline["intent -> rebase -> lint -> test -> review -> document -> push -> pr -> ci"]
+  worktree --> pipeline["intent -> rebase -> lint -> test -> review -> screenshots -> document -> push -> pr -> ci"]
   pipeline --> target["Push target"]
   daemon --> db["SQLite state"]
   daemon --> ipc["IPC socket"]
@@ -57,7 +57,7 @@ That is a core design choice, not an implementation detail.
 3. Git writes an admitted push into the local bare gate repo.
 4. The gate repo's `post-receive` hook notifies the daemon.
 5. The daemon creates a detached worktree for this run.
-6. The nine core steps run in [their fixed order](/no-mistakes/concepts/pipeline/). Repository gates, when configured, run immediately after their anchors.
+6. The ten core steps run in [their fixed order](/no-mistakes/concepts/pipeline/). Repository gates, when configured, run immediately after their anchors.
 7. If a step pauses with findings, the coding agent fixes them in its own worktree, commits, and re-attaches, which starts a new run on the new head (see [Who fixes findings](#who-fixes-findings)).
    To accept or skip the step instead, attach with the TUI or use `no-mistakes axi respond`.
    Use `no-mistakes axi abort` only when you mean to cancel the whole run.
@@ -113,12 +113,10 @@ reports one. AXI lists those commits in its `pipeline_commits` result field.
 A parked gate accepts these responses:
 
 - `approve` accepts the step's result and continues. It is refused at a
-  protected-path refusal and at leftover Test work, because approval there
-  would publish unfinished or unvalidated work.
+  protected-path refusal, because approval there would publish unfinished work.
 - `retry` re-runs the parked step from the top with nothing handed to an agent.
   It is accepted only at a [protected-path](/no-mistakes/reference/repo-config/#protected_paths)
-  refusal, after the operator resolved the reported edit, and at leftover Test
-  work (a `test-agent-unvalidated-work` finding). Every other gate refuses it.
+  refusal, after the operator resolved the reported edit. Every other gate refuses it.
 - `skip` marks the step skipped and continues with the next one.
 - `abort` (the TUI's abort key) fails the step and ends the run as failed.
   `no-mistakes axi abort` cancels the run instead of answering the gate.

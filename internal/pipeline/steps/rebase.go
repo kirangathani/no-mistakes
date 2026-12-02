@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -344,36 +343,6 @@ func isRemoteBranchRewritten(ctx context.Context, workDir, remoteRef string) boo
 	}
 	var exitErr *exec.ExitError
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
-}
-
-// rebaseInProgress returns true if a git rebase is currently in progress.
-func rebaseInProgress(ctx context.Context, workDir string) bool {
-	return gitPathExists(ctx, workDir, "rebase-merge", "rebase-apply")
-}
-
-// mergeInProgress returns true if a git merge is currently in progress -
-// started and not yet concluded by a commit or an abort.
-func mergeInProgress(ctx context.Context, workDir string) bool {
-	return gitPathExists(ctx, workDir, "MERGE_HEAD")
-}
-
-// gitPathExists reports whether any of the named paths exists inside the git
-// directory. It resolves them with git rev-parse --git-path, which works for
-// both regular repos and worktrees (where the git dir is not .git).
-func gitPathExists(ctx context.Context, workDir string, names ...string) bool {
-	for _, name := range names {
-		p, err := git.Run(ctx, workDir, "rev-parse", "--git-path", name)
-		if err != nil {
-			continue
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(workDir, p)
-		}
-		if _, err := os.Stat(p); err == nil {
-			return true
-		}
-	}
-	return false
 }
 
 // updateHeadSHA syncs the run's head SHA after the base check (a fast-forward

@@ -7,7 +7,7 @@ user-invocable: true
 # no-mistakes
 
 `no-mistakes` is a local gate that validates your code changes through a pipeline
-(intent, rebase (the base check), lint, test, review, document, push, PR, CI) before they reach
+(intent, rebase (the base check), lint, test, review, screenshots, document, push, PR, CI) before they reach
 the configured push target. You drive it through the `no-mistakes axi` command family, which prints
 machine-readable [TOON](https://toonformat.dev) to stdout and progress to stderr.
 
@@ -198,8 +198,7 @@ Run the pipeline and decide on its findings as they come up:
    same feature branch, and run `no-mistakes axi run --intent "..."` again:
    that starts a new run that validates the new head and supersedes the parked
    one. There is no `--action fix`. `--action retry` exists only at a
-   protected-path refusal and at leftover Test work (below); it re-runs the step
-   and fixes nothing.
+   protected-path refusal (below); it re-runs the step and fixes nothing.
 
     Each `respond` blocks until the next `gate:`, `checks-passed` decision point, or final outcome, subject to the same default `--wait 8m` hold.
 
@@ -207,7 +206,7 @@ Run the pipeline and decide on its findings as they come up:
     - `--wait` bounds the hold (default 8m).
     - `--reason "the operator's explanation"` records an explicitly authorized Test exception with `--step test --action approve`.
       This does not grant approval authority; escalate ask-user findings as before.
-      Without a reason, Test approval remains effective; an approval past a failing command, `no-go`, or `inconclusive` verdict is reported as an exception with no operator reason supplied.
+      Without a reason, Test approval remains effective; an approval past a failing test command or a `no-go` verdict is reported as an exception with no operator reason supplied.
     - `--step <name>` responds to a specific step instead of the one currently
       awaiting approval. You rarely need this; omit it to answer the active gate.
 3. Repeat step 2 until the output has an `outcome:` instead of a `gate:`. The
@@ -318,13 +317,6 @@ or skip it. Approval is rejected. Have the operator inspect and resolve the
 reported edit, then send `--action retry` to re-run the unfinished step.
 The [protected-path reference](https://kunchenguid.github.io/no-mistakes/reference/repo-config/#protected_paths)
 owns the staging guard's scope and limitations.
-
-A `test-agent-unvalidated-work` finding means a timed-out Test agent left
-commits or changes no Test turn validated. Approval is rejected, so `--yes`
-stops at that gate without responding. Relay what the finding names and do
-not skip Test, which would publish that work. Ask the operator to choose:
-`--action retry` re-runs Test over the work with a fresh agent budget, and
-`no-mistakes axi abort` stops the run.
 
 ## Inspecting state
 

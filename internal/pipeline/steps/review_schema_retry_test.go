@@ -14,6 +14,13 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
+// rejectedStructuredOutputError is an adapter error marked as a schema
+// rejection (agent.IsStructuredOutputRejected).
+type rejectedStructuredOutputError struct{ message string }
+
+func (e rejectedStructuredOutputError) Error() string                { return e.message }
+func (rejectedStructuredOutputError) StructuredOutputRejected() bool { return true }
+
 const (
 	blockingReviewJSON = `{"findings":[{"severity":"error","action":"auto-fix","description":"nil dereference when the config file is empty","file":"a.txt","line":1,"review_scope":"source"}],"risk_level":"high","risk_rationale":"one defect","risk_scope":"source-or-external"}`
 	cleanReviewJSON    = `{"findings":[],"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external","reviewed_paths":["feature.txt"]}`

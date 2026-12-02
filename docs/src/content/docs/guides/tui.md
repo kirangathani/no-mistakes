@@ -193,12 +193,12 @@ Review awaiting action:
  a approve  s skip  x abort
 ```
 
-At a protected-path refusal or a Test gate reporting `test-agent-unvalidated-work`, the bar adds `r retry` after `a approve`. `d diff` appears only when a legacy `fix_review` diff is loaded.
+At a protected-path refusal, the bar adds `r retry` after `a approve`. `d diff` appears only when a legacy `fix_review` diff is loaded.
 While the authoritative run state or that diff is loading or failed to load, the bar shows `loading diff...` or `r retry` with `x abort` instead of the approval actions.
 
 Press `y` to toggle yolo mode when you want paused approval gates to resolve automatically.
 Yolo approves a gate whose findings are all `action: no-op`, or that has none, and stands aside at any gate with an actionable (`auto-fix` or `ask-user`) finding, because the coding agent fixes those.
-It also stands aside at a [`protected_paths` refusal](/no-mistakes/reference/repo-config/#protected_paths), at a review gate with an open reviewer question or an unreadable question history, and at a Test budget-cut gate that reports `test-agent-unvalidated-work`, where approval is refused and the choice between retry and abort is yours (see [`test_agent_timeout`](/no-mistakes/reference/global-config/#test_agent_timeout)).
+It also stands aside at a [`protected_paths` refusal](/no-mistakes/reference/repo-config/#protected_paths) and at a review gate with an open reviewer question or an unreadable question history.
 
 ## Outcome banner
 
