@@ -365,10 +365,10 @@ func AllSteps() []pipeline.Step {
 	return []pipeline.Step{
 		&IntentStep{},
 		&RebaseStep{},
-		&ReviewStep{},
-		&TestStep{},
-		&DocumentStep{},
 		&LintStep{},
+		&TestStep{},
+		&ReviewStep{},
+		&DocumentStep{},
 		&PushStep{},
 		&PRStep{},
 		&CIStep{},

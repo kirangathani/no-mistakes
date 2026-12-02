@@ -1415,6 +1415,8 @@ func TestPushStep_DetachedGateWorktreePreservesDescendantAfterEmptyIndex(t *test
 	}
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
+	// Push dry-merges the head with a freshly fetched base, so the remote needs one.
+	gitCmd(t, source, "push", upstream, "main")
 	gitCmd(t, gateDir, "remote", "set-url", "origin", upstream)
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, workDir, baseSHA, reviewedHead, config.Commands{})
 	sctx.GateDir = gateDir

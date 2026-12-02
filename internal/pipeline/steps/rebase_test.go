@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,10 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
-func TestRebaseStep_ConflictTriesAllTargets(t *testing.T) {
+// R16: a head that diverged from its push branch's remote tip fails the base
+// check and names the sync the coding agent must do; nothing is rebased onto or
+// merged from any target, even one (the moved base) that would apply cleanly.
+func TestRebaseStep_DivergedPushBranchFailsWithoutIntegratingAnything(t *testing.T) {
 	t.Parallel()
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
@@ -55,38 +59,29 @@ func TestRebaseStep_ConflictTriesAllTargets(t *testing.T) {
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Repo.UpstreamURL = upstream
 
-	step := &RebaseStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
+	_, err := (&RebaseStep{}).Execute(sctx)
+	if err == nil {
+		t.Fatal("a head diverged from origin/feature passed the base check")
 	}
-	if !outcome.NeedsApproval {
-		t.Fatal("expected NeedsApproval for conflict")
-	}
-	if !strings.Contains(outcome.Findings, "resolve the conflict, commit, and re-attach") {
-		t.Errorf("expected findings to hand the conflict to the coding agent, got: %s", outcome.Findings)
+	for _, want := range []string{"origin/feature", "no-mistakes axi sync"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %q", err, want)
+		}
 	}
 	if len(ag.calls) != 0 {
-		t.Fatalf("agent calls = %d, want none: no agent resolves a conflict", len(ag.calls))
+		t.Fatalf("agent calls = %d, want none: no agent resolves a divergence", len(ag.calls))
 	}
-	if !strings.Contains(outcome.Findings, "origin/feature") {
-		t.Errorf("expected findings to mention conflict target, got: %s", outcome.Findings)
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
+		t.Fatalf("HEAD = %s, want %s untouched", got, headSHA)
 	}
-
-	// The non-conflicting rebase onto origin/main should have succeeded
-	logOutput := gitCmd(t, dir, "log", "--oneline", "--all")
-	if !strings.Contains(logOutput, "main non-conflicting update") {
-		t.Log("git log:\n" + logOutput)
+	// Nothing is integrated: neither the remote branch tip nor the moved base.
+	if headLog := gitCmd(t, dir, "log", "--oneline"); strings.Contains(headLog, "main non-conflicting update") || strings.Contains(headLog, "feature origin change") {
+		t.Fatalf("base check integrated a target into the head:\n%s", headLog)
 	}
-	// Verify HEAD includes the main update (rebase onto origin/main applied)
-	headLog := gitCmd(t, dir, "log", "--oneline")
-	if !strings.Contains(headLog, "main non-conflicting update") {
-		t.Errorf("expected HEAD to include the origin/main rebase; git log:\n%s", headLog)
+	if rebaseInProgress(context.Background(), dir) || mergeInProgress(context.Background(), dir) {
+		t.Fatal("base check left a rebase or merge in progress")
 	}
-
-	// Verify worktree is clean
-	status := gitStatusPorcelain(t, dir)
-	if status != "" {
+	if status := gitStatusPorcelain(t, dir); status != "" {
 		t.Fatalf("expected clean worktree, got: %s", status)
 	}
 }
@@ -109,7 +104,9 @@ func TestRebaseStep_UsesConfiguredPRBaseBranch(t *testing.T) {
 	gitCmd(t, dir, "commit", "-m", "base")
 	gitCmd(t, dir, "push", "origin", "main")
 
-	if err := os.WriteFile(filepath.Join(dir, "main.txt"), []byte("main\n"), 0o644); err != nil {
+	// main adds the same path feature adds, with other content: dry-merging the
+	// feature with main conflicts, with develop it does not.
+	if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitCmd(t, dir, "add", "-A")
@@ -140,20 +137,28 @@ func TestRebaseStep_UsesConfiguredPRBaseBranch(t *testing.T) {
 
 	outcome, err := (&RebaseStep{}).Execute(sctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("base check against configured develop failed (did it check forge default main?): %v", err)
 	}
 	if outcome.NeedsApproval {
 		t.Fatalf("unexpected approval: %s", outcome.Findings)
 	}
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
+		t.Fatalf("HEAD = %s, want %s untouched", got, headSHA)
+	}
 	if got := gitCmd(t, dir, "merge-base", "HEAD", "origin/develop"); got != developSHA {
 		t.Fatalf("merge-base with configured base = %s, want develop %s", got, developSHA)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "main.txt")); !os.IsNotExist(err) {
-		t.Fatal("rebase used forge default main instead of configured develop")
+
+	// The fixture is not vacuous: against the forge default the same head conflicts.
+	sctx.Config.PR.BaseBranch = ""
+	if _, err := (&RebaseStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "merge conflict with origin/main") {
+		t.Fatalf("err = %v, want the forge default main to conflict", err)
 	}
 }
 
-func TestRebaseStep_ForkSyncsPushBranchBeforeDefaultBranch(t *testing.T) {
+// A fork-routed run checks the push branch's tip on the fork (fetched into the
+// fork tracking ref), not the parent's origin/<branch>.
+func TestRebaseStep_ForkChecksThePushBranchTipOnTheFork(t *testing.T) {
 	t.Parallel()
 	parent := t.TempDir()
 	fork := t.TempDir()
@@ -201,135 +206,21 @@ func TestRebaseStep_ForkSyncsPushBranchBeforeDefaultBranch(t *testing.T) {
 	sctx.Repo.UpstreamURL = parent
 	sctx.Repo.ForkURL = fork
 
-	step := &RebaseStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
+	// origin/feature (the parent's) is an ancestor of the head; only the fork's
+	// tip is not, so the refusal proves the fork's tip is what was checked.
+	_, err := (&RebaseStep{}).Execute(sctx)
+	trackingRef := forkBranchTrackingRef("feature")
+	if err == nil || !strings.Contains(err.Error(), trackingRef) || !strings.Contains(err.Error(), "no-mistakes axi sync") {
+		t.Fatalf("err = %v, want a refusal naming %s and axi sync", err, trackingRef)
 	}
-	if outcome.NeedsApproval {
-		t.Fatalf("unexpected approval after clean fork rebase: %s", outcome.Findings)
+	if got := gitCmd(t, dir, "rev-parse", trackingRef); got != forkOnlySHA {
+		t.Fatalf("%s = %s, want the fetched fork tip %s", trackingRef, got, forkOnlySHA)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "fork.txt")); err != nil {
-		t.Fatalf("expected fork-only commit to be included after rebase: %v", err)
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
+		t.Fatalf("HEAD = %s, want %s untouched", got, headSHA)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "local.txt")); err != nil {
-		t.Fatalf("expected local commit to remain after rebase: %v", err)
-	}
-	if mergeBase := gitCmd(t, dir, "merge-base", "HEAD", forkOnlySHA); mergeBase != forkOnlySHA {
-		t.Fatalf("merge-base = %s, want fork tip %s", mergeBase, forkOnlySHA)
-	}
-}
-
-func TestRebaseStep_NonConflictFailureReturnsError(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	// The test's premise is that a dirty worktree makes the rebase fail. An
-	// ambient global rebase.autoStash=true would silently stash and proceed,
-	// so pin it false in this repo regardless of the machine's git config.
-	gitCmd(t, dir, "config", "rebase.autoStash", "false")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("base\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "base commit")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "main")
-
-	gitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("feature\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature change")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	// Advance main so rebase is needed
-	gitCmd(t, dir, "checkout", "main")
-	os.WriteFile(filepath.Join(dir, "c.txt"), []byte("main\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "main advance")
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "checkout", "feature")
-
-	// Dirty the working tree so rebase fails without conflict
-	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("dirty\n"), 0o644)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Run.Branch = "refs/heads/feature"
-	sctx.Repo.UpstreamURL = upstream
-
-	step := &RebaseStep{}
-	_, err := step.Execute(sctx)
-	if err == nil {
-		t.Fatal("expected error for non-conflict rebase failure")
-	}
-	if len(ag.calls) != 0 {
-		t.Errorf("expected 0 agent calls for non-conflict failure, got %d", len(ag.calls))
-	}
-}
-
-func TestRebaseStep_NonConflictFailureWithRebaseMetadataReturnsError(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	// See TestRebaseStep_NonConflictFailureReturnsError: an ambient
-	// global rebase.autoStash=true would defeat the dirty-worktree premise.
-	gitCmd(t, dir, "config", "rebase.autoStash", "false")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("base\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "base commit")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "main")
-
-	gitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("feature\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature change")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	gitCmd(t, dir, "checkout", "main")
-	os.WriteFile(filepath.Join(dir, "c.txt"), []byte("main\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "main advance")
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "checkout", "feature")
-
-	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("dirty\n"), 0o644)
-	rebaseMergeDir := gitCmd(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge")
-	if err := os.MkdirAll(rebaseMergeDir, 0o755); err != nil {
-		t.Fatalf("mkdir rebase metadata: %v", err)
-	}
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Run.Branch = "refs/heads/feature"
-	sctx.Repo.UpstreamURL = upstream
-
-	step := &RebaseStep{}
-	outcome, err := step.Execute(sctx)
-	if err == nil {
-		t.Fatal("expected error for non-conflict rebase failure")
-	}
-	if outcome != nil {
-		t.Fatalf("expected no outcome on error, got %#v", outcome)
-	}
-	if len(ag.calls) != 0 {
-		t.Fatalf("expected 0 agent calls, got %d", len(ag.calls))
-	}
-	if strings.Contains(gitStatusPorcelain(t, dir), "UU") {
-		t.Fatal("expected no unmerged files")
+	if _, err := os.Stat(filepath.Join(dir, "fork.txt")); !os.IsNotExist(err) {
+		t.Fatal("base check brought the fork-only commit into the head")
 	}
 }
 
@@ -390,7 +281,9 @@ func TestRebaseStep_LogFileNotVisibleToUser(t *testing.T) {
 	}
 }
 
-func TestRebaseStep_RemapsUncertifiedRangeWhenHeadRewritten(t *testing.T) {
+// The base check never rewrites the head, so a moved base leaves an
+// uncertified pipeline range exactly as recorded and still bindable.
+func TestRebaseStep_MovedBaseLeavesTheUncertifiedRangeBindable(t *testing.T) {
 	t.Parallel()
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
@@ -436,20 +329,16 @@ func TestRebaseStep_RemapsUncertifiedRangeWhenHeadRewritten(t *testing.T) {
 	if _, err := (&RebaseStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
-	newHead := gitCmd(t, dir, "rev-parse", "HEAD")
-	if newHead == toSHA {
-		t.Fatal("rebase did not rewrite the uncertified head")
+	if newHead := gitCmd(t, dir, "rev-parse", "HEAD"); newHead != toSHA {
+		t.Fatalf("base check rewrote the uncertified head %s -> %s", toSHA, newHead)
 	}
 
 	got, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.FromSHA == fromSHA || got.ToSHA == toSHA {
-		t.Fatalf("updateHeadSHA left old uncertified SHAs: %#v (old from=%s to=%s)", got, fromSHA, toSHA)
-	}
-	if got.ToSHA != newHead || got.SourceRunID != sctx.Run.ID {
-		t.Fatalf("remapped range = %#v, want to=%s source=%s", got, newHead, sctx.Run.ID)
+	if got == nil || got.FromSHA != fromSHA || got.ToSHA != toSHA {
+		t.Fatalf("uncertified range = %#v, want from=%s to=%s unchanged", got, fromSHA, toSHA)
 	}
 
 	bind := &pipeline.StepContext{
@@ -461,7 +350,7 @@ func TestRebaseStep_RemapsUncertifiedRangeWhenHeadRewritten(t *testing.T) {
 	}
 	pipeline.BindUncertifiedPipelineRange(bind)
 	if bind.UncertifiedFromSHA != got.FromSHA || bind.UncertifiedToSHA != got.ToSHA {
-		t.Fatalf("bind after rebase remap from=%q to=%q, want from=%q to=%q", bind.UncertifiedFromSHA, bind.UncertifiedToSHA, got.FromSHA, got.ToSHA)
+		t.Fatalf("bind after the base check from=%q to=%q, want from=%q to=%q", bind.UncertifiedFromSHA, bind.UncertifiedToSHA, got.FromSHA, got.ToSHA)
 	}
 }
 
@@ -503,10 +392,10 @@ func TestRebaseStep_BaseFetchFailureFailsBeforeRewritingHead(t *testing.T) {
 	sctx.Repo.URLsVerified = true
 
 	if _, err := (&RebaseStep{}).Execute(sctx); err == nil {
-		t.Fatal("rebase step succeeded, want the base-branch fetch failure to fail the step")
+		t.Fatal("base check succeeded, want the base-branch fetch failure to fail the step")
 	}
 	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("HEAD = %s, want %s untouched: rebased onto an unverified cached base", got, headSHA)
+		t.Fatalf("HEAD = %s, want %s untouched", got, headSHA)
 	}
 	run, err := sctx.DB.GetRun(sctx.Run.ID)
 	if err != nil {
@@ -517,7 +406,9 @@ func TestRebaseStep_BaseFetchFailureFailsBeforeRewritingHead(t *testing.T) {
 	}
 }
 
-func TestRebaseStep_BaseUnreachableAfterRebaseStillCompletesTheStep(t *testing.T) {
+// Once a fast-forward is persisted, nothing may fetch again: the step must
+// complete from the refs it already fetched even if the upstream goes away.
+func TestRebaseStep_BaseUnreachableAfterFastForwardStillCompletesTheStep(t *testing.T) {
 	t.Parallel()
 	upstreamParent := t.TempDir()
 	upstream := filepath.Join(upstreamParent, "upstream.git")
@@ -544,6 +435,16 @@ func TestRebaseStep_BaseUnreachableAfterRebaseStillCompletesTheStep(t *testing.T
 	gitCmd(t, dir, "add", "-A")
 	gitCmd(t, dir, "commit", "-m", "feature change")
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
+	// The published branch is one commit ahead of the pushed head, so the base
+	// check fast-forwards to it.
+	if err := os.WriteFile(filepath.Join(dir, "docs.txt"), []byte("docs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "-A")
+	gitCmd(t, dir, "commit", "-m", "earlier run's docs")
+	tipSHA := gitCmd(t, dir, "rev-parse", "HEAD")
+	gitCmd(t, dir, "push", "origin", "feature")
+	gitCmd(t, dir, "reset", "--hard", headSHA)
 
 	gitCmd(t, dir, "checkout", "main")
 	if err := os.WriteFile(filepath.Join(dir, "main.txt"), []byte("main change\n"), 0o644); err != nil {
@@ -557,9 +458,8 @@ func TestRebaseStep_BaseUnreachableAfterRebaseStillCompletesTheStep(t *testing.T
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Repo.UpstreamURL = upstream
-	// The upstream becomes unreachable the moment the rebased head is
-	// persisted: any base-branch fetch after the rebase rewrote HEAD would now
-	// fail.
+	// The upstream becomes unreachable the moment the fast-forwarded head is
+	// persisted: any fetch after that would now fail.
 	logLine := sctx.Log
 	sctx.Log = func(line string) {
 		logLine(line)
@@ -571,17 +471,16 @@ func TestRebaseStep_BaseUnreachableAfterRebaseStillCompletesTheStep(t *testing.T
 	}
 
 	if _, err := (&RebaseStep{}).Execute(sctx); err != nil {
-		t.Fatalf("rebase step failed after HEAD was rewritten and persisted: %v", err)
+		t.Fatalf("base check failed after HEAD was fast-forwarded and persisted: %v", err)
 	}
-	rebased := gitCmd(t, dir, "rev-parse", "HEAD")
-	if rebased == headSHA {
-		t.Fatal("HEAD was not rebased")
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != tipSHA {
+		t.Fatalf("HEAD = %s, want the fast-forwarded tip %s", got, tipSHA)
 	}
 	run, err := sctx.DB.GetRun(sctx.Run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.HeadSHA != rebased {
-		t.Fatalf("persisted head = %s, want rebased head %s", run.HeadSHA, rebased)
+	if run.HeadSHA != tipSHA {
+		t.Fatalf("persisted head = %s, want fast-forwarded head %s", run.HeadSHA, tipSHA)
 	}
 }

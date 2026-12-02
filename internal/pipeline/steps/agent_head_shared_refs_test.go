@@ -18,7 +18,8 @@ func TestAgentHeadRecordingPreservesSharedGateRefs(t *testing.T) {
 			upstream := t.TempDir()
 			gitCmd(t, upstream, "init", "--bare")
 			gitCmd(t, source, "remote", "add", "origin", upstream)
-			gitCmd(t, source, "push", "origin", "feature")
+			// main too: Push dry-merges the head with a freshly fetched base.
+			gitCmd(t, source, "push", "origin", "main", "feature")
 			gateDir := filepath.Join(t.TempDir(), "gate.git")
 			gitCmd(t, source, "clone", "--bare", source, gateDir)
 			gitCmd(t, gateDir, "remote", "set-url", "origin", upstream)

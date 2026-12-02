@@ -81,7 +81,7 @@ func TestExecutor_GateLoopFailsStepOnUnrecognizedAction(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := NewExecutor(database, p, nil, nil, []Step{step, newPassStep(types.StepTest)}, nil)
+	exec := NewExecutor(database, p, nil, nil, []Step{step, newPassStep(types.StepDocument)}, nil)
 
 	done := make(chan error, 1)
 	go func() {

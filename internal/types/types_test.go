@@ -26,7 +26,7 @@ func TestAllStepsOrder(t *testing.T) {
 		t.Fatalf("expected 9 steps, got %d", len(steps))
 	}
 
-	expected := []StepName{StepIntent, StepRebase, StepReview, StepTest, StepDocument, StepLint, StepPush, StepPR, StepCI}
+	expected := []StepName{StepIntent, StepRebase, StepLint, StepTest, StepReview, StepDocument, StepPush, StepPR, StepCI}
 	for i, s := range steps {
 		if s != expected[i] {
 			t.Errorf("step[%d] = %q, want %q", i, s, expected[i])
@@ -41,10 +41,10 @@ func TestStepNameOrder(t *testing.T) {
 	}{
 		{StepIntent, 1},
 		{StepRebase, 2},
-		{StepReview, 3},
+		{StepLint, 3},
 		{StepTest, 4},
-		{StepDocument, 5},
-		{StepLint, 6},
+		{StepReview, 5},
+		{StepDocument, 6},
 		{StepPush, 7},
 		{StepPR, 8},
 		{StepCI, 9},

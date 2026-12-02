@@ -71,6 +71,18 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		newHeadSHA = headSHA
 	}
 
+	// The base check again, against a freshly fetched base: the base may have
+	// moved while the run validated, and No Mistakes never merges it in, so a
+	// conflict now fails before anything is published.
+	if defaultBranch := effectivePRBaseBranch(sctx); strings.TrimPrefix(sctx.Run.Branch, "refs/heads/") != defaultBranch {
+		if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
+			return nil, fmt.Errorf("fetch base branch %q before push: %w", defaultBranch, err)
+		}
+		if err := checkMergesWithBase(ctx, sctx, "origin/"+defaultBranch); err != nil {
+			return nil, err
+		}
+	}
+
 	headBeingPushed, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve head before push: %w", err)
@@ -90,9 +102,8 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	return &pipeline.StepOutcome{}, nil
 }
 
-// publishRunHead is the single guarded publication path for a run's head. Both
-// the Push step and a CI repair published without revalidation
-// (ci.revalidate_repairs: false) go through it, so the review-approved-head
+// publishRunHead is the single guarded publication path for a run's head. The
+// Push step goes through it, so the review-approved-head
 // continuity check, the force-with-lease anchor, the remote verification, the
 // push binding, and the gate-mirror update are written once and can never
 // drift apart between the two callers.

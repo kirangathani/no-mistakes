@@ -32,8 +32,8 @@ func TestWithCustomGates_InsertsAfterAnchorAndPreservesCore(t *testing.T) {
 		{Name: "arch-fitness", After: types.StepReview, Command: "make arch-fitness"},
 	}))
 	want := []string{
-		"intent", "rebase", "review", "gate.review.arch-fitness",
-		"test", "gate.test.mutation-budget", "document", "lint", "push", "pr", "ci",
+		"intent", "rebase", "lint", "test", "gate.test.mutation-budget",
+		"review", "gate.review.arch-fitness", "document", "push", "pr", "ci",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("sequence =\n %v\nwant\n %v", got, want)
@@ -46,7 +46,7 @@ func TestWithCustomGates_KeepsDeclarationOrderOnSharedAnchor(t *testing.T) {
 		{Name: "second", After: types.StepLint, Command: "b"},
 	}))
 	joined := strings.Join(got, ",")
-	if !strings.Contains(joined, "lint,gate.lint.first,gate.lint.second,push") {
+	if !strings.Contains(joined, "lint,gate.lint.first,gate.lint.second,test") {
 		t.Fatalf("sequence = %v, want the two lint gates in declaration order", got)
 	}
 }
@@ -163,8 +163,8 @@ func TestBuildPipelineAttestation_ListsAGateAfterItsAnchor(t *testing.T) {
 		got = append(got, string(s.Step))
 	}
 	want := []string{
-		"review", "gate.review.arch-fitness", "gate.review.budget",
-		"test", "gate.test.mutation", "document",
+		"test", "gate.test.mutation",
+		"review", "gate.review.arch-fitness", "gate.review.budget", "document",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("attestation order =\n %v\nwant\n %v", got, want)

@@ -153,11 +153,12 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reviewStep, err := f.db.InsertStepResult(currentRun.ID, types.StepReview)
+	// Test runs before Review, so its decline is the earlier decision.
+	testStep, err := f.db.InsertStepResult(currentRun.ID, types.StepTest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	testStep, err := f.db.InsertStepResult(currentRun.ID, types.StepTest)
+	reviewStep, err := f.db.InsertStepResult(currentRun.ID, types.StepReview)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,19 +168,19 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	}
 
 	findings := `{"findings":[{"id":"same-run-reversal","severity":"error","description":"same concern","action":"ask-user"}]}`
-	reviewRound, err := f.db.InsertStepRound(reviewStep.ID, 1, "initial", &findings, nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetStepRoundDeclined(reviewRound.ID); err != nil {
-		t.Fatal(err)
-	}
 	testRound, err := f.db.InsertStepRound(testStep.ID, 1, "initial", &findings, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := f.db.SetStepRoundDeclined(testRound.ID); err != nil {
+		t.Fatal(err)
+	}
+	reviewRound, err := f.db.InsertStepRound(reviewStep.ID, 1, "initial", &findings, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	selected := `["same-run-reversal"]`
-	if err := f.db.SetStepRoundUserDecision(testRound.ID, &selected, db.RoundSelectionSourceUser, nil); err != nil {
+	if err := f.db.SetStepRoundUserDecision(reviewRound.ID, &selected, db.RoundSelectionSourceUser, nil); err != nil {
 		t.Fatal(err)
 	}
 	ownFindings := `{"findings":[{"id":"current-step-history","severity":"warning","description":"current","action":"auto-fix"}]}`
@@ -191,8 +192,8 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	pipeline.BindBranchDecisions(sctx)
 	got := roundHistoryPromptSection(sctx)
 
-	declinedAt := strings.Index(got, "review round 1 declined: {\"id\":\"same-run-reversal\"")
-	fixedAt := strings.Index(got, "test round 1 user chose to fix: {\"id\":\"same-run-reversal\"")
+	declinedAt := strings.Index(got, "test round 1 declined: {\"id\":\"same-run-reversal\"")
+	fixedAt := strings.Index(got, "review round 1 user chose to fix: {\"id\":\"same-run-reversal\"")
 	if declinedAt < 0 || fixedAt < 0 {
 		t.Fatalf("expected both same-run decisions to remain visible:\n%s", got)
 	}

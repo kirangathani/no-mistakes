@@ -108,13 +108,13 @@ func (s StepName) Order() int {
 		return 1
 	case StepRebase:
 		return 2
-	case StepReview:
+	case StepLint:
 		return 3
 	case StepTest:
 		return 4
-	case StepDocument:
+	case StepReview:
 		return 5
-	case StepLint:
+	case StepDocument:
 		return 6
 	case StepPush:
 		return 7
@@ -127,9 +127,12 @@ func (s StepName) Order() int {
 	}
 }
 
-// AllSteps returns all core pipeline steps in execution order.
+// AllSteps returns all core pipeline steps in execution order: the base check,
+// then the deterministic steps (lint, tests), then review, then docs, then
+// publication. Lint and tests run before review so the reviewer sees a change
+// that already passes the deterministic checks.
 func AllSteps() []StepName {
-	return []StepName{StepIntent, StepRebase, StepReview, StepTest, StepDocument, StepLint, StepPush, StepPR, StepCI}
+	return []StepName{StepIntent, StepRebase, StepLint, StepTest, StepReview, StepDocument, StepPush, StepPR, StepCI}
 }
 
 func (s StepName) IsCustomGateAnchor() bool {

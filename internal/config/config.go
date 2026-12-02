@@ -83,21 +83,6 @@ const (
 	// with an agent round, but they are not free: each one keeps the monitor
 	// polling the same commit, so the budget stays small by construction.
 	MaxCIRerunTransient = 5
-	// RebaseStrategyRebase replays the branch on top of the moved base. It is
-	// the historical behavior and the default.
-	RebaseStrategyRebase = "rebase"
-	// RebaseStrategyMerge integrates the moved base with a merge commit whose
-	// first parent is the branch head the pipeline reviewed.
-	RebaseStrategyMerge = "merge"
-	// DefaultRebaseStrategy is how the rebase step integrates a base branch
-	// that moved under the gated branch when rebase.strategy is unset.
-	//
-	// It is "rebase" because that is what every existing installation already
-	// does: the merge shape changes the commits a run publishes, so it is an
-	// explicit opt-in rather than something a version bump turns on under a
-	// repository that never asked for it. See Rebase.Strategy for what the
-	// merge shape buys.
-	DefaultRebaseStrategy = RebaseStrategyRebase
 	// DefaultEvalMaxCases caps the auto-captured local eval corpus. Cases
 	// share one object pool per repository, so the marginal cost of a case is
 	// its JSON records plus the objects its commits actually introduced, not a
@@ -578,8 +563,15 @@ func (c *RepoConfig) UnmarshalYAML(value *yaml.Node) error {
 // Commands holds optional per-repo command overrides.
 type Commands struct {
 	Prepare string `yaml:"prepare"`
-	Lint    string `yaml:"lint"`
-	Test    string `yaml:"test"`
+	// LintProgram is the whole-program lint prong (a type check, say). It runs
+	// first, on all code; when it fails the run stops and Lint (the per-file
+	// prong) does not run, because the fix may touch files Lint would then have
+	// to check again.
+	LintProgram string `yaml:"lint_program"`
+	// Lint is the per-file lint prong. A literal {files} in it is replaced
+	// with the branch's changed (non-deleted) files, each shell-quoted.
+	Lint string `yaml:"lint"`
+	Test string `yaml:"test"`
 	// TestRelated is the cheap related-tests command test.mode weak runs in
 	// place of Test. It sees NO_MISTAKES_BASE_SHA and NO_MISTAKES_CHANGED_FILES
 	// (newline-separated) and is ignored in the default full mode.
@@ -623,36 +615,12 @@ type CI struct {
 	RerunTransient int
 }
 
-// RebaseRaw is the YAML representation of rebase-step settings.
+// RebaseRaw is the retired rebase block, kept as a parse-only tombstone so an
+// existing config still loads. The rebase step is a base check that integrates
+// nothing, so rebase.strategy has no effect (warnRetiredRebase). Do not
+// repurpose the key.
 type RebaseRaw struct {
 	Strategy string `yaml:"strategy"`
-}
-
-// Rebase holds the resolved rebase-step settings.
-type Rebase struct {
-	// Strategy selects how the rebase step integrates a base branch that moved
-	// under the gated branch.
-	//
-	// "rebase" (default): replay the branch's commits on top of the new base.
-	// Every branch commit is rewritten, so the reviewed head no longer exists
-	// on the branch, publication needs a force push that rewrites an open PR's
-	// head, and the resolution of any conflict leaves no evidence behind - the
-	// result is just commits, with nothing to compare the two sides against.
-	//
-	// "merge": integrate the base with a `git merge --no-ff` commit whose FIRST
-	// parent is the head the pipeline reviewed. Three things follow. The
-	// reviewed head stays an ancestor, so the CI step's continuity rule
-	// (see CI.RevalidateRepairs) is satisfied by ancestry rather than by a
-	// content guess. Publication is a fast-forward, so an open PR's head is
-	// appended to rather than rewritten and a review attestation bound to an
-	// exact SHA survives. And the merge commit keeps both parents, so whether a
-	// conflict resolution deleted content one side introduced stays decidable
-	// afterwards, by anything, from outside the pipeline. The conflict
-	// resolver is told to resolve additively to match.
-	//
-	// The cost is a merge commit per integration. On a squash-merged default
-	// branch they never reach it; on a merge-committed one they do.
-	Strategy string
 }
 
 // Config is the merged result of global + per-repo configuration.
@@ -688,7 +656,6 @@ type Config struct {
 	IgnorePatterns []string
 	ProtectedPaths []string
 	CI             CI
-	Rebase         Rebase
 	Commit         Commit
 	Intent         Intent
 	Test           Test
@@ -1093,6 +1060,13 @@ func warnRetiredAutoFix(raw AutoFixRaw, source string) {
 	}
 }
 
+// warnRetiredRebase reports a set rebase.strategy once at load time.
+func warnRetiredRebase(raw RebaseRaw, source string) {
+	if strings.TrimSpace(raw.Strategy) != "" {
+		slog.Warn("rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect", "config", source)
+	}
+}
+
 // warnRetiredCIKeys reports ci.revalidate_repairs, retired with the CI repair
 // it configured, once at load time.
 func warnRetiredCIKeys(raw CIRaw, source string) {
@@ -1241,8 +1215,8 @@ forgejo_axi_path: forgejo-axi
 #   devin: devin acp
 
 # Maximum time the CI monitor babysits an open PR with no base-branch movement
-# before giving up. The monitor watches CI and auto-rebases when the base branch
-# advances; each base advance re-arms this timer, so an actively-updated green PR
+# before giving up. The monitor watches CI and parks on failures and conflicts
+# for the coding agent; each base advance re-arms this timer, so an actively-updated green PR
 # keeps its monitor. Set to "unlimited", "none", "off", "never", or any
 # non-positive duration to monitor until the PR is merged, closed, or the run is
 # aborted with: no-mistakes axi abort --run <id>
@@ -2267,9 +2241,7 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	if err := validateEvalRaw(raw.Eval); err != nil {
 		return nil, fmt.Errorf("parse global config: %w", err)
 	}
-	if err := validateRebaseRaw(raw.Rebase); err != nil {
-		return nil, fmt.Errorf("parse global config: %w", err)
-	}
+	warnRetiredRebase(raw.Rebase, "global")
 	warnRetiredJev(raw.Jev)
 	warnRetiredAutoFix(raw.AutoFix, "global")
 	warnRetiredCIKeys(raw.CI, "global")
@@ -2558,9 +2530,7 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 	if err := validateGates(cfg.Gates); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
 	}
-	if err := validateRebaseRaw(cfg.Rebase); err != nil {
-		return nil, fmt.Errorf("parse repo config: %w", err)
-	}
+	warnRetiredRebase(cfg.Rebase, "repo")
 	cfg.PR.BaseBranch = strings.TrimSpace(cfg.PR.BaseBranch)
 	if err := validatePRRaw(cfg.PR); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
@@ -2762,13 +2732,7 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		// pushed branch must not be able to raise its own rerun budget to the
 		// cap.
 		effective.CI = trusted.CI
-		// rebase.strategy is gate-control in the same sense no_ci is. It decides
-		// whether integrating a moved base leaves an auditable merge commit
-		// behind - two parents a resolution can be checked against afterwards -
-		// or rewrites the branch and leaves nothing. A pushed branch must not be
-		// able to opt its own integration out of the shape the maintainer chose,
-		// in either direction, so it is trusted-only regardless of
-		// allow_repo_commands.
+		// rebase.strategy is retired; only its tombstone warning reads it.
 		effective.Rebase = trusted.Rebase
 		// test.evidence.branch names the git ref evidence commits are pushed
 		// to with the maintainer's credentials. It is trusted-only so a pushed
@@ -3134,32 +3098,6 @@ func ciDefaults() CI {
 	}
 }
 
-// rebaseDefaults returns the default rebase-step settings.
-func rebaseDefaults() Rebase {
-	return Rebase{Strategy: DefaultRebaseStrategy}
-}
-
-// applyRebaseOverrides applies a raw strategy onto resolved defaults.
-// The value was already validated at parse time, so an unrecognized one cannot
-// reach here; an empty string is treated as "not set" so a repository can
-// comment the key out without inventing a third meaning.
-func applyRebaseOverrides(dst *Rebase, src *RebaseRaw) {
-	if v := strings.TrimSpace(src.Strategy); v != "" {
-		dst.Strategy = v
-	}
-}
-
-// validateRebaseRaw fails the config closed on an unrecognized rebase.strategy.
-// Silently falling back to the default would let a typo ("merges") quietly keep
-// rewriting history a maintainer asked to stop rewriting.
-func validateRebaseRaw(r RebaseRaw) error {
-	switch strings.TrimSpace(r.Strategy) {
-	case "", RebaseStrategyRebase, RebaseStrategyMerge:
-		return nil
-	}
-	return fmt.Errorf("rebase.strategy: %q is not a valid strategy (want %q or %q)", r.Strategy, RebaseStrategyRebase, RebaseStrategyMerge)
-}
-
 // applyCIOverrides applies non-nil raw values onto resolved defaults, clamping
 // the rerun budget into range: a negative value disables reruns rather than
 // inverting the bound, and anything above MaxCIRerunTransient is capped so a
@@ -3203,9 +3141,6 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 	// The repo value is trusted-only (EffectiveRepoConfig sourced it from the
 	// default branch), so a maintainer's chosen integration shape survives a
 	// pushed branch and still overrides the operator's machine-wide default.
-	rebase := rebaseDefaults()
-	applyRebaseOverrides(&rebase, &global.Rebase)
-	applyRebaseOverrides(&rebase, &repo.Rebase)
 
 	intent := intentDefaults()
 	applyIntentOverrides(&intent, &global.Intent.IntentRaw)
@@ -3310,7 +3245,6 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		IgnorePatterns: repo.IgnorePatterns,
 		ProtectedPaths: repo.ProtectedPaths,
 		CI:             ci,
-		Rebase:         rebase,
 		Commit:         commit,
 		Intent:         intent,
 		Test:           test,

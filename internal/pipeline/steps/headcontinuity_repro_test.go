@@ -198,9 +198,7 @@ func TestCommitAgentFixes_AllowsForwardAgentCommit(t *testing.T) {
 
 func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 	postReviewSteps := []pipeline.Step{
-		&TestStep{},
 		&DocumentStep{},
-		&LintStep{},
 		&PushStep{},
 		&PRStep{},
 		&CIStep{},
@@ -215,6 +213,8 @@ func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 			t.Fatalf("covered post-review step %d = %s, want %s from fixed pipeline order", i, step.Name(), want)
 		}
 	}
+	// Lint and Test now run before Review but keep the same entry guard.
+	guardedSteps := append([]pipeline.Step{&LintStep{}, &TestStep{}}, postReviewSteps...)
 
 	resetHeads := []struct {
 		name string
@@ -241,7 +241,7 @@ func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 		},
 	}
 
-	for _, step := range postReviewSteps {
+	for _, step := range guardedSteps {
 		for _, reset := range resetHeads {
 			t.Run(string(step.Name())+"/"+reset.name, func(t *testing.T) {
 				dir, baseSHA, reviewedHead := setupGitRepo(t)
