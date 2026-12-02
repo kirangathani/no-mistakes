@@ -71,9 +71,8 @@ func TestCustomGateStep_CommandPassRunsClean(t *testing.T) {
 	}
 }
 
-// A failing gate parks for a human rather than auto-fixing: a repair must be
-// authorized, so the pipeline never starts one on its own initiative. The
-// fix-round tests below cover the authorized path.
+// A failing gate parks for a decision: the pipeline never repairs it; the
+// coding agent fixes, commits, and re-attaches.
 func TestCustomGateStep_CommandFailureParksForHuman(t *testing.T) {
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	sctx := newTestContext(t, &mockAgent{name: "mock"}, dir, baseSHA, headSHA, config.Commands{})
@@ -85,9 +84,6 @@ func TestCustomGateStep_CommandFailureParksForHuman(t *testing.T) {
 	}
 	if !outcome.NeedsApproval {
 		t.Error("NeedsApproval = false, want the gate to park")
-	}
-	if outcome.AutoFixable {
-		t.Error("AutoFixable = true, want a gate failure to stay the author's call")
 	}
 	if outcome.ExitCode != 3 {
 		t.Errorf("ExitCode = %d, want 3", outcome.ExitCode)
@@ -102,7 +98,7 @@ func TestCustomGateStep_CommandFailureParksForHuman(t *testing.T) {
 }
 
 // fileGateCommand builds a gate command that fails until name exists in the
-// worktree, so a test can prove the gate re-ran against the repaired tree.
+// worktree.
 func fileGateCommand(name string) string {
 	if runtime.GOOS == "windows" {
 		return "if exist " + name + " (exit 0) else (exit 7)"
@@ -110,102 +106,8 @@ func fileGateCommand(name string) string {
 	return "test -f " + name + " || exit 7"
 }
 
-// Answering a gate's park with `fix` used to re-run the identical check against
-// an unchanged worktree, so the verdict could not move: one full extra
-// execution for a guaranteed-identical outcome. The gate now runs a fix turn
-// first and then re-checks, so an authorized repair actually clears it.
-func TestCustomGateStep_CommandGateFixRoundRepairsThenReChecks(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "mock", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		if err := os.WriteFile(filepath.Join(dir, "gate-satisfied.txt"), []byte("ok"), 0o644); err != nil {
-			return nil, err
-		}
-		return &agent.Result{Output: json.RawMessage(`{"summary":"satisfy mutation budget"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"items":[{"id":"g-1","severity":"error","description":"gate \"mutation-budget\" failed with exit code 7"}],"summary":"mutation score 41% below the 60% budget"}`
-
-	step := &CustomGateStep{Gate: config.Gate{
-		Name:    "mutation-budget",
-		After:   types.StepTest,
-		Command: fileGateCommand("gate-satisfied.txt"),
-	}}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatalf("Execute() = %v", err)
-	}
-	if outcome.NeedsApproval {
-		t.Fatalf("outcome = %+v, want the re-check to pass against the repaired worktree", outcome)
-	}
-	if outcome.FixSummary != changesAppliedSummary {
-		t.Errorf("FixSummary = %q, want %q", outcome.FixSummary, changesAppliedSummary)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("agent calls = %d, want exactly the fix turn", len(ag.calls))
-	}
-	prompt := ag.calls[0].Prompt
-	if !strings.Contains(prompt, "mutation score 41%") {
-		t.Error("fix prompt did not carry the previous gate findings")
-	}
-	if !strings.Contains(prompt, fileGateCommand("gate-satisfied.txt")) {
-		t.Error("fix prompt did not carry the gate's own command as the requirement to satisfy")
-	}
-	if status := gitStatusPorcelain(t, dir); status != "" {
-		t.Fatalf("worktree = %q, want the fix committed", status)
-	}
-	if got := lastCommitMessage(t, dir); got != "no-mistakes(gate.test.mutation-budget): satisfy mutation budget" {
-		t.Fatalf("last commit message = %q", got)
-	}
-}
-
-// A fix turn that does not actually satisfy the gate must re-park, and the
-// re-parked verdict must come from re-running the check, not from replaying the
-// stale findings.
-func TestCustomGateStep_CommandGateFixRoundThatDoesNotSatisfyTheGateReParks(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "mock", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		if err := os.WriteFile(filepath.Join(dir, "unrelated.txt"), []byte("nope"), 0o644); err != nil {
-			return nil, err
-		}
-		return &agent.Result{Output: json.RawMessage(`{"summary":"attempt gate repair"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"items":[{"id":"g-1","severity":"error","description":"gate failed"}],"summary":"stale output"}`
-
-	step := &CustomGateStep{Gate: config.Gate{
-		Name:    "mutation-budget",
-		After:   types.StepTest,
-		Command: fileGateCommand("gate-satisfied.txt"),
-	}}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatalf("Execute() = %v", err)
-	}
-	if !outcome.NeedsApproval || outcome.AutoFixable {
-		t.Fatalf("outcome = %+v, want a re-parked, non-auto-fixable gate", outcome)
-	}
-	if outcome.ExitCode != 7 {
-		t.Errorf("ExitCode = %d, want the re-run command's 7", outcome.ExitCode)
-	}
-	if strings.Contains(outcome.Findings, "stale output") {
-		t.Error("findings replayed the previous round instead of the re-run's own output")
-	}
-	if outcome.FixSummary != changesAppliedSummary {
-		t.Errorf("FixSummary = %q, want %q", outcome.FixSummary, changesAppliedSummary)
-	}
-}
-
-// A gate must never repair on the pipeline's own initiative. Without an
-// explicit `fix` authorization the step runs its check and nothing else.
-func TestCustomGateStep_WithoutFixAuthorizationRunsNoFixTurn(t *testing.T) {
+// A gate never repairs anything: the step runs its check and nothing else.
+func TestCustomGateStep_RunsNoAgentTurn(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
@@ -228,10 +130,10 @@ func TestCustomGateStep_WithoutFixAuthorizationRunsNoFixTurn(t *testing.T) {
 		t.Fatalf("Execute() = %v", err)
 	}
 	if len(ag.calls) != 0 {
-		t.Fatalf("agent calls = %d, want none without an explicit fix authorization", len(ag.calls))
+		t.Fatalf("agent calls = %d, want none", len(ag.calls))
 	}
-	if !outcome.NeedsApproval || outcome.AutoFixable {
-		t.Fatalf("outcome = %+v, want a parked, non-auto-fixable gate", outcome)
+	if !outcome.NeedsApproval {
+		t.Fatalf("outcome = %+v, want a parked gate", outcome)
 	}
 }
 

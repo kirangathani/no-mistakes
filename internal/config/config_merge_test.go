@@ -102,83 +102,6 @@ func TestMerge_RepoDoesNotOverrideWhenEmpty(t *testing.T) {
 	}
 }
 
-func TestMerge_AutoFixDefaults(t *testing.T) {
-	global := &GlobalConfig{Agent: types.AgentClaude, CITimeout: 4 * time.Hour, LogLevel: "info"}
-	repo := &RepoConfig{}
-
-	cfg := Merge(global, repo)
-	if cfg.AutoFix.Lint != 3 {
-		t.Errorf("lint = %d, want 3", cfg.AutoFix.Lint)
-	}
-	if cfg.AutoFix.Test != 3 {
-		t.Errorf("test = %d, want 3", cfg.AutoFix.Test)
-	}
-	if cfg.AutoFix.Review != 0 {
-		t.Errorf("review = %d, want 0", cfg.AutoFix.Review)
-	}
-	if cfg.AutoFix.Document != 3 {
-		t.Errorf("document = %d, want 3", cfg.AutoFix.Document)
-	}
-	if cfg.AutoFix.CI != 3 {
-		t.Errorf("ci = %d, want 3", cfg.AutoFix.CI)
-	}
-	if cfg.AutoFix.Rebase != 3 {
-		t.Errorf("rebase = %d, want 3", cfg.AutoFix.Rebase)
-	}
-}
-
-func TestMerge_AutoFixGlobalOverridesDefaults(t *testing.T) {
-	five := 5
-	zero := 0
-	global := &GlobalConfig{
-		Agent:     types.AgentClaude,
-		CITimeout: 4 * time.Hour,
-		LogLevel:  "info",
-		AutoFix:   AutoFixRaw{Lint: &five, CI: &zero},
-	}
-	repo := &RepoConfig{}
-
-	cfg := Merge(global, repo)
-	if cfg.AutoFix.Lint != 5 {
-		t.Errorf("lint = %d, want 5 (global override)", cfg.AutoFix.Lint)
-	}
-	if cfg.AutoFix.Test != 3 {
-		t.Errorf("test = %d, want 3 (default)", cfg.AutoFix.Test)
-	}
-	if cfg.AutoFix.CI != 0 {
-		t.Errorf("ci =%d, want 0 (global override)", cfg.AutoFix.CI)
-	}
-	if cfg.AutoFix.Rebase != 3 {
-		t.Errorf("rebase = %d, want 3 (default, no override)", cfg.AutoFix.Rebase)
-	}
-}
-
-func TestMerge_AutoFixRepoOverridesGlobal(t *testing.T) {
-	five := 5
-	one := 1
-	zero := 0
-	global := &GlobalConfig{
-		Agent:     types.AgentClaude,
-		CITimeout: 4 * time.Hour,
-		LogLevel:  "info",
-		AutoFix:   AutoFixRaw{Lint: &five},
-	}
-	repo := &RepoConfig{
-		AutoFix: AutoFixRaw{Lint: &one, Review: &zero},
-	}
-
-	cfg := Merge(global, repo)
-	if cfg.AutoFix.Lint != 1 {
-		t.Errorf("lint = %d, want 1 (repo override)", cfg.AutoFix.Lint)
-	}
-	if cfg.AutoFix.Review != 0 {
-		t.Errorf("review = %d, want 0 (repo override)", cfg.AutoFix.Review)
-	}
-	if cfg.AutoFix.Test != 3 {
-		t.Errorf("test = %d, want 3 (default, no override)", cfg.AutoFix.Test)
-	}
-}
-
 func TestLoadRepoFromBytes_ParsesProvidersDraft(t *testing.T) {
 	repo, err := LoadRepoFromBytes([]byte("providers:\n  github:\n    draft_pull_requests: true\n"))
 	if err != nil {
@@ -253,30 +176,5 @@ func TestMerge_ProvidersRepoOverridesGlobalAzureDevOpsDraft(t *testing.T) {
 	repo := &RepoConfig{Providers: ProvidersRaw{AzureDevOps: AzureDevOpsProviderRaw{DraftPullRequests: &falsy}}}
 	if cfg := Merge(global, repo); cfg.Providers.AzureDevOps.DraftPullRequests {
 		t.Error("azuredevops draft_pull_requests = true, want false (repo override)")
-	}
-}
-
-func TestAutoFixLimit(t *testing.T) {
-	cfg := &Config{
-		AutoFix: AutoFix{Lint: 5, Test: 2, Review: 0, Document: 1, CI: 3, Rebase: 4},
-	}
-	tests := []struct {
-		step types.StepName
-		want int
-	}{
-		{types.StepLint, 5},
-		{types.StepTest, 2},
-		{types.StepReview, 0},
-		{types.StepDocument, 1},
-		{types.StepCI, 3},
-		{types.StepRebase, 4},
-		{types.StepPush, 0},
-		{types.StepPR, 0},
-	}
-	for _, tt := range tests {
-		got := cfg.AutoFixLimit(tt.step)
-		if got != tt.want {
-			t.Errorf("AutoFixLimit(%q) = %d, want %d", tt.step, got, tt.want)
-		}
 	}
 }

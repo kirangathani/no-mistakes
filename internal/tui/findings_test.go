@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/types"
@@ -145,72 +144,6 @@ func TestRenderFindings_RiskOverridesSummary(t *testing.T) {
 	}
 }
 
-func TestRenderFindings_SelectionFooter(t *testing.T) {
-	lipgloss.SetColorProfile(termenv.ANSI)
-	raw := `{"findings":[
-		{"id":"f1","severity":"error","file":"a.go","line":1,"description":"err"},
-		{"id":"f2","severity":"warning","file":"b.go","line":2,"description":"warn"},
-		{"id":"f3","severity":"info","file":"c.go","line":3,"description":"note"}
-	],"summary":"3 issues"}`
-
-	// When some findings are deselected, footer should show selected counts.
-	selected := map[string]bool{"f1": true, "f3": true} // f2 (warning) deselected
-	_, footer := renderFindingsWithSelection(raw, 80, 0, selected, 0)
-	plain := stripANSI(footer)
-
-	if !strings.Contains(plain, "E 1 I 1 selected") {
-		t.Errorf("expected selection footer 'E 1 I 1 selected', got: %q", plain)
-	}
-}
-
-func TestRenderFindings_SelectionFooter_AllSelected(t *testing.T) {
-	lipgloss.SetColorProfile(termenv.ANSI)
-	raw := `{"findings":[
-		{"id":"f1","severity":"error","description":"err"},
-		{"id":"f2","severity":"warning","description":"warn"}
-	],"summary":"2 issues"}`
-
-	// When all are selected, no selection footer.
-	selected := map[string]bool{"f1": true, "f2": true}
-	_, footer := renderFindingsWithSelection(raw, 80, 0, selected, 0)
-
-	if strings.Contains(stripANSI(footer), "selected") {
-		t.Errorf("should not show selection footer when all selected, got: %q", footer)
-	}
-}
-
-func TestRenderFindings_SelectionFooter_NilSelected(t *testing.T) {
-	lipgloss.SetColorProfile(termenv.ANSI)
-	raw := `{"findings":[
-		{"id":"f1","severity":"error","description":"err"}
-	],"summary":"1 issue"}`
-
-	// nil selected means all selected (default state).
-	_, footer := renderFindingsWithSelection(raw, 80, 0, nil, 0)
-
-	if strings.Contains(stripANSI(footer), "selected") {
-		t.Errorf("should not show selection footer when selected is nil, got: %q", footer)
-	}
-}
-
-func TestRenderFindings_SelectionFooter_AllDeselected(t *testing.T) {
-	lipgloss.SetColorProfile(termenv.ANSI)
-	raw := `{"findings":[
-		{"id":"f1","severity":"error","description":"err"},
-		{"id":"f2","severity":"warning","description":"warn"}
-	],"summary":"2 issues"}`
-
-	// All deselected: selected map present but no IDs true.
-	selected := map[string]bool{"f1": false, "f2": false}
-	_, footer := renderFindingsWithSelection(raw, 80, 0, selected, 0)
-	plain := stripANSI(footer)
-
-	// Should not show "selected" at all when nothing is selected.
-	if strings.Contains(plain, "selected") {
-		t.Errorf("should not show selection footer when all deselected, got: %q", plain)
-	}
-}
-
 func TestRenderFindings_WithFindings(t *testing.T) {
 	raw := `{"findings":[
 		{"severity":"error","file":"main.go","line":10,"description":"nil pointer dereference"},
@@ -308,8 +241,8 @@ func TestModel_View_ShowsFindingsWhenAwaiting(t *testing.T) {
 	if !strings.Contains(view, "1 critical issue") {
 		t.Error("expected findings summary in view")
 	}
-	if !strings.Contains(view, "[x]") {
-		t.Error("expected findings to start selected")
+	if strings.Contains(view, "[x]") || strings.Contains(view, "[ ]") {
+		t.Error("findings render no selection checkbox: there is no fixer to select for")
 	}
 	if !strings.Contains(view, "buffer overflow risk") {
 		t.Error("expected finding description in view")
@@ -319,9 +252,10 @@ func TestModel_View_ShowsFindingsWhenAwaiting(t *testing.T) {
 	}
 }
 
-func TestModel_ApplyEvent_PausedStepPreselectsAllFindings(t *testing.T) {
+func TestModel_ApplyEvent_PausedStepResetsFindingCursor(t *testing.T) {
 	run := testRun()
 	m := NewModel("/tmp/sock", nil, run)
+	m.findingCursor[types.StepReview] = 1
 
 	findingsJSON := `{"findings":[{"id":"review-1","severity":"warning","description":"first"},{"id":"review-2","severity":"error","description":"second"}],"summary":"2 issues"}`
 	m.applyEvent(ipc.Event{
@@ -332,69 +266,8 @@ func TestModel_ApplyEvent_PausedStepPreselectsAllFindings(t *testing.T) {
 		Findings: &findingsJSON,
 	})
 
-	ids := m.selectedFindingIDs(types.StepReview)
-	if len(ids) != 2 || ids[0] != "review-1" || ids[1] != "review-2" {
-		t.Fatalf("expected all findings selected, got %#v", ids)
-	}
-}
-
-func TestModel_FindingSelectionToggleAndCursor(t *testing.T) {
-	run := testRun()
-	m := NewModel("/tmp/sock", nil, run)
-	m.steps[0].Status = types.StepStatusAwaitingApproval
-	m.stepFindings[types.StepReview] = `{"findings":[{"id":"review-1","severity":"warning","description":"first"},{"id":"review-2","severity":"error","description":"second"}],"summary":"2 issues"}`
-	m.ensureFindingSelection(types.StepReview)
-
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune(" ")})
-	model := updated.(Model)
-	ids := model.selectedFindingIDs(types.StepReview)
-	if len(ids) != 1 || ids[0] != "review-2" {
-		t.Fatalf("expected first finding toggled off, got %#v", ids)
-	}
-
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
-	model = updated.(Model)
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune(" ")})
-	model = updated.(Model)
-	ids = model.selectedFindingIDs(types.StepReview)
-	if len(ids) != 0 {
-		t.Fatalf("expected both findings toggled off, got %#v", ids)
-	}
-
-	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
-	if cmd != nil {
-		t.Fatal("expected fix to be blocked when no findings are selected")
-	}
-
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("A")})
-	model = updated.(Model)
-	ids = model.selectedFindingIDs(types.StepReview)
-	if len(ids) != 2 {
-		t.Fatalf("expected select-all to restore both findings, got %#v", ids)
-	}
-
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("N")})
-	model = updated.(Model)
-	ids = model.selectedFindingIDs(types.StepReview)
-	if len(ids) != 0 {
-		t.Fatalf("expected clear-all to remove selections, got %#v", ids)
-	}
-}
-
-func TestModel_View_HidesFixActionWhenNoFindingsSelected(t *testing.T) {
-	run := testRun()
-	m := NewModel("/tmp/sock", nil, run)
-	m.steps[0].Status = types.StepStatusAwaitingApproval
-	m.stepFindings[types.StepReview] = `{"findings":[{"id":"review-1","severity":"warning","description":"first"},{"id":"review-2","severity":"error","description":"second"}],"summary":"2 issues"}`
-	m.ensureFindingSelection(types.StepReview)
-	m.clearAllFindings(types.StepReview)
-
-	view := stripANSI(m.View())
-	if strings.Contains(view, "f fix") {
-		t.Fatal("expected fix action to be hidden when no findings are selected")
-	}
-	if !strings.Contains(view, "toggle") {
-		t.Fatal("expected selection controls to remain visible")
+	if got := m.findingCursor[types.StepReview]; got != 0 {
+		t.Fatalf("expected a newly parked gate to start the cursor on the first finding, got %d", got)
 	}
 }
 

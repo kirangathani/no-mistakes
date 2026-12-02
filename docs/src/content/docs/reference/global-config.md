@@ -69,17 +69,8 @@ forge_profiles:
   gitlab-work:
     glab_config_dir: ~/.config/glab-work
 
-auto_fix:
-  rebase: 3
-  review: 0
-  test: 3
-  document: 3
-  lint: 3
-  ci: 3
-
 ci:
   rerun_transient: 0
-  revalidate_repairs: false
 
 rebase:
   strategy: rebase # or: merge
@@ -301,7 +292,7 @@ Supported effort spellings are `minimal`, `low`, `medium`, `high`, `xhigh`, `max
 Availability, authentication, and model-specific reasoning support remain Pi's
 responsibility; no-mistakes does not inspect subscriptions or query quotas.
 
-A pin applies to **every pipeline duty**, including reviewer and fixer roles.
+A pin applies to **every pipeline duty**, including the review roles.
 The effective trusted agent selection must be Pi-only (no `auto`, non-Pi
 fallbacks, or non-Pi `review_agents`), including `agent` / fallbacks from the
 trusted default-branch `.no-mistakes.yaml`. That check runs before any active
@@ -313,7 +304,7 @@ rather than combining two selection mechanisms.
 
 The daemon resolves the values once and stores `runs.pi_profile` atomically
 with run creation. That field cannot be changed or cleared. Each invocation,
-retry, fresh review, resumed fixer, and daemon recovery uses that pin; later
+retry, fresh review, resumed reviewer session, and daemon recovery uses that pin; later
 global model, effort, agent-chain, role, or raw selection-flag changes cannot
 replace it. Recovery still enforces trusted repository policies and refuses
 unusable configuration or a missing Pi binary rather than switching harnesses.
@@ -337,7 +328,7 @@ submission, so an older daemon cannot silently launch it without a pin.
 
 ### review_agents
 
-Optional, **global-only** harness and model/effort overrides for the review loop.
+Optional, **global-only** harness and model/effort overrides for the Review step.
 Repository `.no-mistakes.yaml` cannot set these profiles. Omitted roles keep the
 normal `agent` selection and fallback chain; other pipeline steps are unchanged.
 
@@ -347,66 +338,57 @@ review_agents:
     agent: pi
     model: anthropic-vertex/claude-opus-4-8
     effort: max
-  fixer:
-    agent: pi
-    model: google-vertex/gemini-3.8-flash
-    effort: max
 ```
 
-The role keys are `reviewer`, `fixer`, and their optional later-round overlays
-`reviewer_after_round` and `fixer_after_round`. Each configured role requires one
-explicit `agent` (the same harness names as `agent_config`; no `auto` or lists).
-Model and effort are optional and inherit `agent_config` for that harness when
-empty. Nonempty role values override that profile, but native
-`agent_args_override` flags still win. Model availability, credentials, and
-supported effort levels remain the harness/provider's responsibility.
+The role keys are `reviewer` and its optional later-round overlay
+`reviewer_after_round`. Each configured role requires one explicit `agent` (the
+same harness names as `agent_config`; no `auto` or lists). Model and effort are
+optional and inherit `agent_config` for that harness when empty. Nonempty role
+values override that profile, but native `agent_args_override` flags still win.
+Model availability, credentials, and supported effort levels remain the
+harness/provider's responsibility.
+
+The `fixer` and `fixer_after_round` keys are retired with the fixer: No Mistakes
+runs no fixer agent, because the coding agent fixes every finding itself (see
+[Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings)). An
+existing entry still parses, logs `review_agents.fixer is retired: no-mistakes
+runs no fixer agent and this setting has no effect` (or the same line for
+`fixer_after_round`) at load, and is ignored.
 
 #### Later-round role overrides
 
-`reviewer_after_round` and `fixer_after_round` are opt-in overlays for long
-review loops, where the first pass is worth a stronger tier and later rounds are
-mostly re-checking a fix the stronger model already prescribed. Each takes the
-same `agent` / `model` / `effort` fields plus `after_round`: the number of
-leading rounds that stay on the base role. `after_round` defaults to `1`, so the
-overlay takes over from round 2.
+`reviewer_after_round` is an opt-in overlay that takes the same `agent` /
+`model` / `effort` fields plus `after_round`: the number of leading Review rounds
+that stay on the base `reviewer` role. `after_round` defaults to `1`, so the
+overlay takes over from round 2. A Review round is one execution of the step
+within a run: the initial review, then one answer round each time the reviewer's
+open questions are all answered. A re-attached change starts a new run at round 1.
 
 ```yaml
 review_agents:
-  fixer:
+  reviewer:
     agent: pi
     model: anthropic-vertex/claude-opus-4-8
-  fixer_after_round:
+  reviewer_after_round:
     agent: pi
     model: google-vertex/gemini-3.8-flash
-    after_round: 2
+    after_round: 1
 ```
 
-Rounds 1 and 2 above run on the `fixer` profile; round 3 and every later round
-run on `fixer_after_round`. The direction is yours: point the overlay at a
-cheaper tier to stop long loops from spending at the top tier, or at a stronger
-one to escalate a loop that is not converging.
+Without the overlay nothing changes: every round runs on the base role. It only
+selects the harness for a round and never changes how many rounds happen. The
+overlay applies to a round the pipeline numbered; an invocation outside a
+numbered round keeps the base role. Only `reviewer` accepts plain `agent` /
+`model` / `effort`: setting `after_round` on `reviewer`, or a value below 1, is a
+configuration error. `no-mistakes stats --run <id>` shows the agent and served
+model per invocation alongside its round, so which tier served which round is
+visible after the fact.
 
-Without these keys nothing changes - every round runs on the role it runs on
-today. They only select the harness for a round; they never change how many
-rounds happen, and `auto_fix` plus the gate remain the only things that bound
-the loop. The overlay applies to a round the pipeline numbered; an invocation
-outside a numbered round keeps the base role. Only the base roles accept plain
-`agent` / `model` / `effort` - setting `after_round` on `reviewer` or `fixer`, or
-a value below 1, is a configuration error. Because a later-round fixer may be a
-harness that cannot resume sessions, fixer session reuse is reported for every
-fixer a run can use: configuring a non-resumable `fixer_after_round` turns fix
-turns cold for the whole run rather than handing round 3 a session it cannot
-resume. `no-mistakes stats --run <id>` shows the agent and served model per
-invocation alongside its round, so which tier served which round is visible
-after the fact.
-
-Both roles can use the same harness with different models. Reviews and rereviews
-always run fresh; only review fixes reuse the fixer's session when
-`session_reuse` is enabled and the fixer supports it. These settings do not
-select the agents repairing tests, documentation, or CI. An opt-in
-[per-run Pi profile](#per-run-pi-profiles) supersedes these role values for
-that run. Eval capture strips these profiles so replay candidates remain
-authoritative.
+A configured reviewer role runs every review turn session-free, including the
+finalize turn of a [review conversation](/no-mistakes/reference/repo-config/#reviewconversation).
+An opt-in [per-run Pi profile](#per-run-pi-profiles) supersedes these role
+values for that run. Eval capture strips these profiles so replay candidates
+remain authoritative.
 
 ### agent_args_override
 
@@ -433,7 +415,7 @@ User-supplied flags are normally inserted ahead of no-mistakes' managed flags, s
 | `antigravity` | `--dangerously-skip-permissions`, `--print`, `--json-schema`, `--output-format`, `--conversation`, `-c`, `--continue` |
 
 For structured `codex` runs, no-mistakes also appends its own `--output-schema <tempfile>` after your overrides. Treat that flag as managed even though config validation does not currently reject it.
-The Claude, Codex, Grok, Pi, and Antigravity session-control forms are reserved so no-mistakes can keep review-loop conversations deterministic: review turns stay session-free while the fixer keeps its own isolated durable session.
+The Claude, Codex, Grok, Pi, and Antigravity session-control forms are reserved so no-mistakes alone decides session continuity: review turns stay session-free except for the one reviewer session described under [`session_reuse`](#session_reuse).
 
 Smart defaults:
 
@@ -503,7 +485,7 @@ For a GitHub fork, no-mistakes considers both the parent and fork host tokens. A
 
 Deliberate scope boundaries, so profiles never duplicate what other layers own:
 
-- **Commit identity stays with Git.** Author and committer for pipeline fix commits come from the effective Git configuration (for example remote-keyed `includeIf` sections), which resolves naturally inside run worktrees. Profiles carry no name/email fields.
+- **Commit identity stays with Git.** Author and committer for pipeline commits come from the effective Git configuration (for example remote-keyed `includeIf` sections), which resolves naturally inside run worktrees. Profiles carry no name/email fields.
 - **Two accounts on the same host are distinguished by remote host tokens.** Give each account its own SSH alias (`github-personal`, `github-work`) and key a profile per alias; a profile cannot disambiguate two accounts behind one identical remote URL.
 - **Executable selection stays with the machine.** Which `gh`, `glab`, or `git` runs is owned by `PATH` and the existing command resolution, not by profile configuration.
 - **Credential-helper context stays with Git configuration.** Profiles point at provider CLI config directories and never model or store credential material; credentials remain in the CLI's own store.
@@ -521,7 +503,7 @@ Accepts any Go `time.ParseDuration` string: `30m`, `2h`, `4h30m`, etc.
 
 This is an idle timeout, not an absolute deadline: every time the base branch advances, the monitor re-arms it.
 So an actively-updated green PR keeps its monitor no matter how long it stays open.
-If it later develops an actual GitHub, GitLab, Forgejo, or Azure DevOps merge conflict, the CI auto-fix path rebases it, revalidates from Review because rebasing cannot prove continuity with the reviewed head, and publishes it through Push, while a clean behind PR needs no command.
+If it later develops an actual GitHub, GitLab, Forgejo, or Azure DevOps merge conflict, the CI step parks with a finding for the coding agent and repairs nothing; a clean behind PR needs no command. The [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) owns what parks.
 A genuinely idle/abandoned PR still parks at an approval gate after the timeout elapses.
 While that CI gate is parked, the daemon continues bounded read-only PR-state checks.
 If the PR is merged or closed externally, the stale gate completes automatically; an open, unknown, or temporarily unreachable PR remains parked for a user decision.
@@ -532,7 +514,7 @@ Legacy alias: `babysit_timeout`.
 
 ### step_quiet_warning
 
-How long a running or fixing step can go without recorded step-log or native-agent lifecycle activity before AXI status marks the step as quiet.
+How long a running step can go without recorded step-log or native-agent lifecycle activity before AXI status marks the step as quiet.
 
 |         |                        |
 | ------- | ---------------------- |
@@ -543,16 +525,16 @@ Accepts any positive Go `time.ParseDuration` string: `30s`, `5m`, `1h`, etc.
 Non-positive values are ignored and keep the default.
 
 This is observability only.
-It does not cancel the step, change auto-fix behavior, or mark the run failed.
+It does not cancel the step, change gate behavior, or mark the run failed.
 AXI renders the quiet signal in the `active_steps` table as part of `last_activity`, for example `quiet 12m3s ago: codex started pid=4242`.
 For older active runs that do not yet have activity rows, AXI falls back to the step log file's modification time.
 
 ### agent_timeout
 
 Maximum wall-clock time for one pipeline agent invocation that does not already have a more specific deadline.
-This is the default-by-construction budget: Document, Lint, Rebase conflict repair, PR drafting, CI auto-fix, and any future agent-spawning step are bounded even if they forget to install their own timer.
-Review still uses [`review_agent_timeout`](#review_agent_timeout) for each review or fix invocation, Test still uses [`test_agent_timeout`](#test_agent_timeout) per invocation, and Intent keeps its five-minute extraction cap; any existing deadline is honored rather than capped.
-When this deadline expires, the agent is cancelled and the invocation returns a timeout diagnostic instead of remaining active indefinitely. Most agent-driven mutation steps fail the run, CI auto-fix parks for a user decision, and PR drafting follows its existing agent-error fallback and continues with deterministic content. The [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) owns the approval behavior.
+This is the default-by-construction budget: Document, PR drafting, and any future agent-spawning step are bounded even if they forget to install their own timer.
+Review still uses [`review_agent_timeout`](#review_agent_timeout) for each review invocation, Test still uses [`test_agent_timeout`](#test_agent_timeout) per invocation, and Intent keeps its five-minute extraction cap and its ten-minute reconciliation cap; any existing deadline is honored rather than capped.
+When this deadline expires, the agent is cancelled and the invocation returns a timeout diagnostic instead of remaining active indefinitely. Document fails the run, and PR drafting follows its existing agent-error fallback and continues with deterministic content.
 A late successful return after the deadline is rejected, so post-agent commits and PR content cannot use work from a timed-out turn.
 
 The diagnostic identifies expiration as an **absolute wall-clock limit** and separately reports what activity was actually measured. Activity does not reset or extend the hard limit. Evidence resets whenever a retry or fallback starts a replacement attempt, including provider fallback, failed session resume, and OpenCode's prompt-only structured-output fallback, so the diagnostic describes only the attempt that reached the deadline:
@@ -572,13 +554,13 @@ Any substantive report from the agent adapter - for a native agent, its exit sta
 
 Accepts any positive Go `time.ParseDuration` string: `5m`, `30m`, `1h`, etc.
 Non-positive values are rejected when loading the global config.
-Raise it for repositories whose document, lint, rebase, PR, or CI-fix agent turns legitimately run long.
+Raise it for repositories whose document or PR agent turns legitimately run long.
 It is global-only: repository config and environment variables cannot override it.
 
 ### review_agent_timeout
 
 Maximum wall-clock time for **one** Review-step agent invocation.
-The optional fixer gets the full configured limit, and its fresh, session-free independent rereviewer gets a new full limit of its own. Every later fixer and rereviewer does the same; no invocation inherits time spent by an earlier turn.
+Every review invocation, including a rerun after rejected output and an answer round's finalize turn, gets a new full limit; no invocation inherits time spent by an earlier turn.
 When an invocation reaches this absolute deadline, the review agent is cancelled and the run fails with a diagnostic naming the wall-clock limit instead of remaining active indefinitely.
 That diagnostic carries the same measured evidence and adapter report described under [`agent_timeout`](#agent_timeout).
 
@@ -594,18 +576,16 @@ Raise it for repositories whose reviews legitimately run long; it bounds only th
 ### test_agent_timeout
 
 Maximum wall-clock time for one Test-step agent invocation.
-The budget covers the post-test evidence-gathering turn, and a Test-repair turn gets its own budget of the same length.
+The budget covers the post-test evidence-gathering turn.
 When the deadline expires, the test agent is cancelled and the Test step parks for a decision with an ask-user finding rather than failing the run as a code defect.
 That finding carries the same measured evidence and adapter report described under [`agent_timeout`](#agent_timeout).
 A late structured result from the expired turn is still not used as a successful Test pass.
 The park keeps the configured `commands.test` result from the same execution, so approving over a failing command is still recorded as a configured-command override.
-A cut fix round also keeps the findings of the gate it was answering, selected or not, and the last completed evidence turn's verdict, so approving it is recorded against that verdict.
-A commit the timed-out agent already made is recorded locally for custody and is not pushed, unless an unfinished rebase or merge leaves only a partial HEAD.
-While the run worktree holds uncommitted changes or commits past the head the last completed evidence turn saw (before one completes, past the head the first cut measured from, which each later park carries forward and measures again), the park names them with the commands to inspect them and approval is refused, because the steps after Test would commit and publish them.
+The Test agent may not edit the worktree: a turn that changes it fails the step under the [read-only rule](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns).
+While the run worktree holds uncommitted changes or commits past the head this Test execution started from, the park names them with the commands to inspect them and approval is refused, because the steps after Test would commit and publish them. A commit found past that head is recorded locally for custody and is not pushed, unless an unfinished rebase or merge leaves only a partial HEAD.
 Otherwise approving the park is a Test exception (`passed-with-override`), not a silent green pass.
-A fix response spends another budget: a repair turn runs only for selected findings other than the budget cut itself, then validation re-runs over whatever the cut left.
-Guidance you attach to the budget-cut finding itself (`axi respond --instructions`, or `e` in the TUI) is given to that re-run validation.
-You can also abort, raise this value, and retry.
+A `retry` response re-runs Test with a fresh budget over whatever the cut left, with nothing handed to a repair agent; it is accepted only while the park reports work no Test turn validated (see [Gate actions](/no-mistakes/concepts/gate-model/#gate-actions)).
+You can also abort, raise this value, and re-attach.
 
 |         |                        |
 | ------- | ---------------------- |
@@ -676,18 +656,17 @@ Daemon log verbosity.
 
 ### session_reuse
 
-Per-run agent session reuse for the review loop's fixer role.
+Per-run agent session reuse for the reviewer of a [review conversation](/no-mistakes/reference/repo-config/#reviewconversation).
 
 |         |        |
 | ------- | ------ |
 | Type    | `bool` |
 | Default | `true` |
 
-When enabled and every fixer that can serve the run supports native session resume (Claude or Grok via `--resume`, Codex via `exec resume`, Pi via `--session <UUID>`, Antigravity via `--conversation <id>`), each run keeps one durable fixer session across its review-fix turns. A configured later-round fixer that cannot resume therefore makes all fixer turns cold for that run; see [later-round role overrides](#later-round-role-overrides).
-Review turns - the initial full review and every full rereview - always run as fresh invocations regardless of this setting. They are also session-free, unless the run has a [review conversation](/no-mistakes/reference/repo-config/#reviewconversation) AND this setting is on, in which case one reviewer session spans exactly one review pass - the asking turn and the finalize turn that receives its answers - and never a code change; with `session_reuse: false` that finalize turn runs cold, which costs a re-read rather than the answers, because the finalize prompt is the complete review prompt plus the answers. Either way a rereview certifies fixes that implement the previous review turn's findings, so it must never resume the session that prescribed them; cross-round review context travels only in the explicit sanitized round history.
-The fixer session is never lent to review turns, other pipeline steps stay session-isolated in their own cold invocations, and different runs never reuse identities.
-When resume is unavailable or fails, the fix turn falls back to a cold run or a fresh fixer session and the fallback is recorded in the local `agent_invocations` performance record. Pi emits per-invocation usage after a resume, unlike Codex's cumulative session counters.
-Session identities are persisted only as minimum local resume metadata, never as prompts or transcripts; Pi's own session directory retains its native transcript. Keep Pi's session directory private, and keep any `--session-dir` or `PI_CODING_AGENT_SESSION_DIR` setting stable while a run is active so a daemon restart can find the fixer session.
+The reviewer session is the only durable agent session a run keeps. It exists when this setting is on, the run's review conversation can be read, the agent supports native session resume (Claude or Grok via `--resume`, Codex via `exec resume`, Pi via `--session <UUID>`, Antigravity via `--conversation <id>`), and no [`review_agents`](#review_agents) reviewer role is configured. It spans exactly one review pass - the asking turn and the finalize turn that receives its answers - and never a code change. With `session_reuse: false` that finalize turn runs cold, which costs a re-read rather than the answers, because the finalize prompt is the complete review prompt plus the answers.
+Every other review turn and every other pipeline step runs as a fresh, session-free invocation, and different runs never reuse identities.
+When resume is unavailable or fails, the turn falls back to a cold run or a fresh session and the fallback is recorded in the local `agent_invocations` performance record. Pi emits per-invocation usage after a resume, unlike Codex's cumulative session counters.
+Session identities are persisted only as minimum local resume metadata, never as prompts or transcripts; Pi's own session directory retains its native transcript. Keep Pi's session directory private, and keep any `--session-dir` or `PI_CODING_AGENT_SESSION_DIR` setting stable while a run is active so a daemon restart can find the reviewer session.
 The [daemon crash-recovery reference](/no-mistakes/concepts/daemon/#crash-recovery) owns which parked gates can resume or reconcile after a restart.
 Set `false` to force every agent invocation cold.
 
@@ -724,26 +703,8 @@ The key is matched against the checkout path recorded at `init`. After moving a 
 
 ### auto_fix
 
-Maximum follow-up auto-fix attempts per step. Set a step to `0` to disable the follow-up auto-fix loop, so findings require manual approval.
-The document step attempts documentation fixes during its initial pass, so unresolved documentation findings pause for approval instead of using an automatic follow-up loop.
-For empty `commands.lint`, the document step's combined housekeeping pass also attempts safe lint fixes, and the lint step consumes its result; unresolved blocking lint findings then pause for approval instead of starting another automatic fix loop.
-
-|      |          |
-| ---- | -------- |
-| Type | `object` |
-
-| Field               | Type  | Default | Description                                                                                 |
-| ------------------- | ----- | ------- | ------------------------------------------------------------------------------------------- |
-| `auto_fix.rebase`   | `int` | `3`     | Rebase conflict auto-fix attempts                                                           |
-| `auto_fix.review`   | `int` | `0`     | Review finding auto-fix attempts                                                            |
-| `auto_fix.test`     | `int` | `3`     | Test failure auto-fix attempts                                                              |
-| `auto_fix.document` | `int` | `3`     | Not used by the automatic document pass                                                     |
-| `auto_fix.lint`     | `int` | `3`     | Lint issue auto-fix attempts                                                                |
-| `auto_fix.ci`       | `int` | `3`     | CI auto-fix attempts for CI failures, plus GitHub, GitLab, Forgejo, and Azure DevOps merge conflicts |
-
-Legacy alias: `auto_fix.babysit`.
-
-These are global defaults. Per-repo config can override individual steps.
+Retired. No Mistakes runs no fixer agent: the coding agent fixes every finding itself, commits, and re-attaches (see [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings)).
+The key remains a parse-only tombstone so an existing config still loads. Setting any of its fields (including the legacy `auto_fix.babysit`) logs `auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect` at load, and the value has no effect. Remove it from your config.
 
 ### ci.rerun_transient
 
@@ -768,19 +729,8 @@ The per-repo [`ci.rerun_transient`](/no-mistakes/reference/repo-config/#cirerun_
 
 ### ci.revalidate_repairs
 
-The operator-level fallback for [`ci.revalidate_repairs`](/no-mistakes/reference/repo-config/#cirevalidate_repairs), whose per-repository reference owns the repair-delivery semantics, safety rationale, and trust boundary.
-
-| | |
-|---|---|
-| Type | `bool` |
-| Default | `false` |
-
-```yaml
-ci:
-  revalidate_repairs: false
-```
-
-A value in the trusted repository config overrides this global value in both directions: an explicit repository `true` enables revalidation when this is `false`, and an explicit repository `false` disables opt-in revalidation when this is `true`. When the trusted repository config omits the key, this global value applies.
+Retired with the CI repair it configured: the CI step monitors the pull request and parks with findings, and repairs nothing.
+The key remains a parse-only tombstone so an existing config still loads. A set value logs `ci.revalidate_repairs is retired: the CI step repairs nothing and this setting has no effect` at load, and has no effect. Remove it from your config.
 
 ### rebase.strategy
 
@@ -800,7 +750,7 @@ A value in the trusted repository config overrides this global value in both dir
 
 ### commit.fix_message
 
-Template for the subject of commits created by the Review, Test, Document, Lint, and CI repair paths, plus operator-authorized repository gate repairs.
+Template for the subject of the commit the Document step creates for its documentation edits. Document is the only step whose agent may edit the worktree, so it is the only step that commits with this template.
 
 | | |
 | --- | --- |
@@ -811,19 +761,19 @@ The template supports literal text and three Go-style placeholders:
 
 | Variable | Value |
 | --- | --- |
-| `{{.Step}}` | Pipeline step name, such as `review`, `test`, `document`, `lint`, `ci`, or `gate.test.mutation-budget` |
-| `{{.Summary}}` | Sanitized one-line summary returned by the fix agent, or the step's deterministic fallback summary |
+| `{{.Step}}` | Pipeline step name, which is `document` for every commit this template renders |
+| `{{.Summary}}` | Sanitized one-line summary returned by the Document agent, or the deterministic fallback summary `update documentation` |
 | `{{.Branch}}` | Normalized branch name, or the identifier captured and optionally transformed by [`commit.branch_pattern`](#commitbranch_pattern) and [`commit.branch_replacement`](#commitbranch_replacement) |
 
 The value must be a valid UTF-8 template that renders to a non-empty, single-line commit subject.
 The template source is limited to 1,024 bytes and 16 placeholders.
-The fix-agent summary and final rendered subject are each limited to 4,096 bytes.
+The agent summary and final rendered subject are each limited to 4,096 bytes.
 Before rendering, no-mistakes predicts the subject size from the validated literal text and placeholders, then rejects oversized output without allocating the expanded message.
 Template functions, control actions, named templates, unknown placeholders, malformed syntax, control characters, unsafe Unicode format characters, and Unicode line or paragraph separators cause configuration loading to fail.
 The blocked format set includes every Unicode `Bidi_Control` code point plus `U+00AD`, `U+180E`, `U+200B`, `U+2060` through `U+2064`, the deprecated bidi controls `U+206A` through `U+206F`, `U+FEFF`, `U+FFF9` through `U+FFFB`, and Unicode tag characters in `U+E0000` through `U+E007F`.
 Legitimate `U+200C` zero-width non-joiner and `U+200D` zero-width joiner text shaping remains allowed.
 The final rendered subject is validated again, so unsafe characters in an agent-provided summary are also rejected.
-The setting does not change commit subjects created by the Rebase or Push steps.
+The setting does not change commit subjects created by the Rebase or Push steps; the Push step commits any leftover uncommitted changes with the fixed subject `no-mistakes: apply agent fixes`.
 A per-repo [`commit.fix_message`](/no-mistakes/reference/repo-config/#commitfix_message) value overrides this global setting.
 
 ### commit.branch_pattern
@@ -897,7 +847,7 @@ Repositories matching no block keep existing global and built-in behavior.
 ### intent
 
 Transcript-based user-intent extraction settings.
-When enabled and no intent was supplied directly for the run, no-mistakes can read recent local agent transcripts, match the session that produced the change, summarize the author's intent, and pass that summary to rebase, review, test, document, lint, CI auto-fix, repository gate repair, and PR prompts. For publication of the generated Intent section, see [`pr.publish_intent`](/no-mistakes/reference/repo-config/#prpublish_intent).
+When enabled and no intent was supplied directly for the run, no-mistakes can read recent local agent transcripts, match the session that produced the change, summarize the author's intent, and pass that summary to review, test, document, and PR prompts. For publication of the generated Intent section, see [`pr.publish_intent`](/no-mistakes/reference/repo-config/#prpublish_intent).
 
 |      |          |
 | ---- | -------- |
@@ -983,13 +933,13 @@ Local review-evaluation corpus settings for [`no-mistakes eval`](/no-mistakes/re
 | Field                     | Type   | Default | Description                                                            |
 | ------------------------- | ------ | ------- | ---------------------------------------------------------------------- |
 | `eval.capture_provenance` | `bool` | `true`  | Record the exact commit and configuration inputs a replay needs        |
-| `eval.auto_capture`       | `bool` | `true`  | Collect eligible review cases and fixed CI false negatives automatically |
+| `eval.auto_capture`       | `bool` | `true`  | Collect eligible review cases and recorded CI false negatives automatically |
 | `eval.max_cases`          | `int`  | `200`   | Retention target for automatic collection; `0` keeps every case        |
 | `eval.diversified_size`   | `int`  | `32`    | Cap on the official gold-only `diversified` set; `0` is one gold case per stratum |
 
 `capture_provenance` is what makes a review pass replayable at all. It is recorded when the round is written and cannot be added afterwards, because the pinned configuration is a point-in-time snapshot, so a run reviewed with it off can never be captured later.
 
-`auto_capture` collects without any command: when an eligible run finishes, its decided review rounds become cases and fixed `ci-check` and `ci-review-bot` findings become Review false negatives. It does nothing while `capture_provenance` is off. Collection runs after the pipeline has already reported its outcome and can never change it; a failure is logged and nothing else. The [Evaluation toolkit](/no-mistakes/reference/eval/#how-cases-are-collected) owns eligibility and labeling details.
+`auto_capture` collects without any command: when an eligible run finishes, its decided review rounds become cases, and `ci-check` and `ci-review-bot` findings an older daemon's CI fix round repaired become Review false negatives. It does nothing while `capture_provenance` is off. Collection runs after the pipeline has already reported its outcome and can never change it; a failure is logged and nothing else. The [Evaluation toolkit](/no-mistakes/reference/eval/#how-cases-are-collected) owns eligibility and labeling details.
 
 `max_cases` sets the retention target enforced after automatic collection. When it is exceeded the oldest unprotected cases are dropped first. A case with a replay in progress or recorded candidate replays is protected, so the corpus can remain above the target rather than invalidate a comparison you have spent tokens on. Cases from the same repository share one local object pool, so a case costs its own records plus the objects its commits introduced rather than a copy of the repository.
 

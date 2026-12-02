@@ -58,22 +58,90 @@ That is a core design choice, not an implementation detail.
 4. The gate repo's `post-receive` hook notifies the daemon.
 5. The daemon creates a detached worktree for this run.
 6. The nine core steps run in order: `intent -> rebase -> review -> test -> document -> lint -> push -> pr -> ci`. Repository gates, when configured, run immediately after their anchors.
-7. If a step pauses, you can attach with the TUI or use `no-mistakes axi respond` to approve, fix, or skip.
+7. If a step pauses with findings, the coding agent fixes them in its own worktree, commits, and re-attaches, which starts a new run on the new head (see [Who fixes findings](#who-fixes-findings)).
+   To accept or skip the step instead, attach with the TUI or use `no-mistakes axi respond`.
    Use `no-mistakes axi abort` only when you mean to cancel the whole run.
    AXI run objects show `awaiting_agent: parked <duration>` while a non-terminal run is parked at that gate, so a supervising agent can distinguish a waiting run from active work in one status read.
-   While a step is actively running or fixing, AXI run objects can also show `active_steps` with the active duration, latest activity, native agent PID, and current execution or fix round.
+   While a step is actively running, AXI run objects can also show `active_steps` with the active duration, latest activity, native agent PID, and current round.
 8. After local checks pass, the push step forwards the branch to the configured push target only after verifying that the update will not discard unincorporated commits already on that target, and the PR step creates or updates the pull request.
    For GitHub fork routing, the push target is the fork and the PR base repository is the parent from `origin`.
-9. The CI step keeps watching the open PR until it is merged, closed, or its configured idle timeout elapses with no base-branch movement, and can auto-fix failures or merge conflicts when supported.
-   While it watches, the TUI and terminal title surface a `Checks passed` signal once checks are green and the PR is mergeable (or the trusted default-branch config declares [`no_ci: true`](/no-mistakes/reference/repo-config/#no_ci) and no checks are registered), and `no-mistakes axi` returns `outcome: checks-passed` with instructions to summarize the run and list any pipeline fixes, so agents stop and ask you to review and merge it. An empty forge response without that declaration stays not-ready.
+9. The CI step keeps watching the open PR until it is merged, closed, or its configured idle timeout elapses with no base-branch movement. It repairs nothing: a failing check or a merge conflict parks the step with a finding for the coding agent.
+   While it watches, the TUI and terminal title surface a `Checks passed` signal once checks are green and the PR is mergeable (or the trusted default-branch config declares [`no_ci: true`](/no-mistakes/reference/repo-config/#no_ci) and no checks are registered), and `no-mistakes axi` returns `outcome: checks-passed` with instructions to summarize the run and list any pipeline commits, so agents stop and ask you to review and merge it. An empty forge response without that declaration stays not-ready.
 
 **Key design decisions:**
 
 - **Named remote** - `origin` is never hijacked. You push to `no-mistakes` on purpose, so regular `git push` still works normally.
 - **Recursive-run containment** - managed gate identity and authenticated daemon peer ancestry prevent active validation steps from starting or controlling another pipeline. `NO_MISTAKES_GATE` is diagnostic evidence only, not authorization.
-- **Disposable worktrees** - each run happens in its own detached worktree, under `~/.no-mistakes/worktrees/` by default or under the directory [`worktree_roots`](/no-mistakes/reference/global-config/#worktree_roots) names for that repository. The daemon can safely modify files, run tests, and commit fixes without touching your working directory.
-- **Fixed pipeline** - the step order is opinionated and not configurable: `intent → rebase → review → test → document → lint → push → pr → ci`. What you _can_ configure is the commands each step runs, how many auto-fix attempts are allowed, whether transcript-based intent extraction is used when intent is not supplied directly, and extra [`gates`](/no-mistakes/reference/repo-config/#gates) that run after a core step - additions only, never a removal or a reordering.
+- **Disposable worktrees** - each run happens in its own detached worktree, under `~/.no-mistakes/worktrees/` by default or under the directory [`worktree_roots`](/no-mistakes/reference/global-config/#worktree_roots) names for that repository. The daemon can run commands and commit the Document step's edits without touching your working directory.
+- **Fixed pipeline** - the step order is opinionated and not configurable: `intent → rebase → review → test → document → lint → push → pr → ci`. What you _can_ configure is the commands each step runs, whether transcript-based intent extraction is used when intent is not supplied directly, and extra [`gates`](/no-mistakes/reference/repo-config/#gates) that run after a core step - additions only, never a removal or a reordering.
 - **Remote data-loss guard** - force-pushes are checked against the live push target and refused when they would discard commits the run did not incorporate.
+- **No fixer** - the pipeline reports findings and never repairs the change. The coding agent that wrote it fixes every finding.
+
+## Who fixes findings
+
+No Mistakes runs no fixer agent. When a step parks with findings, the coding
+agent that wrote the change fixes them in its own worktree, commits on the same
+branch, and re-attaches with `no-mistakes axi run --intent "..."` (or pushes to
+the `no-mistakes` remote again). That starts a new run that validates the new
+head, and the daemon cancels the parked run on that branch as superseded.
+
+The Document step's agent is the only pipeline agent that may edit the run
+worktree: it updates documentation and comments for the change and commits
+them. Every other agent turn must leave `HEAD` and the worktree exactly as it
+found them, or its step fails; [Read-only agent
+turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) owns that
+guard. Configured commands for Test, Lint, and repository gates still run, and
+a failure parks for the coding agent. A rebase or merge conflict and a failing
+CI check park the same way.
+
+Once the pipeline has committed on the run (the Document step's edits), a fresh
+`axi run` refuses because the pipeline still owns the branch. The coding agent
+then runs `no-mistakes axi sync` to take those commits before its own commit, so
+they stay on the branch, and follows `branch_sync.next_action.command` when AXI
+reports one. AXI lists those commits in its `pipeline_commits` result field.
+
+### Gate actions
+
+A parked gate accepts these responses:
+
+- `approve` accepts the step's result and continues. It is refused at a
+  protected-path refusal and at leftover Test work, because approval there
+  would publish unfinished or unvalidated work.
+- `retry` re-runs the parked step from the top with nothing handed to an agent.
+  It is accepted only at a [protected-path](/no-mistakes/reference/repo-config/#protected_paths)
+  refusal, after the operator resolved the reported edit, and at leftover Test
+  work (a `test-agent-unvalidated-work` finding). Every other gate refuses it.
+- `skip` marks the step skipped and continues with the next one.
+- `abort` (the TUI's abort key) fails the step and ends the run as failed.
+  `no-mistakes axi abort` cancels the run instead of answering the gate.
+- `answer` is sent by the daemon, never by a client, when `no-mistakes axi answer`
+  closes the last open question at a
+  [review conversation](/no-mistakes/concepts/review-conversation/) gate.
+
+Approve, skip, and abort record the round's findings as declined in the
+[finding decision history](/no-mistakes/reference/pipeline-steps/#finding-decision-history).
+A `fix` response is refused with `there is no fix action: fix the findings
+yourself, commit, and re-attach (no-mistakes axi run), which validates the new
+head`. The [CLI reference](/no-mistakes/reference/cli/#no-mistakes-axi-respond)
+owns the AXI flags and the [TUI guide](/no-mistakes/guides/tui/#keybindings)
+owns the keys.
+
+### Finding actions
+
+Every finding carries an `action` that tells the coding agent who decides it:
+
+- `auto-fix` marks an objective, mechanical issue the coding agent may fix on
+  its own judgment.
+- `ask-user` marks an intent-sensitive or ambiguous issue, such as questioning a
+  deliberate product choice or a remedy that would extend the change beyond its
+  intent. The driving agent escalates it to the user before acting.
+- `no-op` marks an informational note.
+
+A finding with no `action` is treated as `ask-user`. AXI `--yes` and TUI yolo
+mode approve only a gate whose findings are all `no-op`, or that has none, and
+stand aside at every other gate. The
+[Review step reference](/no-mistakes/reference/pipeline-steps/#review) owns how
+the reviewer classifies its findings.
 
 ## Why it is built this way
 
@@ -141,9 +209,8 @@ placed on the mirror** without patch-ID or tree-survival proof: its
 `Run.SubmittedHeadSHA`, or, once it has published, its durable
 `Run.LastPushedSHA`. The last pushed head is recorded only after a verified push to the configured
 push target and mirror settlement, so it is never an external or newer head.
-This narrow policy exception permits reviewed rebases and conflict resolutions
-to change the submitted patch, including a CI merge-conflict repair that is
-revalidated from Review after the run has already published. The replacement
+This narrow policy exception permits a reviewed rebase to change the submitted
+patch. The replacement
 head must still be review-approved, and the force push to the configured target
 stays leased on the same last pushed head. Ownership is not containment evidence. The
 exception does not extend to another recorded head, an agent-created head, an
@@ -161,11 +228,11 @@ at-risk commit. An ancestor already supports an ordinary fast-forward. A gate
 head that is a newer descendant of the published head stays untouched,
 including through the detached worktree's shared branch refs.
 
-Correction and CI-repair recording persist the agent-created worktree head in
-the run and database without moving a branch ref shared with the gate. Repairs
-awaiting review retain their uncertified range. Publication reconciliation
-therefore still sees any intervening private head; ordinary worktrees with
-separate ref storage retain their local branch bookkeeping.
+Recording a pipeline-created worktree head, such as the Document step's
+commit, persists it in the run and database without moving a branch ref shared
+with the gate. Publication reconciliation therefore still sees any intervening
+private head; ordinary worktrees with separate ref storage retain their local
+branch bookkeeping.
 
 Publication plans reconciliation before pushing and applies it only after
 verifying the upstream head. If mirror settlement then fails or is cancelled,
@@ -182,8 +249,9 @@ CLI would need to stay attached to every run.
 
 ### Disposable worktrees
 
-The worktree is where `no-mistakes` can safely rebase, run commands, let the
-agent edit files, and commit fixes. Your day-to-day working tree stays clean.
+The worktree is where `no-mistakes` can safely rebase, run commands, and let
+the Document step's agent edit and commit documentation. Your day-to-day
+working tree stays clean.
 
 ## Component overview
 
@@ -235,19 +303,22 @@ On startup, the daemon validates crash-recovery state before resuming work.
 
 ### Pipeline executor
 
-The executor runs each step sequentially and manages the approval/fix loop. It
+The executor runs each step sequentially and manages the approval gates. It
 can also end early after `rebase` if the branch has no diff against the default
 branch, marking the remaining steps as skipped.
 
-1. Execute the step
-2. If the step finds `action: auto-fix` findings, the step result is auto-fixable, and auto-fix is enabled, loop back with the agent to fix them (up to the configured limit)
-3. If blocking findings remain, any finding has `action: ask-user`, or Review has a selected finding still awaiting positive rereview verification, pause and wait for user action. The Review carry-forward rule is detailed in the [pipeline-step reference](/no-mistakes/reference/pipeline-steps/#review).
-4. `action: no-op` findings are informational only unless a Review finding was selected for fixing and remains outstanding; the user can approve, fix selected findings, skip, or cancel the run when the step pauses
+1. Execute the step. Every agent turn outside the Document step runs under the
+   [no-write guard](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns).
+2. If blocking findings remain, any finding has `action: ask-user`, or Review has a finding still outstanding under its carry-forward rule, park the step as `awaiting_approval` and wait for a [gate action](#gate-actions). The Review carry-forward rule is detailed in the [pipeline-step reference](/no-mistakes/reference/pipeline-steps/#review).
+3. Otherwise complete the step. `action: no-op` findings are informational only.
 
-While the executor is paused at an approval or fix-review gate, it persists a run-level awaiting-agent timestamp that AXI renders as `awaiting_agent: parked <duration>`.
+No step is ever re-executed to fix its own findings. A step runs again only on
+`retry` or after the daemon delivers a review answer.
+
+While the executor is paused at an approval gate, it persists a run-level awaiting-agent timestamp that AXI renders as `awaiting_agent: parked <duration>`.
 That timestamp is observability only and does not alter approval behavior.
 When the wait ends, it atomically clears the marker and adds the elapsed wall time to the run's local parked-time total, so a crash cannot leave that time undercounted.
-While a step is running or fixing, the executor also records the latest meaningful step activity from log lines and native subprocess lifecycle events.
+While a step is running, the executor also records the latest meaningful step activity from log lines and native subprocess lifecycle events.
 AXI renders that activity in `active_steps`, including a quiet prefix when no activity has arrived for longer than the configured `step_quiet_warning`.
 
 ### IPC
@@ -257,13 +328,11 @@ Communication between the CLI and daemon uses JSON-RPC 2.0 over the Unix socket.
 ### Database
 
 SQLite at `~/.no-mistakes/state.sqlite` tracks repos, runs, step results, step rounds, derived intent summaries, local agent invocation performance, and the minimum session metadata needed to resume review-loop roles.
-Step rounds record each execution attempt (initial, auto-fix) with its own findings and duration, plus selected finding IDs, whether the selection came from the user or auto-fix filtering, the merged finding payload actually sent to the fix agent for that round, and the one-line fix summary for fix rounds.
-Step results also store the last active timestamp, last activity text, native agent PID while a subprocess is active, and the effective auto-fix limit used by AXI status.
-That merged payload can include per-finding user notes and user-authored findings from the TUI or AXI interface.
+Step rounds record each execution with its trigger (`initial`, `answer`, or `retry`), its own findings and duration, and for a Document round whether it committed (`changes applied` or `no changes applied`). Rounds written by an older daemon may also carry `auto_fix` or `user_fix` triggers, selected finding IDs, the finding payload sent to its fixer, and fix summaries; they are still read.
+Step results also store the last active timestamp, last activity text, and native agent PID while a subprocess is active. The `auto_fix_limit` column is written as `NULL`.
 Intent stores the summary, source, session ID, and match score on each run when transcript matching is used, plus cached summaries for matching transcript sessions.
 An agent-supplied AXI intent is stored directly on the run.
 Raw transcript text is not stored in this database.
-Legacy `user_fix` rounds are still read as `auto-fix` for backward compatibility.
 Run records also store the nullable `awaiting_agent_since` timestamp used only to render the AXI parked signal while a gate is waiting for the driving agent, plus accumulated `parked_ms` for local performance reporting. For version-specific debugging, inspect `runs.no_mistakes_version` and `runs.no_mistakes_build_sha`: each new run records the version returned by `internal/buildinfo.CurrentVersion()` and the `internal/buildinfo.Commit` build SHA embedded through release `-ldflags`, the same identity shown by `no-mistakes --version`. Historical rows remain `NULL`.
 Each agent invocation records local-only purpose, provider/model metadata, session mode and a truncated session-identity hash, timing, failure category, and token usage; prompts, outputs, diffs, and credentials are never stored there.
 Use `no-mistakes stats --agents` for aggregates or `no-mistakes stats --run <id>` for a run timeline and parked time.

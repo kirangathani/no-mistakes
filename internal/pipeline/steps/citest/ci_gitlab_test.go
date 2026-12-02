@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps/internal/stepstest"
@@ -69,7 +66,7 @@ func TestCIStep_GitLabPassesWhenJobsPass(t *testing.T) {
 		return ctx.Err()
 	})
 	pinCIMonitorClock(step)
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	_, err := step.Execute(sctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected passing GitLab CI to keep monitoring while MR is open, got %v", err)
 	}
@@ -104,7 +101,7 @@ func TestCIStep_GitLabMergedMRExitsEarly(t *testing.T) {
 
 	step := (&steps.CIStep{}).SetWaitForNextPoll(failOnExtraPoll)
 	pinCIMonitorClock(step)
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,16 +134,15 @@ func TestCIStep_GitLabFailureNeedsApproval(t *testing.T) {
 	sctx.Repo.UpstreamURL = "https://gitlab.com/test/repo.git"
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 5 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 
 	step := (&steps.CIStep{}).SetWaitForNextPoll(failOnExtraPoll)
 	pinCIMonitorClock(step)
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !outcome.NeedsApproval {
-		t.Fatal("expected GitLab CI failure to require approval when auto-fix is disabled")
+		t.Fatal("expected GitLab CI failure to require approval")
 	}
 
 	var findings types.Findings
@@ -172,11 +168,10 @@ func TestCIStep_GitLabMergeConflictDetected(t *testing.T) {
 	sctx.Repo.UpstreamURL = "https://gitlab.com/test/repo.git"
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 5 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 
 	step := (&steps.CIStep{}).SetWaitForNextPoll(failOnExtraPoll)
 	pinCIMonitorClock(step)
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,71 +192,6 @@ func TestCIStep_GitLabMergeConflictDetected(t *testing.T) {
 	}
 	if !foundConflict {
 		t.Fatalf("expected merge conflict finding, got: %+v", findings.Items)
-	}
-}
-
-func TestCIStep_GitLabAutoFixIncludesJobTrace(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	stepstest.GitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	stepstest.GitCmd(t, dir, "init")
-	stepstest.GitCmd(t, dir, "config", "user.name", "test")
-	stepstest.GitCmd(t, dir, "config", "user.email", "test@test.com")
-	stepstest.GitCmd(t, dir, "checkout", "-b", "main")
-	os.WriteFile(filepath.Join(dir, "init.txt"), []byte("init"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "initial")
-	baseSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "remote", "add", "origin", upstream)
-	stepstest.GitCmd(t, dir, "push", "origin", "main")
-
-	stepstest.GitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("feature"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "feature")
-	headSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "push", "origin", "feature")
-
-	checksJSON := `[{"id":99,"name":"test","status":"failed"}]`
-	env := stepstest.FakeCIGlabWithTrace(t, "opened", checksJSON, "stack trace output from gitlab job")
-
-	var capturedPrompt string
-	ag := &stepstest.MockAgent{
-		AgentName: "test",
-		RunFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			capturedPrompt = opts.Prompt
-			os.WriteFile(filepath.Join(opts.CWD, "gitlab-fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{}, nil
-		},
-	}
-
-	prURL := "https://gitlab.com/test/repo/-/merge_requests/42"
-	sctx := stepstest.NewTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Env = env
-	sctx.Run.PRURL = &prURL
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Run.Branch = "refs/heads/feature"
-	sctx.Config.CITimeout = 30 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 1}
-	sctx.Config.CI.RevalidateRepairs = true
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sctx.Ctx = ctx
-
-	step := (&steps.CIStep{}).SetWaitForNextPoll(func(ctx context.Context, interval time.Duration) error {
-		cancel()
-		return ctx.Err()
-	})
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
-	assertCIRestartsValidation(t, outcome, err)
-	if capturedPrompt == "" {
-		t.Fatal("expected GitLab auto-fix to call the agent")
-	}
-	if !strings.Contains(capturedPrompt, "CI logs:") || !strings.Contains(capturedPrompt, "stack trace output from gitlab job") {
-		t.Fatalf("expected GitLab auto-fix prompt to include job trace, got:\n%s", capturedPrompt)
 	}
 }
 
@@ -300,7 +230,7 @@ func TestCIStep_GitLabPendingChecksKeepMonitoringWhenDone(t *testing.T) {
 		return ctx.Err()
 	})
 	pinCIMonitorClock(step)
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	_, err := step.Execute(sctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected passing GitLab CI to keep monitoring while MR is open, got %v", err)
 	}

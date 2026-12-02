@@ -2,7 +2,6 @@ package types
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -79,14 +78,6 @@ const (
 const (
 	FindingsRiskScopeSourceOrExternal      = "source-or-external"
 	FindingsRiskScopePipelineOwnedDelivery = "pipeline-owned-delivery"
-)
-
-// Finding category constants for the combined document+lint housekeeping
-// pass. An empty Category on a housekeeping finding is treated as
-// documentation (the stricter gate).
-const (
-	FindingCategoryDocumentation = "documentation"
-	FindingCategoryLint          = "lint"
 )
 
 // Finding category constants for the CI step's check findings. The CI step
@@ -354,35 +345,6 @@ type Findings struct {
 	RiskLevel      string `json:"risk_level"`
 	RiskRationale  string `json:"risk_rationale"`
 	RiskScope      string `json:"risk_scope,omitempty"`
-	// DocReport and LintReport are the review step's handoff reports: the
-	// wording and lint-catchable observations it deliberately did NOT report
-	// as findings, because the document and lint steps own those remedies and
-	// their own changes are never re-reviewed. See
-	// docs/src/content/docs/concepts/review-handoff-reports.md.
-	DocReport  []HandoffNote `json:"doc_report,omitempty"`
-	LintReport []HandoffNote `json:"lint_report,omitempty"`
-	// AppliedNotes is what a consuming step (document, lint) did with the
-	// notes it received.
-	AppliedNotes []HandoffOutcome `json:"applied_notes,omitempty"`
-}
-
-// HandoffNote is one observation the reviewer handed to a later step instead
-// of reporting it as a finding.
-type HandoffNote struct {
-	ID             string `json:"id,omitempty"`
-	File           string `json:"file,omitempty"`
-	Line           int    `json:"line,omitempty"`
-	Problem        string `json:"problem"`
-	RightLooksLike string `json:"right_looks_like,omitempty"`
-}
-
-// HandoffOutcome is a consuming step's account of one note: applied, or not
-// applied with a reason. A note the step never mentioned is reported as
-// unaddressed by the renderers, so silence is visible rather than assumed.
-type HandoffOutcome struct {
-	ID      string `json:"id"`
-	Applied bool   `json:"applied"`
-	Note    string `json:"note,omitempty"`
 }
 
 type findingsWire struct {
@@ -405,9 +367,6 @@ type findingsWire struct {
 	RiskScope           string             `json:"risk_scope"`
 	// A new field must be added here and copied in ParseFindingsJSON below,
 	// or it is silently dropped on every parse.
-	DocReport    []HandoffNote    `json:"doc_report"`
-	LintReport   []HandoffNote    `json:"lint_report"`
-	AppliedNotes []HandoffOutcome `json:"applied_notes"`
 }
 
 // ParseFindingsJSON decodes findings JSON, accepting current and legacy item
@@ -438,9 +397,6 @@ func ParseFindingsJSON(raw string) (Findings, error) {
 		RiskLevel:           wire.RiskLevel,
 		RiskRationale:       wire.RiskRationale,
 		RiskScope:           wire.RiskScope,
-		DocReport:           wire.DocReport,
-		LintReport:          wire.LintReport,
-		AppliedNotes:        wire.AppliedNotes,
 	}, nil
 }
 
@@ -468,100 +424,6 @@ func NormalizeFindings(findings Findings, prefix string) Findings {
 		findings.Items[i].ID = prefix + "-" + itoa(i+1)
 	}
 	return findings
-}
-
-// FilterFindings keeps only findings whose IDs are included in ids.
-func FilterFindings(findings Findings, ids []string) Findings {
-	if len(ids) == 0 {
-		return findings
-	}
-	selected := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		selected[id] = true
-	}
-	filtered := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if selected[item.ID] {
-			filtered.Items = append(filtered.Items, item)
-		}
-	}
-	if len(filtered.Items) != len(findings.Items) {
-		filtered.Summary = summarizeSelectedFindings(len(filtered.Items))
-	}
-	return filtered
-}
-
-// ExcludeFindings keeps only findings whose IDs are NOT in the excluded set.
-func ExcludeFindings(findings Findings, ids []string) Findings {
-	if len(ids) == 0 {
-		return findings
-	}
-	excluded := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		excluded[id] = true
-	}
-	result := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if !excluded[item.ID] {
-			result.Items = append(result.Items, item)
-		}
-	}
-	return result
-}
-
-// AutoFixableFindings returns a new Findings containing only items where
-// Action is "auto-fix". These are safe for automatic fixing without
-// user involvement.
-func AutoFixableFindings(findings Findings) Findings {
-	result := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if item.ActionOrDefault() == ActionAutoFix {
-			result.Items = append(result.Items, item)
-		}
-	}
-	return result
-}
-
-// MergeUserOverrides applies per-finding user instructions to existing agent
-// findings and appends user-added findings at the end. Added findings have
-// Source stamped to FindingSourceUser and receive deterministic "user-N" IDs
-// if they do not carry an ID. The original Findings is not mutated.
-func MergeUserOverrides(findings Findings, instructions map[string]string, added []Finding) Findings {
-	result := FindingsMetadata(findings)
-	if len(findings.Items) > 0 {
-		result.Items = make([]Finding, len(findings.Items))
-		copy(result.Items, findings.Items)
-	}
-	for i := range result.Items {
-		if note, ok := instructions[result.Items[i].ID]; ok {
-			result.Items[i].UserInstructions = note
-		}
-	}
-	used := make(map[string]bool, len(result.Items)+len(added))
-	for _, item := range result.Items {
-		if item.ID != "" {
-			used[item.ID] = true
-		}
-	}
-	counter := 0
-	appended := false
-	for _, item := range added {
-		item.Source = FindingSourceUser
-		if item.Action == "" {
-			item.Action = ActionAutoFix
-		}
-		if item.ID == "" || used[item.ID] {
-			item.ID, counter = nextUserFindingID(used, counter)
-		} else {
-			used[item.ID] = true
-		}
-		result.Items = append(result.Items, item)
-		appended = true
-	}
-	if appended && isSelectedFindingsSummary(result.Summary) {
-		result.Summary = summarizeSelectedFindings(len(result.Items))
-	}
-	return result
 }
 
 // HasAskUserFindings returns true if any finding has an effective action of
@@ -611,48 +473,6 @@ func HasReviewQuestion(findings Findings) bool {
 		}
 	}
 	return false
-}
-
-func summarizeSelectedFindings(count int) string {
-	switch count {
-	case 0:
-		return "0 selected findings"
-	case 1:
-		return "1 selected finding"
-	default:
-		return fmt.Sprintf("%d selected findings", count)
-	}
-}
-
-func nextUserFindingID(used map[string]bool, counter int) (string, int) {
-	for {
-		counter++
-		candidate := "user-" + itoa(counter)
-		if used[candidate] {
-			continue
-		}
-		used[candidate] = true
-		return candidate, counter
-	}
-}
-
-func isSelectedFindingsSummary(summary string) bool {
-	if summary == "0 selected findings" || summary == "1 selected finding" {
-		return true
-	}
-	if !strings.HasSuffix(summary, " selected findings") {
-		return false
-	}
-	count := strings.TrimSuffix(summary, " selected findings")
-	if count == "" {
-		return false
-	}
-	for _, r := range count {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // MarshalFindingsJSON encodes findings using the current wire shape.

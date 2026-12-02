@@ -109,7 +109,7 @@ no-mistakes update
 Symptom: `doctor` reports that gate validation is unavailable, or a run fails before its first pipeline step because no runnable agent was found.
 
 This is a hard failure, not a degraded validation mode.
-`no-mistakes` will not silently skip review, test evidence, documentation, or agent-assisted lint and report the remaining work as a passed gate.
+`no-mistakes` will not silently skip review, test evidence, or documentation and report the remaining work as a passed gate.
 
 ### Check PATH
 
@@ -219,6 +219,19 @@ Prefer authenticating through the credential helper (`gh auth setup-git`) over e
 This only affects branches that modify workflow files.
 A branch that touches no `.github/workflows/*.yml` or `*.yaml` pushes normally with a standard `repo`-scoped token.
 
+### A step fails with `agent turn changed the run worktree`
+
+Every pipeline agent turn outside the Document step must leave the run worktree and `HEAD` exactly as it found them.
+When a turn changes them, the step fails with an error of the form:
+
+```text
+agent turn changed the run worktree in step <step> (HEAD and tree <before> became <after>): only the Document step's agent may edit; the coding agent fixes every finding itself
+```
+
+The guard compares tracked and untracked, non-ignored files before and after the turn, so a file the agent created counts as well as an edit.
+An error that starts with `cannot record the worktree before the agent turn, so it cannot be held read-only` or `cannot verify the agent turn left the worktree unchanged` means the snapshot itself failed, for example because the work directory is not a Git repository; the guard fails closed.
+Inspect the step log, fix any finding yourself, commit, and re-attach. [Read-only agent turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) owns the rule.
+
 ### Rebase pauses because the branch carries unpushed default-branch commits
 
 This means a local default branch ahead of `origin/<default_branch>` is a strict ancestor of your branch, so the branch may contain unrelated local-default work.
@@ -226,6 +239,29 @@ This means a local default branch ahead of `origin/<default_branch>` is a strict
 
 Push the default branch to `origin` if those commits belong in the shared base, or rebuild the feature branch from `origin/<default_branch>` to remove the unrelated work before running the gate again.
 Approve the finding only when you have confirmed the local default-branch work belongs in the delivery branch.
+
+## A step parks with findings for you to fix
+
+No Mistakes runs no fixer and never edits your code to clear a finding.
+Fix the findings in your own worktree, commit on the same branch, and re-attach with `no-mistakes axi run --intent "..."` or `git push no-mistakes <branch>`; the new run validates the new head and supersedes the parked one.
+See [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) for the gate actions.
+
+- **Rebase conflict.** The Rebase step parks with one finding per conflicted file reading `merge conflict ...: merge <target> into your branch, resolve the conflict, commit, and re-attach`. No agent resolves conflicts.
+- **CI failing check or merge conflict.** The CI step parks with one finding per failing check (`CI check failing: <name>`) or `PR has merge conflicts with the base branch`. It reruns only authorized provider-attributed checks; it never repairs, rebases, or re-pushes.
+- **`axi respond --action fix` is refused.** The response fails with `there is no fix action: fix the findings yourself, commit, and re-attach (no-mistakes axi run), which validates the new head`.
+- **`axi respond --action retry` is refused.** Retry applies only to a protected-path refusal or leftover Test work; everywhere else, fix and re-attach.
+
+## Lint step is skipped
+
+Lint runs the configured [`commands.lint`](/no-mistakes/reference/repo-config/#commandslint) and nothing else.
+Without one, the step is skipped with the reason `no lint command configured (commands.lint); lint runs configured commands only`.
+No agent lints or formats the change.
+
+## Config warns that a key is retired
+
+`auto_fix`, `ci.revalidate_repairs`, `review_agents.fixer`, and `review_agents.fixer_after_round` still parse so an existing config loads, but they have no effect.
+Each one set logs a warning such as `auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect` to `~/.no-mistakes/logs/daemon.log` when the daemon loads the config, or to `logs/cli.log` when a CLI command does.
+Remove the key to silence the warning; [Global Config](/no-mistakes/reference/global-config/) and [Repo Config](/no-mistakes/reference/repo-config/) own each tombstone.
 
 ## `git push no-mistakes` doesn't start a pipeline
 
@@ -295,7 +331,7 @@ How long the monitor runs is controlled by `ci_timeout` in `~/.no-mistakes/confi
 Older config files may still contain an explicit `ci_timeout: "4h"` value; update it if you want the newer default behavior.
 
 If the PR is still open at the timeout, the step pauses for approval with findings for the open monitoring state or any known unresolved failures.
-You can approve, fix, or skip from the TUI or `no-mistakes axi respond`.
+You can approve or skip from the TUI or `no-mistakes axi respond`, or fix the failures yourself, commit, and re-attach.
 
 A park that happens **before** the timeout, with a finding that CI checks could not be read from the provider, means the check read itself is failing (after 6 consecutive failed polls, the step stops waiting instead of spinning to `ci_timeout`). The finding is provider-neutral and the step log shows the underlying provider error; for GitHub, a `gh` older than 2.50 rejects the `gh pr checks --json` call and needs upgrading. The same park on GitLab, Bitbucket Cloud, or Azure DevOps points at that provider's CLI or credentials instead.
 Use `no-mistakes axi abort` only when you mean to cancel the whole active run.
@@ -308,11 +344,11 @@ Symptom: `no-mistakes axi status` shows an active step with `last_activity` pref
 It is only a liveness signal.
 It does not cancel the step, fail the run, or mean the pipeline is safe to bypass.
 
-A quiet Review step still ends on its own: each fixer or reviewer invocation is independently bounded by [`review_agent_timeout`](/no-mistakes/reference/global-config/#review_agent_timeout), after which the run fails with a timeout diagnostic in the step log. This is an absolute wall-clock limit, not an activity-reset idle timer: an invocation that emitted output reports measured last-activity evidence, while a no-output invocation reports its measured no-output duration. `step_quiet_warning` remains status-only.
-A quiet Test step is bounded the same way by [`test_agent_timeout`](/no-mistakes/reference/global-config/#test_agent_timeout), covering the post-test evidence-gathering agent and a Test-repair turn.
+A quiet Review step still ends on its own: each reviewer invocation is independently bounded by [`review_agent_timeout`](/no-mistakes/reference/global-config/#review_agent_timeout), after which the run fails with a timeout diagnostic in the step log. This is an absolute wall-clock limit, not an activity-reset idle timer: an invocation that emitted output reports measured last-activity evidence, while a no-output invocation reports its measured no-output duration. `step_quiet_warning` remains status-only.
+A quiet Test step is bounded the same way by [`test_agent_timeout`](/no-mistakes/reference/global-config/#test_agent_timeout), covering the post-test evidence-gathering agent.
 An expired Test budget parks for a decision rather than failing the run as a code defect; raise that setting when targeted tests or evidence gathering routinely approach the default 30m.
-A Review cut deliberately still fails the run rather than parking, because an approved Review park would let Push ship a half-finished, unreviewed fix; parking Review cuts as well is left to a separate follow-up.
-Every other agent-spawning step (Document, Lint, Rebase conflict repair, PR drafting, CI auto-fix) is bounded by [`agent_timeout`](/no-mistakes/reference/global-config/#agent_timeout), so a stall reaches the step's normal agent-error handling instead of remaining active until you abort. Most mutation steps fail, PR drafting continues with deterministic fallback content, and CI auto-fix parks for a user decision as described in the [CI step reference](/no-mistakes/reference/pipeline-steps/#ci).
+A Review cut still fails the run rather than parking.
+Every other agent-spawning step (Intent, Document, PR drafting) is bounded by [`agent_timeout`](/no-mistakes/reference/global-config/#agent_timeout), so a stall reaches the step's normal agent-error handling instead of remaining active until you abort. Document fails, and PR drafting continues with deterministic fallback content.
 
 Start by reading the active run and the step log:
 
@@ -322,7 +358,7 @@ no-mistakes axi logs --step <step> --full
 ```
 
 See the [`axi status` reference](/no-mistakes/reference/cli/#no-mistakes-axi-status) for active-step timing, activity, PID, and round fields.
-The step log records native subprocess start, exit, and retry lines plus markers for automatic and user-triggered fix rounds.
+The step log records native subprocess start, exit, and retry lines plus a marker for each retry or answer round.
 If the step is parked at a gate, use `no-mistakes axi respond` instead of waiting.
 If the run is genuinely stuck and you want to discard it, use `no-mistakes axi abort`.
 Start a new run only after abort confirms the terminal state; see the [abort command contract](/no-mistakes/reference/cli/#no-mistakes-axi-abort).

@@ -130,8 +130,8 @@ func TestReviewStep_QuestionEmittedMidTurnParksInWaitingOnAnswers(t *testing.T) 
 	if q.ID != "question-q1" {
 		t.Fatalf("finding id %q does not carry the question id", q.ID)
 	}
-	// An open question must NOT read as auto-fixable work: there is nothing
-	// for a fixer to do, and the answer is the only thing that resolves it.
+	// An open question must read as ask-user, never as auto-fixable work: the
+	// answer is the only thing that resolves it.
 	if !types.HasAskUserFindings(mustParseFindings(t, outcome.Findings)) {
 		t.Fatalf("open question did not produce an ask-user gate: %s", outcome.Findings)
 	}
@@ -205,7 +205,7 @@ func TestReviewStep_AnswersResumeTheSameSessionAndFinalize(t *testing.T) {
 	if err := reviewqa.AppendAnswer(convDir, reviewqa.Answer{ID: "q1", Answer: "keep", AnsweredBy: "captain", AskOrdinal: 1}); err != nil {
 		t.Fatalf("append answer: %v", err)
 	}
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatalf("respond with answers: %v", err)
 	}
 
@@ -591,98 +591,21 @@ func lastReviewPrompt(t *testing.T, m *mockAgent) string {
 	return m.calls[len(m.calls)-1].Prompt
 }
 
-// TestReviewStep_AnsweringARereviewQuestionDoesNotReRunTheFixer covers the
-// sharp case of a question asked by a rereview INSIDE a fix round: that
-// round's fixes are already applied and committed, so replaying the round to
-// deliver the answer must replay its review turn only. Running the fixer again
-// would re-apply the same findings to already-fixed code.
-func TestReviewStep_AnsweringARereviewQuestionDoesNotReRunTheFixer(t *testing.T) {
-	reviewTurn := 0
-	mock := &sessionMockAgent{}
-	var convDir string
-	mock.respond = func(opts agent.RunOpts) *agent.Result {
-		switch opts.Purpose {
-		case "review":
-			reviewTurn++
-			if reviewTurn == 1 {
-				return &agent.Result{Output: []byte(
-					`{"findings":[{"id":"f-1","severity":"error","file":"feature.txt","description":"bug","action":"auto-fix"}],"summary":"1 issue","risk_level":"medium","risk_rationale":"bug","risk_scope":"source-or-external"}`,
-				)}
-			}
-			if reviewTurn == 2 {
-				if err := appendAgentQuestionLine(convDir, `{"id":"q1","kind":"question","question":"was the fix meant to change this behaviour?","options":["yes","no"],"weight":"major"}`); err != nil {
-					t.Errorf("append question: %v", err)
-				}
-			}
-			return &agent.Result{Output: []byte(cleanReviewJSON)}
-		case "review-fix":
-			return &agent.Result{Output: []byte(`{"summary":"fix the bug"}`)}
-		default:
-			t.Errorf("unexpected agent purpose %q", opts.Purpose)
-			return &agent.Result{Output: []byte(`{}`)}
-		}
-	}
-
-	exec, database, run, repo, workDir := reviewSessionHarness(t, mock, []pipeline.Step{&ReviewStep{}}, enableReviewConversation)
-	convDir = exec.ReviewConversationDir(run.ID)
-
-	done := make(chan error, 1)
-	go func() { done <- exec.Execute(context.Background(), run, repo, workDir) }()
-
-	waitForReviewStatus(t, database, run.ID, types.StepStatusFixReview)
-	if err := reviewqa.AppendAnswer(convDir, reviewqa.Answer{ID: "q1", Answer: "yes", AskOrdinal: 1}); err != nil {
-		t.Fatalf("append answer: %v", err)
-	}
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
-		t.Fatalf("respond with answers: %v", err)
-	}
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("execute: %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("executor timed out")
-	}
-
-	calls := mock.snapshot()
-	if got := len(fixCalls(calls)); got != 1 {
-		t.Fatalf("fixer ran %d times, want exactly 1: answering a question is not a new fix round", got)
-	}
-	reviews := reviewCalls(calls)
-	if len(reviews) != 3 {
-		t.Fatalf("expected 3 review turns (initial, post-fix rereview, finalize), got %d", len(reviews))
-	}
-	// The rereview and its finalize replay both judge pipeline-authored code,
-	// so both stay cold: a reviewer session must never span a code change.
-	for i := 1; i < 3; i++ {
-		if reviews[i].Session != nil {
-			t.Fatalf("review turn %d ran with session %+v, want cold across a fix round", i+1, reviews[i].Session)
-		}
-	}
-	if !strings.Contains(reviews[2].Prompt, `answer="yes"`) {
-		t.Fatalf("finalize replay is missing the answer:\n%s", reviews[2].Prompt)
-	}
-}
-
 // TestReviewStep_OnlyAFinalizeTurnResumesTheReviewerSession pins the rule that
 // keeps the independence guarantee whole: a stored reviewer identity may be
 // resumed by the finalize turn of the pass that created it, and by nothing
-// else. The case that would otherwise violate it without any fix round is a
-// restart back to review inside the same run (a CI repair's RestartFrom), which
-// re-enters this step on a NEW head while RunSessions still holds the identity
-// of the session that reviewed the old one.
+// else. The case that would otherwise violate it is a re-entry into review
+// inside the same run that is not the finalize turn (a retry or a restart),
+// while RunSessions still holds the identity of the session that reviewed
+// before.
 func TestReviewStep_OnlyAFinalizeTurnResumesTheReviewerSession(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		finalizingAnswers bool
-		fixing            bool
 		wantResumeOf      string
 	}{
 		{name: "finalize turn resumes the asking session", finalizingAnswers: true, wantResumeOf: "stale-sess"},
 		{name: "plain re-entry starts fresh", wantResumeOf: ""},
-		{name: "fix round runs cold", fixing: true, wantResumeOf: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, baseSHA, headSHA := setupGitRepo(t)
@@ -696,8 +619,6 @@ func TestReviewStep_OnlyAFinalizeTurnResumesTheReviewerSession(t *testing.T) {
 			}
 			sctx.Sessions = pipeline.NewRunSessions(sctx.DB, sctx.Run.ID, mock, true)
 			sctx.FinalizingAnswers = tc.finalizingAnswers
-			sctx.Fixing = tc.fixing
-			sctx.SkipFixExecution = true
 
 			if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
 				t.Fatalf("execute: %v", err)
@@ -707,10 +628,6 @@ func TestReviewStep_OnlyAFinalizeTurnResumesTheReviewerSession(t *testing.T) {
 				t.Fatalf("expected one review turn, got %d", len(reviews))
 			}
 			switch {
-			case tc.fixing:
-				if reviews[0].Session != nil {
-					t.Fatalf("a fix round's rereview must be session-free, got %+v", reviews[0].Session)
-				}
 			case tc.wantResumeOf == "":
 				if reviews[0].Session == nil || reviews[0].Session.ID != "" {
 					t.Fatalf("re-entry must start a fresh reviewer session, got %+v", reviews[0].Session)

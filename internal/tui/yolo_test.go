@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,7 +48,7 @@ func TestModel_Yolo_RefusalGatesSendNoAutomaticResponse(t *testing.T) {
 				if calls := snapshot(); len(calls) != 0 {
 					t.Fatalf("refusal gate sent automatic responses: %+v", calls)
 				}
-				if m.yoloFixed[refusal.step] || m.yoloApproved[refusal.step] {
+				if m.yoloApproved[refusal.step] {
 					t.Fatal("refusal consumed yolo bookkeeping without an operator decision")
 				}
 			})
@@ -57,16 +56,37 @@ func TestModel_Yolo_RefusalGatesSendNoAutomaticResponse(t *testing.T) {
 	}
 }
 
+// A protected-path refusal is answered by retry, which only a human sends: the
+// r key responds retry there and nowhere else.
+func TestModel_RetryKeyRespondsRetryOnlyAtARetryGate(t *testing.T) {
+	refusal := pipeline.ProtectedPathOutcome(&pipeline.ProtectedPathError{Path: "ledger.json", Rule: "ledger.json"}).Findings
+	ordinary := `{"findings":[{"id":"review-1","severity":"warning","description":"design choice","action":"ask-user"}]}`
+	for _, tc := range []struct {
+		findings string
+		want     int
+	}{{refusal, 1}, {ordinary, 0}} {
+		sock, client, snapshot := captureRespond(t)
+		run := testRun()
+		run.Steps = []ipc.StepResultInfo{{StepName: types.StepReview, Status: types.StepStatusAwaitingApproval, FindingsJSON: &tc.findings}}
+		m := NewModel(sock, client, run)
+		if _, cmd := m.handleKey(keyMsg("r")); cmd != nil {
+			if msg := cmd(); msg != nil {
+				t.Fatalf("retry response failed: %v", msg)
+			}
+		}
+		calls := snapshot()
+		if len(calls) != tc.want || (tc.want == 1 && calls[0].Action != types.ActionRetry) {
+			t.Fatalf("r at findings %s sent %+v, want %d retry response(s)", tc.findings, calls, tc.want)
+		}
+	}
+}
+
 // TestModel_Yolo_OpenReviewQuestionSendsNoAutomaticResponse is the TUI half of
-// the carve-out `axi --yes` has. An open question is an ask-user finding on the
-// ordinary channel, so without the guard stepHasActionableFindings counts it,
-// the selection picks it up, and the FIXER receives the question text as work -
-// then the rereview re-emits the still-open question and yolo approves the
-// fix_review gate as already-fixed. Both loop iterations matter: the first is
-// the fix that must not be sent, the second the approve that must not follow.
+// the carve-out `axi --yes` has: only an answer settles an open question, so
+// yolo must send nothing. Both loop iterations matter: a repeated tick must not
+// send a response either.
 //
-// It runs both gate statuses because the bug reached the approve through the
-// fix_review status specifically.
+// It still runs the legacy fix_review status because old rows can carry it.
 func TestModel_Yolo_OpenReviewQuestionSendsNoAutomaticResponse(t *testing.T) {
 	for _, status := range []types.StepStatus{types.StepStatusAwaitingApproval, types.StepStatusFixReview} {
 		t.Run(string(status), func(t *testing.T) {
@@ -87,7 +107,7 @@ func TestModel_Yolo_OpenReviewQuestionSendsNoAutomaticResponse(t *testing.T) {
 			if calls := snapshot(); len(calls) != 0 {
 				t.Fatalf("an open review question was auto-resolved: %+v", calls)
 			}
-			if m.yoloFixed[types.StepReview] || m.yoloApproved[types.StepReview] {
+			if m.yoloApproved[types.StepReview] {
 				t.Fatal("an open question consumed yolo bookkeeping without an answer")
 			}
 		})
@@ -97,9 +117,8 @@ func TestModel_Yolo_OpenReviewQuestionSendsNoAutomaticResponse(t *testing.T) {
 // TestModel_Yolo_UnreadableQuestionHistorySendsNoAutomaticResponse is the TUI
 // half of the second carve-out. The unreadable-history marker carries no
 // review-question category on purpose - an answer is what the daemon refuses
-// there - so the question guard above does not cover it, and without its own
-// predicate yolo selected it as ordinary work, handed the FIXER "decide this
-// gate yourself", and then approved the fix_review gate as already-fixed.
+// there - so the question guard above does not cover it; only a human decides
+// this gate.
 func TestModel_Yolo_UnreadableQuestionHistorySendsNoAutomaticResponse(t *testing.T) {
 	for _, status := range []types.StepStatus{types.StepStatusAwaitingApproval, types.StepStatusFixReview} {
 		t.Run(string(status), func(t *testing.T) {
@@ -120,16 +139,17 @@ func TestModel_Yolo_UnreadableQuestionHistorySendsNoAutomaticResponse(t *testing
 			if calls := snapshot(); len(calls) != 0 {
 				t.Fatalf("an unreadable question history was auto-resolved: %+v", calls)
 			}
-			if m.yoloFixed[types.StepReview] || m.yoloApproved[types.StepReview] {
+			if m.yoloApproved[types.StepReview] {
 				t.Fatal("an unreadable question history consumed yolo bookkeeping without a human decision")
 			}
 		})
 	}
 }
 
-// A review gate carrying ORDINARY findings is still yolo's to fix, so the guard
-// must key on the question category and nothing broader.
-func TestModel_Yolo_OrdinaryReviewFindingsAreStillFixed(t *testing.T) {
+// A review gate carrying ORDINARY actionable findings is the coding agent's to
+// fix, commit, and re-attach: there is no fixer, so yolo neither fixes nor
+// approves it.
+func TestModel_Yolo_OrdinaryReviewFindingsAreLeftToTheCodingAgent(t *testing.T) {
 	sock, client, snapshot := captureRespond(t)
 	run := testRun()
 	run.Steps[0].Status = types.StepStatusAwaitingApproval
@@ -143,9 +163,11 @@ func TestModel_Yolo_OrdinaryReviewFindingsAreStillFixed(t *testing.T) {
 			t.Fatalf("automatic response failed: %v", msg)
 		}
 	}
-	calls := snapshot()
-	if len(calls) != 1 || calls[0].Action != types.ActionFix {
-		t.Fatalf("ordinary review findings were not fixed: %+v", calls)
+	if calls := snapshot(); len(calls) != 0 {
+		t.Fatalf("yolo auto-resolved a gate with actionable findings: %+v", calls)
+	}
+	if m.yoloApproved[types.StepReview] {
+		t.Fatal("actionable findings consumed yolo bookkeeping without an operator decision")
 	}
 }
 
@@ -251,69 +273,6 @@ func captureRespond(t *testing.T) (string, *ipc.Client, func() []ipc.RespondPara
 	}
 }
 
-func TestModel_Yolo_FixesActionableFindings(t *testing.T) {
-	sock, client, snapshot := captureRespond(t)
-
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	fj := `{"findings":[{"id":"review-1","severity":"warning","description":"design choice","action":"ask-user"}],"summary":"1 issue"}`
-	run.Steps[0].FindingsJSON = &fj
-	m := NewModel(sock, client, run)
-	m.yoloMode = true
-
-	cmd := m.maybeAutoApproveCmd()
-	if cmd == nil {
-		t.Fatal("expected a yolo command for an awaiting step with actionable findings")
-	}
-	if msg := cmd(); msg != nil {
-		t.Fatalf("expected nil msg, got %#v", msg)
-	}
-
-	calls := snapshot()
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 respond call, got %d", len(calls))
-	}
-	t.Logf("yolo response action=%s finding_ids=%v", calls[0].Action, calls[0].FindingIDs)
-	if calls[0].Action != types.ActionFix {
-		t.Fatalf("action = %s, want %s", calls[0].Action, types.ActionFix)
-	}
-	if len(calls[0].FindingIDs) != 1 || calls[0].FindingIDs[0] != "review-1" {
-		t.Fatalf("FindingIDs = %v, want [review-1]", calls[0].FindingIDs)
-	}
-}
-
-func TestModel_Yolo_FixesAllActionableFindingsDespiteManualDeselection(t *testing.T) {
-	sock, client, snapshot := captureRespond(t)
-
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	fj := `{"findings":[{"id":"review-1","severity":"warning","description":"first","action":"ask-user"},{"id":"review-2","severity":"warning","description":"second","action":"ask-user"}],"summary":"2 issues"}`
-	run.Steps[0].FindingsJSON = &fj
-	m := NewModel(sock, client, run)
-	m.yoloMode = true
-	m.findingSelections[types.StepReview] = map[string]bool{"review-1": true}
-
-	cmd := m.maybeAutoApproveCmd()
-	if cmd == nil {
-		t.Fatal("expected a yolo command for an awaiting step with actionable findings")
-	}
-	if msg := cmd(); msg != nil {
-		t.Fatalf("expected nil msg, got %#v", msg)
-	}
-
-	calls := snapshot()
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 respond call, got %d", len(calls))
-	}
-	t.Logf("yolo response action=%s finding_ids=%v", calls[0].Action, calls[0].FindingIDs)
-	if calls[0].Action != types.ActionFix {
-		t.Fatalf("action = %s, want %s", calls[0].Action, types.ActionFix)
-	}
-	if got, want := calls[0].FindingIDs, []string{"review-1", "review-2"}; !slices.Equal(got, want) {
-		t.Fatalf("FindingIDs = %v, want %v", got, want)
-	}
-}
-
 func TestModel_Yolo_ApprovesNonActionableFindings(t *testing.T) {
 	sock, client, snapshot := captureRespond(t)
 
@@ -336,78 +295,9 @@ func TestModel_Yolo_ApprovesNonActionableFindings(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 respond call, got %d", len(calls))
 	}
-	t.Logf("yolo response action=%s finding_ids=%v", calls[0].Action, calls[0].FindingIDs)
+	t.Logf("yolo response action=%s", calls[0].Action)
 	if calls[0].Action != types.ActionApprove {
 		t.Fatalf("action = %s, want %s (non-actionable findings should be approved)", calls[0].Action, types.ActionApprove)
-	}
-}
-
-func TestModel_Yolo_ApprovesFixReviewAfterFixingOnce(t *testing.T) {
-	sock, client, snapshot := captureRespond(t)
-
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	fj := `{"findings":[{"id":"review-1","severity":"warning","description":"design choice","action":"ask-user"}],"summary":"1 issue"}`
-	run.Steps[0].FindingsJSON = &fj
-	m := NewModel(sock, client, run)
-	m.yoloMode = true
-
-	// First gate: actionable findings -> fix.
-	if cmd := m.maybeAutoApproveCmd(); cmd != nil {
-		cmd()
-	} else {
-		t.Fatal("expected fix command on first gate")
-	}
-
-	// The fix re-runs the step, which re-enters the gate as a fix_review. Yolo
-	// must not fix again (that risks an unbounded loop); it accepts the result.
-	m.steps[0].Status = types.StepStatusFixReview
-	m.stepDiffLoaded[types.StepReview] = true
-	if cmd := m.maybeAutoApproveCmd(); cmd != nil {
-		cmd()
-	} else {
-		t.Fatal("expected approve command on fix_review gate")
-	}
-
-	calls := snapshot()
-	if len(calls) != 2 {
-		t.Fatalf("expected 2 respond calls, got %d", len(calls))
-	}
-	t.Logf("yolo responses first_action=%s first_finding_ids=%v second_action=%s second_finding_ids=%v", calls[0].Action, calls[0].FindingIDs, calls[1].Action, calls[1].FindingIDs)
-	if calls[0].Action != types.ActionFix {
-		t.Fatalf("first action = %s, want %s", calls[0].Action, types.ActionFix)
-	}
-	if calls[1].Action != types.ActionApprove {
-		t.Fatalf("second action = %s, want %s", calls[1].Action, types.ActionApprove)
-	}
-}
-
-func TestModel_Yolo_ApprovesExistingFixReviewWithoutPriorFix(t *testing.T) {
-	sock, client, snapshot := captureRespond(t)
-
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusFixReview
-	fj := `{"findings":[{"id":"review-1","severity":"warning","description":"still here","action":"ask-user"}],"summary":"1 issue"}`
-	run.Steps[0].FindingsJSON = &fj
-	m := NewModel(sock, client, run)
-	m.yoloMode = true
-	m.stepDiffLoaded[types.StepReview] = true
-
-	cmd := m.maybeAutoApproveCmd()
-	if cmd == nil {
-		t.Fatal("expected yolo to approve an existing fix_review gate")
-	}
-	if msg := cmd(); msg != nil {
-		t.Fatalf("expected nil msg, got %#v", msg)
-	}
-
-	calls := snapshot()
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 respond call, got %d", len(calls))
-	}
-	t.Logf("yolo response action=%s finding_ids=%v", calls[0].Action, calls[0].FindingIDs)
-	if calls[0].Action != types.ActionApprove {
-		t.Fatalf("action = %s, want %s", calls[0].Action, types.ActionApprove)
 	}
 }
 

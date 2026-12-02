@@ -569,73 +569,25 @@ func TestDocumentPromptCarriesRecordedHumanDecisions(t *testing.T) {
 	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
 }
 
-func TestLintAgentPassPromptCarriesRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"clean"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepLint)
-
-	if _, err := (&LintStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected one lint agent call, got %d", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
-func TestLintFixPromptCarriesRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"summary":"fixed lint"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Lint: "true"})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepLint)
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"warning","description":"gofmt drift","action":"auto-fix"}]}`
-
-	if _, err := (&LintStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected one lint fix agent call, got %d", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
-// Both Test agent turns - the repair turn and the evidence turn - must carry
-// the recorded decisions, since each can change the tree.
+// The Test evidence turn must carry the recorded decisions: it drives the
+// change and judges it against what the human decided.
 func TestTestPromptsCarryRecordedHumanDecisions(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
-	call := 0
 	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		call++
-		if call == 1 {
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fixed tests"}`)}, nil
-		}
 		return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"ok","scenarios":[{"name":"s","result":"pass","live":true,"evidence":"e","reason":"drove it"}],"verdict":"go","tested":["x"],"artifacts":[],"testing_summary":"ok"}`)}, nil
 	}}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	recordHumanReviewDecision(t, sctx)
 	bindStepResult(t, sctx, types.StepTest)
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"error","description":"failing case","action":"auto-fix"}]}`
 
 	if _, err := (&TestStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(ag.calls) != 2 {
-		t.Fatalf("expected a repair turn and an evidence turn, got %d calls", len(ag.calls))
+	if len(ag.calls) != 1 {
+		t.Fatalf("expected one evidence turn, got %d calls", len(ag.calls))
 	}
 	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-	requireRecordedDecisionsInPrompt(t, ag.calls[1].Prompt)
 }
 
 // A step's own earlier gate decisions bind its later rounds just as another

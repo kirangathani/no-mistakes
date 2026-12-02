@@ -358,8 +358,8 @@ func TestLivePiProfileConcurrentRunsStayIsolated(t *testing.T) {
 		t.Fatalf("branch A active run changed after a refused B dispatch: %+v", active)
 	}
 
-	h.RespondWithFindings(runA.ID, types.StepReview, types.ActionFix, []string{"routing-check"})
-	h.RespondWithFindings(runB.ID, types.StepReview, types.ActionFix, []string{"routing-check"})
+	h.Respond(runA.ID, types.StepReview, types.ActionApprove)
+	h.Respond(runB.ID, types.StepReview, types.ActionApprove)
 	waitForRunIDTerminal(t, h, runA.ID, 120*time.Second)
 	waitForRunIDTerminal(t, h, runB.ID, 120*time.Second)
 
@@ -381,7 +381,7 @@ func TestLivePiProfileConcurrentRunsStayIsolated(t *testing.T) {
 // TestLivePiProfileResumeAfterDaemonRestartKeepsPin proves a pinned run keeps
 // its persisted profile across a daemon restart: the run is parked, the
 // operator's live configuration is rewritten to a conflicting harness, the
-// daemon is restarted, and the resumed fix/review turns still carry the
+// daemon is restarted, and the turns after the resumed gate still carry the
 // original pin rather than the newly written global selection.
 func TestLivePiProfileResumeAfterDaemonRestartKeepsPin(t *testing.T) {
 	const (
@@ -434,7 +434,7 @@ func TestLivePiProfileResumeAfterDaemonRestartKeepsPin(t *testing.T) {
 
 	var respondErr error
 	for attempt := 0; attempt < 100; attempt++ {
-		if respondErr = h.respondError(parked.ID, types.StepReview, types.ActionFix, []string{"routing-check"}); respondErr == nil {
+		if respondErr = h.RespondError(parked.ID, types.StepReview, types.ActionApprove); respondErr == nil {
 			break
 		}
 		time.Sleep(300 * time.Millisecond)

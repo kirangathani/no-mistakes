@@ -194,8 +194,8 @@ func waitForEvent(t *testing.T, ec *eventCollector, eventType ipc.EventType, sta
 func waitForStepStatus(t *testing.T, database *db.DB, runID string, stepName types.StepName, expected types.StepStatus) {
 	t.Helper()
 	// The executor and this poller share one SQLite connection (MaxOpenConns(1)).
-	// A 10ms loop starved writers on Windows CI: auto-fix rounds never reached
-	// fix_review before the deadline, then TempDir cleanup failed because the
+	// A 10ms loop starved writers on Windows CI: multi-round steps never reached
+	// their gate before the deadline, then TempDir cleanup failed because the
 	// still-running executor held lint.log open. Sleep long enough that a write
 	// can land between polls, and keep the deadline above a multi-round
 	// transition under filesystem contention.
@@ -220,7 +220,7 @@ func waitForStepStatus(t *testing.T, database *db.DB, runID string, stepName typ
 // startExecutor runs Execute in a goroutine and cancels it during cleanup so a
 // parked step closes its log file before t.TempDir removes the tree. Windows
 // refuses unlinkat on a still-open handle; leaving Execute running after a
-// failed wait was the lint.log leak in TestExecutor_AutoFixRespectsMaxAttempts.
+// failed wait was the lint.log leak TestExecutor_ParkedStepReleasesLogFileAfterCancel pins.
 func startExecutor(t *testing.T, exec *Executor, run *db.Run, repo *db.Repo, workDir string) (<-chan error, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())

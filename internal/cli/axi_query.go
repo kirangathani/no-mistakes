@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -383,18 +382,6 @@ func splitLogLines(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
-}
-
-// parseAddFinding decodes a user-authored finding from a JSON object string.
-func parseAddFinding(raw string) (types.Finding, error) {
-	var f types.Finding
-	if err := json.Unmarshal([]byte(raw), &f); err != nil {
-		return types.Finding{}, err
-	}
-	if strings.TrimSpace(f.Description) == "" {
-		return types.Finding{}, fmt.Errorf("description is required")
-	}
-	return f, nil
 }
 
 // progressPrinter emits step and run status transitions to stderr so a human

@@ -278,37 +278,6 @@ func gapDescription(g reconcileGap, roles map[int]string) string {
 		where, oneLine(g.Decision), renderQuotes(g.Quotes, roles, "; "))
 }
 
-// fixDecisionRecords is the intent step's fix round: the selected
-// decision-record findings are handed to the fixer, which edits only the named
-// records. The reconciliation itself is not redone - it is recorded already -
-// and the edited records are not re-checked here; review reads them next.
-func fixDecisionRecords(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
-	prompt := `Update this repository's decision records so each one states the captain decision named in the findings below.
-
-Rules:
-- Edit only the record files the findings name. Do not change code, tests, or any other file.
-- Keep each record's structure and voice. Where a record holds an answer the captain later reversed, replace it; do not leave both.
-- State the decision and nothing more. Do not add plans, rationale, or work the decision does not state.
-- Return JSON with a single "summary" field: a git commit subject fragment under 10 words.` +
-		userIntentPromptSection(sctx) + `
-
-Findings (each quotes the captain or dispatcher turn that decided it):
-` + sanitizedPreviousFindingsForPrompt(sctx.PreviousFindings)
-	summary, err := executeFixMode(sctx, types.StepIntent, fixExecutionOptions{
-		RequirePreviousFindings: true,
-		MissingFindingsError:    "intent fix round has no selected decision-record findings",
-		LogMessage:              "asking agent to update the decision records...",
-		Prompt:                  prompt,
-		ErrorPrefix:             "agent fix decision records",
-		FallbackSummary:         "record captain decisions",
-		Purpose:                 "intent-fix",
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &pipeline.StepOutcome{FixSummary: summary}, nil
-}
-
 func worktreeDirty(sctx *pipeline.StepContext) (bool, error) {
 	status, err := stepGitRun(sctx, "status", "--porcelain")
 	if err != nil {

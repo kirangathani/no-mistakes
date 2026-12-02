@@ -408,7 +408,7 @@ func humanSyncSummary(state branchsync.State) string {
 		if state.Safety == "blocked_recover_preserved_head_missing" {
 			return "run ended without a recoverable preserved head; recover custody with `no-mistakes sync --recover --keep-local` to keep the current local head"
 		}
-		return "pipeline fix is not pushed yet; do not make local follow-up commits"
+		return "pipeline commits are not pushed yet; do not make local follow-up commits"
 	case branchsync.StateCustodyReturned:
 		if state.Safety == "recovery_required" && state.NextAction != nil {
 			return "a rebased local head needs guarded gate-lane adoption before it can start a fresh run"

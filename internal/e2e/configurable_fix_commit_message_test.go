@@ -13,32 +13,21 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
+// configurableFixCommitScenario makes the Document step edit a file, so the
+// pipeline's own commit (rendered from commit.fix_message) is the subject.
 func configurableFixCommitScenario(t *testing.T, fixSummary string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "configurable-fix-commit-scenario.yaml")
 	content := strings.Replace(`actions:
-  - match: "Investigate previous review findings"
-    text: "fixed unsafe value"
+  - match: "Find what this change made stale"
+    text: "documented the guarded value"
     edits:
       - path: "feature.txt"
         old: "unsafe"
         new: "safe"
     structured:
+      findings: []
       summary: "FIX_SUMMARY"
-  - match: "Review the code changes and return structured findings"
-    text: "review found an issue"
-    structured:
-      findings:
-        - id: "configurable-fix-1"
-          severity: warning
-          file: "feature.txt"
-          line: 1
-          description: "unsafe value needs validation"
-          action: auto-fix
-      summary: "found one issue"
-      risk_level: medium
-      risk_rationale: "the unsafe value needs a guard"
-      risk_scope: source-or-external
   - text: "no issues found"
     structured:
       findings: []
@@ -73,7 +62,7 @@ func TestConfigurableFixCommitMessageJourney(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read global config: %v", err)
 	}
-	globalSource := strings.Replace(string(globalData), "  review: 0\n", "  review: 1\n", 1)
+	globalSource := string(globalData)
 	globalSource += "commit:\n  fix_message: 'chore(global-{{.Step}}): {{.Summary}}'\n"
 	if err := os.WriteFile(globalConfig, []byte(globalSource), 0o644); err != nil {
 		t.Fatalf("write global config: %v", err)
@@ -93,8 +82,6 @@ commit:
 `, "configure pipeline fix commits")
 	h.PushToGate(branch)
 
-	gated := waitForStepStatus(t, h, branch, types.StepReview, types.StepStatusFixReview, 60*time.Second)
-	h.Respond(gated.ID, types.StepReview, types.ActionApprove)
 	run := h.WaitForRun(branch, 60*time.Second)
 	if run.Status != types.RunCompleted {
 		t.Fatalf("run status = %s, want completed (error=%v)", run.Status, run.Error)
@@ -105,7 +92,7 @@ commit:
 		t.Fatalf("read upstream commit subjects: %v\n%s", err, log)
 	}
 	subjects := strings.Split(strings.TrimSpace(string(log)), "\n")
-	const want = "fix(repo-review): guard unsafe value"
+	const want = "fix(repo-document): guard unsafe value"
 	if len(subjects) == 0 || subjects[0] != want {
 		t.Fatalf("latest upstream commit subject = %q, want %q (all subjects: %q)", subjects[0], want, subjects)
 	}
@@ -130,7 +117,7 @@ func TestGlobalBranchReplacementFixCommitJourney(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read global config: %v", err)
 	}
-	globalSource := strings.Replace(string(globalData), "  review: 0\n", "  review: 1\n", 1)
+	globalSource := string(globalData)
 	globalSource += `commit:
   branch_pattern: '^PROJ/([0-9]+)$'
   branch_replacement: 'PROJ-${1}'
@@ -154,8 +141,6 @@ commit:
 	h.CommitChange(branch, "feature.txt", "unsafe\n", "add unsafe feature")
 	h.PushToGate(branch)
 
-	gated := waitForStepStatus(t, h, branch, types.StepReview, types.StepStatusFixReview, 60*time.Second)
-	h.Respond(gated.ID, types.StepReview, types.ActionApprove)
 	run := h.WaitForRun(branch, 60*time.Second)
 	if run.Status != types.RunCompleted {
 		t.Fatalf("run status = %s, want completed (error=%v)", run.Status, run.Error)
@@ -184,7 +169,7 @@ func TestPerRepositoryMachineLocalFixCommitJourney(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read global config: %v", err)
 	}
-	globalSource := strings.Replace(string(globalData), "  review: 0\n", "  review: 1\n", 1)
+	globalSource := string(globalData)
 	globalSource += `repository_overrides:
   https://example.invalid/acme/widget.git:
     commit:
@@ -207,8 +192,6 @@ func TestPerRepositoryMachineLocalFixCommitJourney(t *testing.T) {
 	h.CommitChange(branch, "feature.txt", "unsafe\n", "add unsafe feature")
 	h.PushToGate(branch)
 
-	gated := waitForStepStatus(t, h, branch, types.StepReview, types.StepStatusFixReview, 60*time.Second)
-	h.Respond(gated.ID, types.StepReview, types.ActionApprove)
 	run := h.WaitForRun(branch, 60*time.Second)
 	if run.Status != types.RunCompleted {
 		t.Fatalf("run status = %s, want completed (error=%v)", run.Status, run.Error)

@@ -63,10 +63,10 @@ func parseCIActivity(logs []string) ciActivity {
 // renderCIView renders the CI-specific monitoring view.
 // Shown instead of generic findings when the CI step is active.
 func renderCIView(run *ipc.RunInfo, steps []ipc.StepResultInfo, findings string, logs []string, width int) string {
-	return renderCIViewWithSelection(run, steps, findings, logs, width, -1, 0, nil)
+	return renderCIViewWithSelection(run, steps, findings, logs, width, -1, 0)
 }
 
-func renderCIViewWithSelection(run *ipc.RunInfo, steps []ipc.StepResultInfo, findings string, logs []string, width int, height int, cursor int, selected map[string]bool) string {
+func renderCIViewWithSelection(run *ipc.RunInfo, steps []ipc.StepResultInfo, findings string, logs []string, width int, height int, cursor int) string {
 	var b strings.Builder
 
 	boxWidth := width

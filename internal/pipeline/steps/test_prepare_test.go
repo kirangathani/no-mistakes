@@ -81,31 +81,6 @@ func TestAgentOnlyPreparation_SharedAndRecovered(t *testing.T) {
 	}
 }
 
-func TestAgentOnlyPreparation_BeforeRepair(t *testing.T) {
-	dir, base, head := setupGitRepo(t)
-	ignoreTestDependencies(t, dir)
-	calls := 0
-	ag := &mockAgent{name: "prepare", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		calls++
-		if _, err := os.Stat(filepath.Join(opts.CWD, ".deps", "count")); err != nil {
-			t.Fatalf("dependencies unavailable on turn %d: %v", calls, err)
-		}
-		if calls == 1 {
-			return &agent.Result{Output: json.RawMessage(`{"summary":"No changes needed"}`)}, nil
-		}
-		return &agent.Result{Output: json.RawMessage(preparationNoSurface)}, nil
-	}}
-	sctx := newPreparationTestContext(t, ag, dir, base, head, config.Commands{Prepare: preparationCommand()})
-	sctx.Config.Test.Prepare = true
-	sctx.Fixing = true
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 2 {
-		t.Fatalf("repair + evidence calls=%d, want 2", calls)
-	}
-}
-
 func TestAgentOnlyPreparation_RestorationFailureRetainsSnapshot(t *testing.T) {
 	dir, base, head := setupGitRepo(t)
 	ignoreTestDependencies(t, dir)

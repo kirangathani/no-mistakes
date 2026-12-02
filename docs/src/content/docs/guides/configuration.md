@@ -14,8 +14,7 @@ work. Config exists for the parts that genuinely vary by machine or repo:
 - which test or lint commands are the canonical ones for this repo
 - which extra review rules apply to which paths
 - where test evidence artifacts should be stored
-- how aggressive the auto-fix loop should be
-- which subject template pipeline-generated fix commits should use
+- which subject template the Document step's commits should use
 - how soon AXI should call an active step quiet
 - whether the review loop reuses supported native agent sessions
 - whether no-mistakes should infer intent from recent local agent transcripts
@@ -46,9 +45,8 @@ local.
 
 If you are not sure where to start, configure these in this order:
 
-1. Set `commands.lint` (and a **targeted** `commands.test` only when you want a deterministic local baseline - not a full CI suite) so the gate runs the exact local checks your repo expects.
+1. Set `commands.lint` (and a **targeted** `commands.test` only when you want a deterministic local baseline - not a full CI suite) so the gate runs the exact local checks your repo expects. Without `commands.lint`, the Lint step is skipped.
 2. Override `agent` per repo only when one codebase clearly works better with a different tool or fallback order.
-3. Tune `auto_fix` after you have seen how much automation you actually want.
 
 Everything else can usually wait.
 
@@ -57,7 +55,7 @@ The rest of this page covers only the cross-cutting rules that involve both file
 
 ## Precedence
 
-- Repo config overrides global config field by field: repo `agent` replaces the global `agent` (including a full ordered fallback list), while `auto_fix`, `ci`, `commit`, `intent`, and the repository-scoped `test.evidence` fields overlay individual fields and fall through to the global default for anything unset (`intent.disabled_readers` adds to the globally disabled readers instead of replacing them). For commit and PR-title format precedence, see global [`repository_overrides`](/no-mistakes/reference/global-config/#repository_overrides). Local evidence location and retention are machine-wide and remain global-only; the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns the exact boundary.
+- Repo config overrides global config field by field: repo `agent` replaces the global `agent` (including a full ordered fallback list), while `ci`, `commit`, `intent`, and the repository-scoped `test.evidence` fields overlay individual fields and fall through to the global default for anything unset (`intent.disabled_readers` adds to the globally disabled readers instead of replacing them). For commit and PR-title format precedence, see global [`repository_overrides`](/no-mistakes/reference/global-config/#repository_overrides). Local evidence location and retention are machine-wide and remain global-only; the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns the exact boundary.
 - Repo `providers` fields override the matching global fields. The [Global Config Reference](/no-mistakes/reference/global-config/#providersgithubdraft_pull_requests) and [Repo Config Reference](/no-mistakes/reference/repo-config/#providersgithubdraft_pull_requests) own the supported providers, defaults, and behavior.
 - `agent_path_override`, `agent_config`, `agent_args_override`, `review_agents`, `acpx_path`, `acp_registry_overrides`, `ci_timeout`, `daemon_connect_timeout`, `branch_sync_remote_timeout`, `gate_reconcile_interval`, `gate_reconcile_timeout`, `step_quiet_warning`, `agent_timeout`, `review_agent_timeout`, `test_agent_timeout`, `log_level`, and `session_reuse` are global-only fields.
 - The [Repo Config Reference](/no-mistakes/reference/repo-config/) security note owns the repository-only fields and their trust rules. In particular, `commands` and `agent` are read from the trusted default branch unless trusted `allow_repo_commands: true` permits their pushed-branch values; that opt-in does not apply to every gate-control field.
@@ -69,11 +67,11 @@ Most review guidance belongs in the repository's own agent instructions, which e
 
 These blocks steer a gate agent, so they are read from your default branch rather than from the branch being reviewed, and `allow_repo_commands` does not change that. Commit them to the default branch before expecting a run to honor them. The [Repo Config Reference](/no-mistakes/reference/repo-config/#reviewpath_instructions) owns the syntax, the glob rules, the size limits, and the exact trust semantics.
 
-## Explicit commands versus agent detection
+## Explicit commands
 
-Explicit `commands.test` and `commands.lint` give you deterministic local baseline behavior. Test always follows its optional command with agent-driven end-user scenarios; empty `commands.lint` folds lint into the document step's combined housekeeping pass.
+Explicit `commands.test` and `commands.lint` give you deterministic local baseline behavior. Test always follows its optional command with agent-driven end-user scenarios; Lint runs only its configured command and is skipped when `commands.lint` is empty.
 When a clean run worktree needs ignored dependencies, configure `commands.prepare` once instead of repeating installation. Its [repository reference](/no-mistakes/reference/repo-config/#commandsprepare) owns sharing across configured commands and the trusted agent-only Test opt-in.
-An empty `commands.format` runs no separate formatter, so configure it explicitly when the push step must format agent changes.
+An empty `commands.format` runs no formatter, so configure it explicitly when the Push step must format the worktree before it commits leftover changes.
 Test evidence is collected locally; GitHub.com/GHEC PRs also upload supported screenshots and recordings unless that is turned off. The [Test step reference](/no-mistakes/reference/pipeline-steps/#test) owns the live-validation behavior, and the [Global Config Reference](/no-mistakes/reference/global-config/#testevidence) owns evidence location, cleanup, GitHub attachments, orphan-branch publication, and fail-closed behavior.
 The [Repo Config Reference](/no-mistakes/reference/repo-config/) owns the exact per-command semantics (including that `commands.test` is targeted, not CI-parity), command process lifetime, and the `ignore_patterns` match rules.
 

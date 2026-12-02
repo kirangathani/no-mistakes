@@ -39,25 +39,6 @@ func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
           reason: ""
       verdict: go
       artifacts: []
-  - match: "Detect the linting and formatting tools for this project, run the relevant checks yourself, apply safe fixes, and verify the result.\n\nContext:\n- branch: analyzer-lint-malformed-output"
-    text: "lint unavailable"
-    structured_raw: '{"summary":123}'
-  - match: "You are validating a code change by driving the product itself. Derive the scenarios this change must satisfy, then run each one against the real running product.\n\nContext:\n- branch: analyzer-lint-malformed-output"
-    text: "tests passed"
-    structured:
-      findings: []
-      summary: "targeted test passed"
-      tested:
-        - "fakeagent: targeted test"
-      testing_summary: "targeted validation passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
   - match: "branch: analyzer-review-null-findings"
     text: "review unavailable"
     structured_raw: '{"findings":null,"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}'
@@ -108,12 +89,6 @@ func TestAnalyzerEvidenceFailuresFailPipelineJourney(t *testing.T) {
 			step:       types.StepTest,
 			stepError:  "validate test analyzer findings",
 			changePath: "test.txt",
-		},
-		{
-			branch:     "analyzer-lint-malformed-output",
-			step:       types.StepLint,
-			stepError:  "validate lint analyzer findings",
-			changePath: "lint.generated.go",
 		},
 	} {
 		t.Run(string(tc.step), func(t *testing.T) {

@@ -248,29 +248,6 @@ func TestLoadRepo_InvalidYAML(t *testing.T) {
 	}
 }
 
-func TestLoadRepo_AutoFixFromFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ".no-mistakes.yaml")
-	data := `auto_fix:
-  review: 0
-  ci: 2
-`
-	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := LoadRepo(dir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.AutoFix.Review == nil || *cfg.AutoFix.Review != 0 {
-		t.Errorf("review = %v, want 0", cfg.AutoFix.Review)
-	}
-	if cfg.AutoFix.CI == nil || *cfg.AutoFix.CI != 2 {
-		t.Errorf("ci =%v, want 2", cfg.AutoFix.CI)
-	}
-}
-
 func TestMerge_CIRerunTransientDefaultsToOnePerCheck(t *testing.T) {
 	cfg := Merge(DefaultGlobalConfig(), &RepoConfig{})
 	if cfg.CI.RerunTransient != DefaultCIRerunTransient {
@@ -593,24 +570,5 @@ func TestReviewPathInstructionsBytes_CountsTheWholeSection(t *testing.T) {
 	padded := []PathInstruction{{Path: "  a/**  ", Instructions: "  check it  "}}
 	if got := ReviewPathInstructionsBytes(padded); got != wantOne {
 		t.Fatalf("ReviewPathInstructionsBytes(padded) = %d, want %d", got, wantOne)
-	}
-}
-
-func TestLoadRepo_LegacyAutoFixBabysit(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ".no-mistakes.yaml")
-	if err := os.WriteFile(path, []byte("auto_fix:\n  babysit: 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := LoadRepo(dir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.AutoFix.CI == nil {
-		t.Fatal("ci auto-fix override was not loaded")
-	}
-	if *cfg.AutoFix.CI != 0 {
-		t.Fatalf("ci auto-fix = %d, want 0", *cfg.AutoFix.CI)
 	}
 }

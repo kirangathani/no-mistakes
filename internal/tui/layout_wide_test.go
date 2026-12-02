@@ -132,7 +132,7 @@ func TestHelpOverlay_ActionDescriptionsAligned(t *testing.T) {
 	lines := strings.Split(plain, "\n")
 
 	// Find lines containing action descriptions and measure their visual column positions.
-	actionDescriptions := []string{"approve", "fix", "skip", "abort (press twice)"}
+	actionDescriptions := []string{"approve", "retry", "skip", "abort (press twice)"}
 	var descColumns []int
 	for _, line := range lines {
 		for _, desc := range actionDescriptions {
@@ -411,36 +411,5 @@ func TestModel_View_ConsistentFooterSpacing(t *testing.T) {
 	if blankCount != 1 {
 		t.Errorf("expected 1 blank line before footer, got %d\nlast content line %d: %q\nfooter line %d: %q",
 			blankCount, lastContent, lines[lastContent], footerLine, lines[footerLine])
-	}
-}
-
-func TestHelpOverlay_SelectionDescriptionsAligned(t *testing.T) {
-	lipgloss.SetColorProfile(termenv.Ascii)
-	// showDiff=false so selection section is visible.
-	result := renderHelpOverlay(80, testRun(), true, false, true, false, false)
-	plain := stripANSI(result)
-	lines := strings.Split(plain, "\n")
-
-	// Find lines containing selection descriptions using visual column positions.
-	selDescriptions := []string{"toggle current", "select all", "select none"}
-	var descColumns []int
-	for _, line := range lines {
-		for _, desc := range selDescriptions {
-			if col := visualColumn(line, desc); col >= 0 {
-				descColumns = append(descColumns, col)
-			}
-		}
-	}
-
-	if len(descColumns) < 3 {
-		t.Fatalf("expected 3 selection entries, found %d in:\n%s", len(descColumns), plain)
-	}
-
-	// All descriptions should start at the same visual column.
-	for i := 1; i < len(descColumns); i++ {
-		if descColumns[i] != descColumns[0] {
-			t.Errorf("selection descriptions not aligned: column %d vs %d in:\n%s",
-				descColumns[0], descColumns[i], plain)
-		}
 	}
 }

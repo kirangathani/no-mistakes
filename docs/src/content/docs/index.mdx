@@ -39,7 +39,7 @@ flowchart LR
     E["Local branch"] -->|"git push no-mistakes"| F["Local gate"]
     F --> G["Rebase, review, test, docs, lint"]
     G --> H["Push branch + open PR"]
-    H --> I["Watch CI + auto-fix"]
+    H --> I["Watch CI"]
   end
 
   before ~~~ after

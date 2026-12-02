@@ -91,8 +91,7 @@ func sessionTestDB(t *testing.T) (*db.DB, *db.Run) {
 // TestRunSessions_RoleReusesOneSession proves the RunSessions machinery keeps
 // one durable session per role: the first turn starts it, every later turn
 // resumes the same identity. Which roles production actually resumes is
-// review.go policy, pinned in steps/review_session_test.go (fixer only;
-// review turns bypass RunSessions entirely).
+// review.go policy, pinned in steps/review_session_test.go.
 func TestRunSessions_RoleReusesOneSession(t *testing.T) {
 	d, run := sessionTestDB(t)
 	fake := newFakeSessionAgent()
@@ -120,16 +119,17 @@ func TestRunSessions_RoleReusesOneSession(t *testing.T) {
 
 // TestRunSessions_RolesKeepDistinctSessions proves two roles interleaved on
 // one RunSessions never exchange identities, in both directions. Legacy
-// "reviewer" rows can still coexist with fixer rows on recovered runs, so
-// cross-role isolation in the machinery remains a real property even though
-// production review turns no longer call RunSessions.
+// "review-fixer" rows an older daemon persisted can still coexist with reviewer
+// rows on recovered runs, so cross-role isolation in the machinery remains a
+// real property even though the fixer role is retired.
 func TestRunSessions_RolesKeepDistinctSessions(t *testing.T) {
 	d, run := sessionTestDB(t)
 	fake := newFakeSessionAgent()
 	rs := NewRunSessions(d, run.ID, fake, true)
+	legacyFixer := SessionRole("review-fixer")
 
-	// review -> fix -> rereview -> fix -> rereview
-	turns := []SessionRole{SessionRoleReviewer, SessionRoleFixer, SessionRoleReviewer, SessionRoleFixer, SessionRoleReviewer}
+	// review -> legacy -> review -> legacy -> review
+	turns := []SessionRole{SessionRoleReviewer, legacyFixer, SessionRoleReviewer, legacyFixer, SessionRoleReviewer}
 	for i, role := range turns {
 		if _, err := rs.Run(context.Background(), fake, role, agent.RunOpts{Prompt: fmt.Sprintf("turn %d", i)}, nil); err != nil {
 			t.Fatalf("turn %d: %v", i, err)
@@ -148,7 +148,7 @@ func TestRunSessions_RolesKeepDistinctSessions(t *testing.T) {
 			if id != "" {
 				reviewerIDs[id] = true
 			}
-		case SessionRoleFixer:
+		case legacyFixer:
 			if id != "" {
 				fixerIDs[id] = true
 			}
@@ -158,11 +158,11 @@ func TestRunSessions_RolesKeepDistinctSessions(t *testing.T) {
 		t.Fatalf("reviewer must resume exactly one session, got %v", reviewerIDs)
 	}
 	if len(fixerIDs) != 1 || !fixerIDs["sess-2"] {
-		t.Fatalf("fixer must resume exactly one distinct session, got %v", fixerIDs)
+		t.Fatalf("the legacy role must resume exactly one distinct session, got %v", fixerIDs)
 	}
 	for id := range reviewerIDs {
 		if fixerIDs[id] {
-			t.Fatalf("reviewer and fixer shared session %s", id)
+			t.Fatalf("reviewer and the legacy role shared session %s", id)
 		}
 	}
 }

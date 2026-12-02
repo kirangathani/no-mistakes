@@ -114,7 +114,7 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
 
 	var fallbackFlags []bool
 	opts := agent.RunOpts{
-		Prompt: "fix",
+		Prompt: "review",
 		CWD:    dir,
 		OnAttempt: func(a agent.Attempt) {
 			fallbackFlags = append(fallbackFlags, a.SessionFallback)
@@ -131,15 +131,15 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
 			t.Fatalf("stored %d session rows, want 1: %+v", len(sessions), sessions)
 		}
 		s := sessions[0]
-		if s.Role != string(SessionRoleFixer) || s.Agent != "pi" {
-			t.Fatalf("stored session row = %+v, want role=%s agent=pi", s, SessionRoleFixer)
+		if s.Role != string(SessionRoleReviewer) || s.Agent != "pi" {
+			t.Fatalf("stored session row = %+v, want role=%s agent=pi", s, SessionRoleReviewer)
 		}
 		return s.SessionID
 	}
 
-	first, err := rs.Run(context.Background(), pa, SessionRoleFixer, opts, nil)
+	first, err := rs.Run(context.Background(), pa, SessionRoleReviewer, opts, nil)
 	if err != nil {
-		t.Fatalf("first fixer turn: %v", err)
+		t.Fatalf("first reviewer turn: %v", err)
 	}
 	if first.SessionID != id1 || first.Resumed {
 		t.Fatalf("first result = %+v, want started session %s", first, id1)
@@ -156,9 +156,9 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
 	if err := os.WriteFile(expire, []byte("x"), 0o644); err != nil {
 		t.Fatalf("write expire marker: %v", err)
 	}
-	second, err := rs.Run(context.Background(), pa, SessionRoleFixer, opts, nil)
+	second, err := rs.Run(context.Background(), pa, SessionRoleReviewer, opts, nil)
 	if err != nil {
-		t.Fatalf("fixer turn after dead resume must fall back, got error: %v", err)
+		t.Fatalf("reviewer turn after dead resume must fall back, got error: %v", err)
 	}
 	if second.SessionID != id2 || second.Resumed {
 		t.Fatalf("fallback result = %+v, want fresh session %s", second, id2)
@@ -183,9 +183,9 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
 	if err := os.Remove(expire); err != nil {
 		t.Fatalf("remove expire marker: %v", err)
 	}
-	third, err := rs.Run(context.Background(), pa, SessionRoleFixer, opts, nil)
+	third, err := rs.Run(context.Background(), pa, SessionRoleReviewer, opts, nil)
 	if err != nil {
-		t.Fatalf("third fixer turn: %v", err)
+		t.Fatalf("third reviewer turn: %v", err)
 	}
 	if third.SessionID != id2 || !third.Resumed {
 		t.Fatalf("third result = %+v, want resumed session %s", third, id2)

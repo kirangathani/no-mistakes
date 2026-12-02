@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -177,39 +176,7 @@ func TestTestStep_BlankTestingSummaryFails(t *testing.T) {
 	}
 }
 
-func TestTestStep_FixAgentTimeoutDoesNotCancelPostProcessing(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-			if err := os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix tests","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
-	sctx.Config.TestAgentTimeout = time.Second
-
-	outcome, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("post-agent processing used agent context: %v", err)
-	}
-	if outcome == nil || outcome.NeedsApproval {
-		t.Fatalf("successful fix should complete, got %+v", outcome)
-	}
-	if got := gitCmd(t, dir, "status", "--porcelain"); got != "" {
-		t.Fatalf("fix was not committed: %s", got)
-	}
-	if got := gitCmd(t, dir, "show", "HEAD:fix.txt"); got != "fixed" {
-		t.Fatalf("committed fix = %q, want fixed", got)
-	}
-}
-
-func TestTestStep_FixAgentTimeoutParksWithoutCommit(t *testing.T) {
+func TestTestStep_AgentTimeoutParksWithoutCommit(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
@@ -224,7 +191,6 @@ func TestTestStep_FixAgentTimeoutParksWithoutCommit(t *testing.T) {
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
 	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
 
 	outcome, err := (&TestStep{}).Execute(sctx)
@@ -234,7 +200,7 @@ func TestTestStep_FixAgentTimeoutParksWithoutCommit(t *testing.T) {
 	if outcome == nil || !outcome.NeedsApproval {
 		t.Fatalf("outcome = %#v, want the Test step parked for a decision", outcome)
 	}
-	if got := testFindingByID(t, outcome.Findings, types.FindingIDTestAgentTimeout).Description; !strings.Contains(got, "agent fix tests timed out after 20ms") || strings.Count(got, "agent fix tests") != 1 {
+	if got := testFindingByID(t, outcome.Findings, types.FindingIDTestAgentTimeout).Description; !strings.Contains(got, "agent run tests timed out after 20ms") || strings.Count(got, "agent run tests") != 1 {
 		t.Fatalf("finding = %q, want the timeout named once", got)
 	}
 	work := testFindingByID(t, outcome.Findings, types.FindingIDTestAgentUnvalidatedWork).Description
@@ -249,7 +215,7 @@ func TestTestStep_FixAgentTimeoutParksWithoutCommit(t *testing.T) {
 	}
 }
 
-func TestTestStep_FixAgentTimeoutRecordsCommittedHead(t *testing.T) {
+func TestTestStep_AgentTimeoutRecordsCommittedHead(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	ag := &mockAgent{
@@ -265,7 +231,6 @@ func TestTestStep_FixAgentTimeoutRecordsCommittedHead(t *testing.T) {
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
 	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
 
 	outcome, err := (&TestStep{}).Execute(sctx)
@@ -325,70 +290,6 @@ func TestTestStep_EvidenceCutKeepsTheFailingConfiguredCommand(t *testing.T) {
 	}
 }
 
-func TestTestStep_RepairCutRecordsTheConfiguredCommandResult(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	calls := 0
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-		calls++
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 4"})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","category":"test-command","description":"configured test command failed with exit code 4"}]}`
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-
-	outcome, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("Execute() error = %v, want a parked budget cut", err)
-	}
-	if calls != 1 {
-		t.Fatalf("agent calls = %d, want only the cut repair turn", calls)
-	}
-	if outcome.ExitCode != 4 {
-		t.Fatalf("ExitCode = %d, want the configured command's 4", outcome.ExitCode)
-	}
-	persistTestStepFindings(t, sctx, outcome.ExitCode, outcome.Findings)
-	unresolved, err := (&TestStep{}).VerifyApprovalOverride(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if unresolved != "configured test command failed with exit code 4" {
-		t.Fatalf("unresolved = %q, want approval to stay a configured-command waiver", unresolved)
-	}
-	if pipeline.HasUnvalidatedWorkRefusal(outcome.Findings) {
-		t.Fatalf("findings = %s, a cut that changed nothing must stay approvable", outcome.Findings)
-	}
-}
-
-func TestTestStep_FixOfABudgetCutAloneRerunsOnlyValidation(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	var prompts []string
-	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		prompts = append(prompts, opts.Prompt)
-		return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"test-agent-timeout","severity":"warning","action":"ask-user","description":"budget cut"},{"id":"test-agent-unvalidated-work","severity":"error","action":"ask-user","description":"uncommitted changes"}]}`
-
-	outcome, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Fatalf("outcome = %+v, want the re-run validation to pass", outcome)
-	}
-	if len(prompts) != 1 || strings.Contains(prompts[0], "Fix the failing tests") || !strings.Contains(prompts[0], "Derive the scenarios") {
-		t.Fatalf("prompts = %q, want exactly one evidence turn and no repair turn", prompts)
-	}
-	if outcome.FixSummary != NoChangesAppliedSummary {
-		t.Fatalf("fix summary = %q, want %q: a validation-only round fixes nothing", outcome.FixSummary, NoChangesAppliedSummary)
-	}
-}
-
 func TestTestStep_CutMidRebaseRecordsNoPartialHead(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
@@ -398,7 +299,6 @@ func TestTestStep_CutMidRebaseRecordsNoPartialHead(t *testing.T) {
 		return nil, ctx.Err()
 	}}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
 	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
 
 	outcome, err := (&TestStep{}).Execute(sctx)
@@ -411,129 +311,6 @@ func TestTestStep_CutMidRebaseRecordsNoPartialHead(t *testing.T) {
 	if work := testFindingByID(t, outcome.Findings, types.FindingIDTestAgentUnvalidatedWork).Description; !strings.Contains(work, "unfinished rebase or merge") {
 		t.Fatalf("finding = %q, want the unfinished rebase named", work)
 	}
-}
-
-func noGoTestGateJSON(testedHead string) string {
-	return `{"findings":[{"id":"test-2","severity":"error","action":"auto-fix","description":"live validation verdict: no-go (1 of 1 scenarios were driven live against the product); failed: checkout"}],"summary":"checkout failed","verdict":"no-go","scenarios":[{"name":"checkout","result":"fail","live":true,"evidence":"checkout.png","reason":""}],"tested_head_sha":"` + testedHead + `"}`
-}
-
-func TestTestStep_RepeatedCutKeepsRefusingUnvalidatedWork(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	calls := 0
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-		calls++
-		if calls == 1 {
-			if err := os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix checkout"}`)}, nil
-		}
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = noGoTestGateJSON(headSHA)
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-
-	first, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("repair round error = %v", err)
-	}
-	repaired := sctx.Run.HeadSHA
-	if repaired == headSHA || !pipeline.HasUnvalidatedWorkRefusal(first.Findings) {
-		t.Fatalf("repair round findings = %s, want the unvalidated repair commit refused", first.Findings)
-	}
-
-	parked, err := types.ParseFindingsJSON(first.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	budgetCut, err := types.MarshalFindingsJSON(types.FilterFindings(parked, []string{types.FindingIDTestAgentTimeout, types.FindingIDTestAgentUnvalidatedWork}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sctx.PreviousFindings = budgetCut
-	second, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("validation-only round error = %v", err)
-	}
-	if calls != 3 {
-		t.Fatalf("agent calls = %d, want the second round to run only the evidence turn", calls)
-	}
-	if !pipeline.HasUnvalidatedWorkRefusal(second.Findings) {
-		t.Fatalf("findings = %s, want the repeated cut to keep refusing the repair no evidence turn validated", second.Findings)
-	}
-	if work := testFindingByID(t, second.Findings, types.FindingIDTestAgentUnvalidatedWork).Description; !strings.Contains(work, "log -p "+headSHA+".."+repaired) {
-		t.Fatalf("finding = %q, want the range since the last validated head", work)
-	}
-}
-
-func TestTestStep_RepairCutKeepsTheFindingsItWasFixing(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = noGoTestGateJSON(headSHA)
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-
-	outcome, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("Execute() error = %v, want a parked budget cut", err)
-	}
-	findings, err := types.ParseFindingsJSON(outcome.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if findings.Verdict != types.TestVerdictNoGo || len(findings.Scenarios) != 1 || !strings.Contains(outcome.Findings, "failed: checkout") {
-		t.Fatalf("findings = %s, want the no-go the repair was fixing kept on the park", outcome.Findings)
-	}
-	if got := testFindingByID(t, outcome.Findings, types.FindingIDTestAgentTimeout).Description; strings.Contains(got, "not a code failure") {
-		t.Fatalf("finding = %q, must not call the cut harmless next to a no-go", got)
-	}
-	if pipeline.HasUnvalidatedWorkRefusal(outcome.Findings) {
-		t.Fatalf("findings = %s, a cut that changed nothing must stay approvable", outcome.Findings)
-	}
-
-	persistTestStepFindings(t, sctx, outcome.ExitCode, outcome.Findings)
-	if err := sctx.DB.SetTestApprovalReason(sctx.StepResultID, "accepted"); err != nil {
-		t.Fatal(err)
-	}
-	if err := sctx.DB.CompleteStep(sctx.StepResultID, 0, 1, "test.log"); err != nil {
-		t.Fatal(err)
-	}
-	sr, err := sctx.DB.GetStepResult(sctx.StepResultID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := sr.TestOverrideReason(); !strings.Contains(got, "live validation verdict: no-go") {
-		t.Fatalf("TestOverrideReason = %q, want approval recorded against the no-go", got)
-	}
-}
-
-// answerTestPark splits a parked Test gate the way the executor does for a fix
-// response selecting ids: the selection and the deferred rest.
-func answerTestPark(t *testing.T, raw string, ids ...string) (string, string) {
-	t.Helper()
-	parked, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parked = types.NormalizeFindings(parked, string(types.StepTest))
-	selected, err := types.MarshalFindingsJSON(types.FilterFindings(parked, ids))
-	if err != nil {
-		t.Fatal(err)
-	}
-	deferred, err := types.MarshalFindingsJSON(types.ExcludeFindings(parked, ids))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return selected, deferred
 }
 
 func TestTestStep_CutAfterAnEarlierStepCommittedStaysApprovable(t *testing.T) {
@@ -557,45 +334,6 @@ func TestTestStep_CutAfterAnEarlierStepCommittedStaysApprovable(t *testing.T) {
 	}
 }
 
-func TestTestStep_RepeatedCutKeepsRefusingBeforeAnyEvidenceCompletes(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	calls := 0
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-		calls++
-		if calls == 1 {
-			if err := os.WriteFile(filepath.Join(dir, "setup.txt"), []byte("setup"), 0o644); err != nil {
-				return nil, err
-			}
-			gitCmd(t, dir, "add", "setup.txt")
-			gitCmd(t, dir, "commit", "-m", "evidence agent setup")
-		}
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-
-	first, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("first round error = %v", err)
-	}
-	committed := sctx.Run.HeadSHA
-	if committed == headSHA || !pipeline.HasUnvalidatedWorkRefusal(first.Findings) {
-		t.Fatalf("first round findings = %s, want the agent's commit refused", first.Findings)
-	}
-
-	sctx.Fixing = true
-	sctx.PreviousFindings, sctx.DeferredFindings = answerTestPark(t, first.Findings, types.FindingIDTestAgentTimeout, types.FindingIDTestAgentUnvalidatedWork)
-	second, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("validation-only round error = %v", err)
-	}
-	if work := testFindingByID(t, second.Findings, types.FindingIDTestAgentUnvalidatedWork).Description; !strings.Contains(work, "log -p "+headSHA+".."+committed) {
-		t.Fatalf("finding = %q, want the earlier cut's unvalidated commit still refused", work)
-	}
-}
-
 func TestTestStep_RepeatedCutReMeasuresLeftoversInsteadOfRepeatingThem(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
@@ -612,22 +350,21 @@ func TestTestStep_RepeatedCutReMeasuresLeftoversInsteadOfRepeatingThem(t *testin
 	}}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-	cutAgain := func(answered string) string {
+	// retryRound re-runs the step the way a retry at the unvalidated-work gate
+	// does: from the top, with nothing handed in from the parked gate.
+	retryRound := func() string {
 		t.Helper()
-		sctx.Fixing = true
-		sctx.PreviousFindings, sctx.DeferredFindings = answerTestPark(t, answered, types.FindingIDTestAgentTimeout, types.FindingIDTestAgentUnvalidatedWork)
 		outcome, err := (&TestStep{}).Execute(sctx)
 		if err != nil {
-			t.Fatalf("validation-only round error = %v", err)
+			t.Fatalf("retry round error = %v", err)
 		}
 		return outcome.Findings
 	}
 
-	first, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("first round error = %v", err)
+	if !pipeline.HasUnvalidatedWorkRefusal(retryRound()) {
+		t.Fatal("first round must refuse the agent's leftover")
 	}
-	second := cutAgain(first.Findings)
+	second := retryRound()
 	work := testFindingByID(t, second, types.FindingIDTestAgentUnvalidatedWork).Description
 	if strings.Count(work, "uncommitted changes to foo_test.go") != 1 || strings.Contains(work, "Since then") {
 		t.Fatalf("finding = %q, want the same leftover named once, not repeated as new work", work)
@@ -636,107 +373,9 @@ func TestTestStep_RepeatedCutReMeasuresLeftoversInsteadOfRepeatingThem(t *testin
 	if err := os.Remove(filepath.Join(dir, "foo_test.go")); err != nil {
 		t.Fatal(err)
 	}
-	third := cutAgain(second)
+	third := retryRound()
 	if pipeline.HasUnvalidatedWorkRefusal(third) {
 		t.Fatalf("findings = %s, a worktree with the leftover gone and HEAD unmoved must be approvable again", third)
-	}
-}
-
-func TestTestStep_ValidationOnlyCutKeepsTheDeferredNoGo(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = noGoTestGateJSON(headSHA)
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-
-	first, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("repair round error = %v", err)
-	}
-	sctx.PreviousFindings, sctx.DeferredFindings = answerTestPark(t, first.Findings, types.FindingIDTestAgentTimeout)
-	second, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("validation-only round error = %v", err)
-	}
-	if !strings.Contains(second.Findings, "failed: checkout") {
-		t.Fatalf("findings = %s, want the deferred no-go kept on the park", second.Findings)
-	}
-	if second.FixSummary != NoChangesAppliedSummary {
-		t.Fatalf("fix summary = %q, want %q: a cut validation-only round fixes nothing", second.FixSummary, NoChangesAppliedSummary)
-	}
-	if got := testFindingByID(t, second.Findings, types.FindingIDTestAgentTimeout).Description; strings.Contains(got, "not a code failure") {
-		t.Fatalf("finding = %q, must not call the cut harmless next to a no-go", got)
-	}
-}
-
-func TestTestStep_BudgetCutInstructionsReachTheEvidenceTurn(t *testing.T) {
-	t.Parallel()
-	const guidance = "drive only the checkout scenario; do not run the full suite"
-	for _, tt := range []struct {
-		name      string
-		selection []string
-		repair    bool
-	}{
-		{"validation only", []string{types.FindingIDTestAgentTimeout}, false},
-		{"both budget-cut findings carry one note", []string{types.FindingIDTestAgentTimeout, types.FindingIDTestAgentUnvalidatedWork}, false},
-		{"with a repair finding", []string{types.FindingIDTestAgentTimeout, "test-2"}, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			dir, baseSHA, headSHA := setupGitRepo(t)
-			var prompts []string
-			ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				prompts = append(prompts, opts.Prompt)
-				if len(prompts) == 1 && tt.repair {
-					return &agent.Result{Output: json.RawMessage(`{"summary":"fix checkout"}`)}, nil
-				}
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}}
-			sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-			sctx.Config.TestAgentTimeout = 20 * time.Millisecond
-			sctx.Fixing = true
-			parked := `{"findings":[{"id":"` + types.FindingIDTestAgentTimeout + `","severity":"warning","action":"ask-user","description":"budget cut"},` +
-				`{"id":"` + types.FindingIDTestAgentUnvalidatedWork + `","severity":"warning","action":"ask-user","description":"approval is refused"},` +
-				strings.TrimPrefix(noGoTestGateJSON(headSHA), `{"findings":[`)
-			selected, deferred := answerTestPark(t, parked, tt.selection...)
-			answered, err := types.ParseFindingsJSON(selected)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range answered.Items {
-				if slices.Contains(testBudgetCutIDs, answered.Items[i].ID) {
-					answered.Items[i].UserInstructions = guidance
-				}
-			}
-			if sctx.PreviousFindings, err = types.MarshalFindingsJSON(answered); err != nil {
-				t.Fatal(err)
-			}
-			sctx.DeferredFindings = deferred
-
-			if _, err := (&TestStep{}).Execute(sctx); err != nil {
-				t.Fatalf("Execute() error = %v", err)
-			}
-			wantCalls := 1
-			if tt.repair {
-				wantCalls = 2
-			}
-			if len(prompts) != wantCalls {
-				t.Fatalf("agent calls = %d, want %d", len(prompts), wantCalls)
-			}
-			evidence := prompts[len(prompts)-1]
-			if !strings.Contains(evidence, "Operator guidance for this validation (from the decision on the Test agent budget cut):\n"+guidance+"\n") {
-				t.Fatalf("evidence prompt lacks the operator's budget-cut guidance:\n%s", evidence)
-			}
-			if n := strings.Count(evidence, guidance); n != 1 {
-				t.Fatalf("evidence prompt carries the operator's guidance %d times, want once:\n%s", n, evidence)
-			}
-		})
 	}
 }
 
@@ -772,41 +411,6 @@ func TestTestStep_CutParkDoesNotRenderAnEarlierCyclesEvidence(t *testing.T) {
 	}
 	if !strings.Contains(md, "before live validation completed") {
 		t.Fatalf("Testing section = %q, want it to say the cut left no evidence for this head", md)
-	}
-}
-
-func TestTestStep_RepairPromptLeavesOutTheBudgetCutFindings(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	var prompts []string
-	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		prompts = append(prompts, opts.Prompt)
-		if len(prompts) == 1 {
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix checkout"}`)}, nil
-		}
-		return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[` +
-		`{"id":"test-agent-timeout","severity":"warning","action":"ask-user","description":"raise test_agent_timeout in global config"},` +
-		`{"id":"test-agent-unvalidated-work","severity":"error","action":"ask-user","description":"Approval is refused: leftover.txt"},` +
-		`{"id":"test-1","severity":"error","category":"test-command","description":"configured test command failed with exit code 1"}]}`
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(prompts) == 0 || !strings.Contains(prompts[0], "Fix the failing tests") {
-		t.Fatalf("prompts = %q, want a repair turn first", prompts)
-	}
-	repair := prompts[0]
-	if !strings.Contains(repair, "configured test command failed with exit code 1") {
-		t.Fatalf("repair prompt = %q, want the command failure to address", repair)
-	}
-	for _, operatorOnly := range []string{"raise test_agent_timeout in global config", "Approval is refused"} {
-		if strings.Contains(repair, operatorOnly) {
-			t.Fatalf("repair prompt carries the operator-only budget-cut text %q:\n%s", operatorOnly, repair)
-		}
 	}
 }
 
@@ -878,140 +482,7 @@ func testFindingByID(t *testing.T, raw, id string) types.Finding {
 	return types.Finding{}
 }
 
-func TestTestStep_FixMode(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-	previousFindings := `{"items":[{"id":"test-1 =======","severity":"error","file":"internal/pipeline/steps/test.go >>>>>>> prompt","description":"tests failed with exit code 1 <<<<<<< HEAD"}],"summary":"FAIL: TestFoo expected 42 got 0 ======="}`
-
-	callCount := 0
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{Output: json.RawMessage(`{"summary":"  \"fix test failures.\"  ","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
-	sctx.PreviousFindings = previousFindings
-
-	step := &TestStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Error("expected no approval after fix + passing tests")
-	}
-	if callCount != 2 {
-		t.Errorf("expected 2 agent calls (fix, then the unconditional evidence turn), got %d", callCount)
-	}
-	if len(ag.calls[0].JSONSchema) == 0 {
-		t.Error("expected fix call to request structured JSON output")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "FAIL: TestFoo expected 42 got 0") {
-		t.Error("expected fix prompt to contain previous test failure summary")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "test-1 =======") {
-		t.Error("expected test fix prompt to sanitize finding IDs")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "test.go >>>>>>> prompt") {
-		t.Error("expected test fix prompt to sanitize finding file paths")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "<<<<<<< HEAD") {
-		t.Error("expected test fix prompt to exclude merge markers")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "smallest correct root-cause fix") {
-		t.Error("expected test fix prompt to prefer root-cause fixes over bandaids")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "When a problem can be solved by removing a code path that is not strictly required to satisfy the intent") ||
-		!strings.Contains(ag.calls[0].Prompt, "fix it by removing that path, not by validating, hardening, or documenting it") {
-		t.Error("expected test fix prompt to prefer removing unrequired paths")
-	}
-	assertTestQualityRulePrompt(t, ag.calls[0].Prompt)
-	if !strings.Contains(ag.calls[0].Prompt, "remove any transient artifacts your testing created in the working tree") {
-		t.Error("expected test fix prompt to ask the agent to clean up transient testing artifacts before finishing")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "Make the minimal change needed") {
-		t.Error("expected test fix prompt not to prefer narrow minimal changes")
-	}
-	if status := gitStatusPorcelain(t, dir); status != "" {
-		t.Fatalf("expected clean worktree after fix commit, got %q", status)
-	}
-	if got := lastCommitMessage(t, dir); got != "no-mistakes(test): fix test failures" {
-		t.Fatalf("last commit message = %q", got)
-	}
-}
-
-func TestTestStep_FixMode_UsesConfiguredCommitMessage(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix test failures","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Config.Commit = config.Commit{FixMessage: "fix({{.Step}}): {{.Summary}}"}
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"error","description":"tests failed"}],"summary":"tests failed"}`
-
-	outcome, err := (&TestStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Fatal("expected no approval after fix and passing tests")
-	}
-	if got := lastCommitMessage(t, dir); got != "fix(test): fix test failures" {
-		t.Fatalf("last commit message = %q", got)
-	}
-}
-
-func TestTestStep_FixMode_UsesFallbackSummaryWhenStructuredSummaryMalformed(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	// Only the FIX turn returns the malformed payload this test is about; the
-	// unconditional evidence turn that follows answers the scenario contract
-	// normally, so the fallback-summary behaviour is what the test isolates.
-	fixTurnDone := false
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if !fixTurnDone {
-				fixTurnDone = true
-				os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644)
-				return &agent.Result{Output: json.RawMessage(`{"not_summary":"oops"}`)}, nil
-			}
-			return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"","tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"error","description":"tests failed"}],"summary":"tests failed"}`
-
-	step := &TestStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Fatal("expected no approval after fallback summary commit and passing tests")
-	}
-	if got := lastCommitMessage(t, dir); got != "no-mistakes(test): fix test failures" {
-		t.Fatalf("last commit message = %q", got)
-	}
-}
-
-func TestTestStep_FixMode_AgentWritesNewTests_ProceedsAutomatically(t *testing.T) {
+func TestTestStep_AgentWritesNewTests_ProceedsAutomatically(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -1020,13 +491,12 @@ func TestTestStep_FixMode_AgentWritesNewTests_ProceedsAutomatically(t *testing.T
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
 			callCount++
-			// Simulate agent creating a new test file during fix in another supported language
+			// Simulate the agent creating a new test file in another supported language
 			os.WriteFile(filepath.Join(dir, "component.spec.tsx"), []byte("export {}\n"), 0o644)
 			return &agent.Result{Output: json.RawMessage(`{"summary":"add regression test","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
 
 	step := &TestStep{}
 	outcome, err := step.Execute(sctx)
@@ -1038,8 +508,8 @@ func TestTestStep_FixMode_AgentWritesNewTests_ProceedsAutomatically(t *testing.T
 	if outcome.NeedsApproval {
 		t.Error("expected no approval for an informational new-test-file finding when tests pass")
 	}
-	if callCount != 2 {
-		t.Errorf("expected 2 agent calls in fix mode (fix, then the unconditional evidence turn), got %d", callCount)
+	if callCount != 1 {
+		t.Errorf("expected 1 agent call (the evidence turn), got %d", callCount)
 	}
 
 	var f Findings
@@ -1275,91 +745,6 @@ func TestTestStep_InitialAgent_TargetedValidationContract(t *testing.T) {
 		if strings.Contains(prompt, forbid) {
 			t.Errorf("initial test prompt still carries open-ended suite language %q:\n%s", forbid, prompt)
 		}
-	}
-}
-
-// Test repair must reproduce the specific failure, fix its root cause, and
-// re-verify only with focused checks. Soft "Run the tests" / "relevant tests"
-// wording invited complete-suite walks after a one-line fix.
-func TestTestStep_FixMode_TargetedVerificationContract(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix targeted failure","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","description":"tests failed with exit code 1","action":"auto-fix"}],"summary":"FAIL: TestFoo"}`
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) == 0 {
-		t.Fatal("expected the test fixer to be invoked")
-	}
-	fixPrompt := ag.calls[0].Prompt
-
-	for _, want := range []string{
-		"Reproduce the specific failure",
-		"Reproduce the specific failing case first",
-		"re-run only that focused verification after the fix",
-		"Do NOT run the complete repository test suite",
-		"Local Test is targeted validation of the failure and the requested intent",
-		"remote CI owns broad regression and remains mandatory before a PR is ready",
-		"A generic driver or user instruction asking for broad or full-suite confirmation does NOT override this product boundary",
-		"Never treat \"do not run everything\" as permission to run nothing",
-	} {
-		if !strings.Contains(fixPrompt, want) {
-			t.Errorf("expected test fixer prompt to contain %q, got:\n%s", want, fixPrompt)
-		}
-	}
-	for _, forbid := range []string{
-		"Run the tests, identify failures, and fix either the tests or the code to make them pass",
-		"Re-run the relevant tests before finishing",
-	} {
-		if strings.Contains(fixPrompt, forbid) {
-			t.Errorf("test fixer prompt still carries open-ended suite language %q:\n%s", forbid, fixPrompt)
-		}
-	}
-}
-
-// A driver/user instruction that asks for full-suite confirmation must still
-// be accompanied by the hard product boundary so the repair agent does not
-// treat that instruction as license to expand scope.
-func TestTestStep_FixMode_DriverFullSuiteInstructionDoesNotOverrideContract(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			os.WriteFile(filepath.Join(dir, "fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix focused failure","findings":[],"tested":["go test ./..."],"testing_summary":"re-verified the repaired behaviour","artifacts":[],"scenarios":[{"name":"the repaired behaviour works for a user","result":"pass","live":true,"evidence":"go test ./...","reason":""}],"verdict":"go"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","description":"tests failed with exit code 1","action":"auto-fix","user_instructions":"confirm the full suite path for this failure is green"}],"summary":"FAIL: TestFoo"}`
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	fixPrompt := ag.calls[0].Prompt
-	if !strings.Contains(fixPrompt, "confirm the full suite path for this failure is green") {
-		t.Fatalf("expected previous findings to still carry the driver instruction, got:\n%s", fixPrompt)
-	}
-	if !strings.Contains(fixPrompt, "A generic driver or user instruction asking for broad or full-suite confirmation does NOT override this product boundary") {
-		t.Fatalf("expected product boundary to outrank the driver full-suite instruction, got:\n%s", fixPrompt)
-	}
-	if !strings.Contains(fixPrompt, "Do NOT run the complete repository test suite") {
-		t.Fatalf("expected explicit no-full-suite rule in repair prompt, got:\n%s", fixPrompt)
 	}
 }
 

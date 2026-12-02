@@ -172,44 +172,6 @@ func TestStartStep(t *testing.T) {
 	}
 }
 
-func TestStartStepFixRoundResetsRoundClockAndUpdatesLimit(t *testing.T) {
-	d := openTestDB(t)
-	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
-	run, _ := d.InsertRun(repo.ID, "feature", "abc", "def")
-	step, _ := d.InsertStepResult(run.ID, types.StepReview)
-
-	const stepStarted = int64(123)
-	const priorAutoFixLimit = 1
-	if _, err := d.sql.Exec(`UPDATE step_results SET started_at = ?, round_started_at = ?, auto_fix_limit = ? WHERE id = ?`, stepStarted, stepStarted, priorAutoFixLimit, step.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetStepOverrideReason(step.ID, "approved over failure"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.StartStepFixRound(step.ID, 2); err != nil {
-		t.Fatalf("start fix round: %v", err)
-	}
-	got, err := d.GetStepResult(step.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status != types.StepStatusFixing {
-		t.Errorf("status = %q, want %q", got.Status, types.StepStatusFixing)
-	}
-	if got.StartedAt == nil || *got.StartedAt != stepStarted {
-		t.Errorf("started_at = %v, want preserved %d", got.StartedAt, stepStarted)
-	}
-	if got.RoundStartedAt == nil || *got.RoundStartedAt == stepStarted {
-		t.Errorf("round_started_at = %v, want reset", got.RoundStartedAt)
-	}
-	if got.AutoFixLimit == nil || *got.AutoFixLimit != 2 {
-		t.Errorf("auto-fix limit = %v, want newly configured 2 instead of prior %d", got.AutoFixLimit, priorAutoFixLimit)
-	}
-	if got.OverrideReason != nil {
-		t.Errorf("override reason = %q, want nil", *got.OverrideReason)
-	}
-}
-
 func TestStepActivity(t *testing.T) {
 	d := openTestDB(t)
 	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
@@ -308,57 +270,6 @@ func TestCompleteStepWithStatus(t *testing.T) {
 	}
 	if got.OverrideReason != nil {
 		t.Errorf("override reason = %q, want nil", *got.OverrideReason)
-	}
-}
-
-func TestResetStepsFromPreservesSkippedSteps(t *testing.T) {
-	d := openTestDB(t)
-	repo, err := d.InsertRepo("/tmp/gate", "https://example.com/repo.git", "main")
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, err := d.InsertRun(repo.ID, "main", "abc123", "def456")
-	if err != nil {
-		t.Fatal(err)
-	}
-	review, err := d.InsertStepResult(run.ID, types.StepReview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	push, err := d.InsertStepResult(run.ID, types.StepPush)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.CompleteStepWithStatus(review.ID, types.StepStatusCompleted, 0, 10, ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetStepOverrideReason(review.ID, "approved over failure"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.CompleteStepWithStatus(push.ID, types.StepStatusSkipped, 0, 0, ""); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := d.ResetStepsFrom(run.ID, types.StepReview.Order()); err != nil {
-		t.Fatal(err)
-	}
-
-	gotReview, err := d.GetStepResult(review.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotReview.Status != types.StepStatusPending {
-		t.Fatalf("review status = %s, want %s", gotReview.Status, types.StepStatusPending)
-	}
-	if gotReview.OverrideReason != nil {
-		t.Fatalf("review override reason = %q, want nil", *gotReview.OverrideReason)
-	}
-	gotPush, err := d.GetStepResult(push.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotPush.Status != types.StepStatusSkipped {
-		t.Fatalf("push status = %s, want %s", gotPush.Status, types.StepStatusSkipped)
 	}
 }
 

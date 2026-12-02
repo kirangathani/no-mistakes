@@ -256,7 +256,7 @@ func TestPerfRecording_FallbackRecordsReason(t *testing.T) {
 
 	for r := 1; r <= 2; r++ {
 		roundNum = r
-		if _, err := sessions.Run(context.Background(), wrapped, SessionRoleFixer, agent.RunOpts{Purpose: "review-fix"}, nil); err != nil {
+		if _, err := sessions.Run(context.Background(), wrapped, SessionRoleReviewer, agent.RunOpts{Purpose: "review"}, nil); err != nil {
 			t.Fatalf("round %d: %v", r, err)
 		}
 	}
@@ -392,7 +392,7 @@ func TestPerfRecording_FailedResumedInvocationStaysResumed(t *testing.T) {
 		round:    func() int { return 2 },
 	}
 	_, _ = wrapped.Run(context.Background(), agent.RunOpts{
-		Purpose: "review-fix",
+		Purpose: "review",
 		Session: &agent.SessionRef{ID: "sess-xyz"},
 	})
 	invs, err := database.GetAgentInvocationsByRun(run.ID)

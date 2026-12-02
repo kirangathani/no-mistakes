@@ -83,20 +83,6 @@ const (
 	// with an agent round, but they are not free: each one keeps the monitor
 	// polling the same commit, so the budget stays small by construction.
 	MaxCIRerunTransient = 5
-	// DefaultCIRevalidateRepairs is the policy the CI step uses when
-	// ci.revalidate_repairs is unset. It is false because restarting the whole
-	// pipeline at Review for every CI repair is the single most expensive
-	// thing the pipeline can do to a run: it replays Review, Test, Document,
-	// Lint, Push, and PR against the repaired head, so one repair costs
-	// another full agent pass over the whole change. VISION.md's cost
-	// constraint makes that opt-in.
-	//
-	// False does not mean "always publish". It means "publish when it is
-	// provably safe to": a repair is published only when its head is the run's
-	// review-approved commit or a descendant of it, and any repair that cannot
-	// show that - every merge-conflict repair, since a rebase rewrites the
-	// head - revalidates from Review instead. See CI.RevalidateRepairs.
-	DefaultCIRevalidateRepairs = false
 	// RebaseStrategyRebase replays the branch on top of the moved base. It is
 	// the historical behavior and the default.
 	RebaseStrategyRebase = "rebase"
@@ -601,7 +587,9 @@ type Commands struct {
 	Format      string `yaml:"format"`
 }
 
-// AutoFixRaw is the YAML representation of auto-fix config.
+// AutoFixRaw is the retired auto_fix block, kept as a parse-only tombstone so
+// an existing config still loads. No Mistakes runs no fixer, so every subkey is
+// ignored with a warning (warnRetiredAutoFix). Do not repurpose the key.
 // Pointer fields distinguish "not set" (nil) from "set to 0" (disabled).
 type AutoFixRaw struct {
 	Lint     *int `yaml:"lint"`
@@ -620,6 +608,8 @@ type CIRaw struct {
 	// RevalidateRepairs is a pointer so an explicit `false` in a repository's
 	// config can override a global `true`, which a plain bool could not
 	// express (it would be indistinguishable from "not set").
+	// RevalidateRepairs is retired with the CI repair it configured: parsed
+	// so an existing config still loads, then ignored with a warning.
 	RevalidateRepairs *bool `yaml:"revalidate_repairs"`
 }
 
@@ -631,33 +621,6 @@ type CI struct {
 	// an approval gate. 0 disables reruns and restores the behavior of
 	// escalating every failure on sight.
 	RerunTransient int
-	// RevalidateRepairs selects what happens after the CI step's fix agent
-	// produces a real repair commit.
-	//
-	// One rule decides delivery on every CI-fix path, automatic and manual, CI
-	// failure and merge conflict alike: a repair is published without
-	// revalidating only when its continuity with the reviewed, published head
-	// can be PROVEN - the repaired head is the run's review-approved commit or
-	// a descendant of it - and revalidates from Review when it cannot.
-	//
-	// false (default): a provable repair is published through the same guarded
-	// force-push path the Push step uses - review-approved-head continuity, the
-	// force-with-lease anchor, remote verification, the gate mirror, and the
-	// push binding all still apply, and none of it is recorded until all of it
-	// succeeds - and the CI monitor keeps watching the same run for the new
-	// head. The run's review approval stays valid because the repair descends
-	// from the approved head. A repair whose continuity cannot be proven takes
-	// the revalidating path below instead; a merge-conflict repair always does,
-	// because a rebase makes its head a non-descendant and resolving a conflict
-	// changes the commit's patch-id, so no content-based guard can tell a
-	// resolved rebase from one that dropped the work.
-	//
-	// true: the repair is kept local, the run's review approval is revoked,
-	// and the pipeline restarts at Review so the repaired head re-passes
-	// Review, Test, Document, and Lint before Push republishes it. Safer, and
-	// materially more expensive in wall-clock time and tokens - which is why
-	// it is opt-in (see VISION.md).
-	RevalidateRepairs bool
 }
 
 // RebaseRaw is the YAML representation of rebase-step settings.
@@ -692,17 +655,6 @@ type Rebase struct {
 	Strategy string
 }
 
-// AutoFix holds resolved per-step auto-fix attempt limits.
-// A value of 0 means auto-fix is disabled (requires manual approval).
-type AutoFix struct {
-	Lint     int
-	Test     int
-	Review   int
-	Document int
-	CI       int
-	Rebase   int
-}
-
 // Config is the merged result of global + per-repo configuration.
 type Config struct {
 	ReplayGlobalYAML      []byte
@@ -735,7 +687,6 @@ type Config struct {
 	Gates          []Gate
 	IgnorePatterns []string
 	ProtectedPaths []string
-	AutoFix        AutoFix
 	CI             CI
 	Rebase         Rebase
 	Commit         Commit
@@ -1133,6 +1084,23 @@ func warnRetiredJev(raw retiredJev) {
 	}
 }
 
+// warnRetiredAutoFix reports a set auto_fix block once at load time. The key is
+// a parse-only tombstone: No Mistakes runs no fixer agent, the coding agent
+// fixes every finding itself, so no auto_fix value has any effect.
+func warnRetiredAutoFix(raw AutoFixRaw, source string) {
+	if raw.Lint != nil || raw.Test != nil || raw.Review != nil || raw.Document != nil || raw.CI != nil || raw.Babysit != nil || raw.Rebase != nil {
+		slog.Warn("auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect", "config", source)
+	}
+}
+
+// warnRetiredCIKeys reports ci.revalidate_repairs, retired with the CI repair
+// it configured, once at load time.
+func warnRetiredCIKeys(raw CIRaw, source string) {
+	if raw.RevalidateRepairs != nil {
+		slog.Warn("ci.revalidate_repairs is retired: the CI step repairs nothing and this setting has no effect", "config", source)
+	}
+}
+
 // IntentRaw is the YAML representation of user-intent extraction settings.
 // Pointer fields distinguish "not set" (nil) from explicit zero/false values.
 type IntentRaw struct {
@@ -1379,16 +1347,6 @@ log_level: info
 # worktree_roots:
 #   /Users/you/src/my-repo: /Users/you/work/my-repo-runs
 
-# Maximum follow-up auto-fix attempts per step (0 = disabled after the initial pass)
-# Document fixes are attempted during the initial document pass.
-auto_fix:
-  rebase: 3
-  lint: 3
-  test: 3
-  review: 0
-  document: 3
-  ci: 3
-
 # How many times the CI step may re-run a single check the provider reported as
 # cancelled before that check reaches an approval gate instead of the fix agent.
 # Defaults to 0: a cancelled conclusion does not identify who cancelled, so a
@@ -1399,18 +1357,6 @@ auto_fix:
 # default branch overrides this value.
 ci:
   rerun_transient: 0
-  # Whether EVERY CI repair must re-pass the whole pipeline before it is
-  # published, or only the ones whose continuity with the reviewed head cannot
-  # be proven. Defaults to false: a repair that descends from the reviewed head
-  # is published through the same guarded push path the Push step uses and
-  # CI keeps monitoring, so one repair costs one agent round. A repair that
-  # cannot show that ancestry revalidates from Review anyway - a merge-conflict
-  # repair always does, because rebasing rewrites the head. Set true to restart
-  # validation at Review for every repair - safer, and it pays for another full
-  # pipeline pass in wall clock and tokens every time CI is repaired. A
-  # repository that sets ci.revalidate_repairs on its own default branch
-  # overrides this value.
-  revalidate_repairs: false
 
 # Auto-fix commit subject template. Available variables: {{.Step}}, {{.Summary}}, and {{.Branch}}.
 # {{.Branch}} is the normalized branch name, or the only capture group from
@@ -2325,6 +2271,8 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 		return nil, fmt.Errorf("parse global config: %w", err)
 	}
 	warnRetiredJev(raw.Jev)
+	warnRetiredAutoFix(raw.AutoFix, "global")
+	warnRetiredCIKeys(raw.CI, "global")
 
 	if len(raw.Agent) > 0 {
 		cfg.Agents = copyAgents(raw.Agent)
@@ -2357,6 +2305,11 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	}
 	if err := validateReviewAgents(raw.ReviewAgents); err != nil {
 		return nil, err
+	}
+	// A retired fixer role is dropped here, after its warning, so nothing
+	// downstream (Pi pin validation, agent construction) ever sees it.
+	for _, role := range retiredReviewAgentRoles {
+		delete(raw.ReviewAgents, role)
 	}
 	cfg.ReviewAgents = raw.ReviewAgents
 	if raw.WorktreeRoots != nil {
@@ -2453,9 +2406,6 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 			return nil, err
 		}
 		cfg.RepositoryOverrides = overrides
-	}
-	if raw.AutoFix.CI == nil {
-		raw.AutoFix.CI = raw.AutoFix.Babysit
 	}
 	cfg.AutoFix = raw.AutoFix
 	cfg.CI = raw.CI
@@ -2615,9 +2565,8 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 	if err := validatePRRaw(cfg.PR); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
 	}
-	if cfg.AutoFix.CI == nil {
-		cfg.AutoFix.CI = cfg.AutoFix.Babysit
-	}
+	warnRetiredAutoFix(cfg.AutoFix, "repo")
+	warnRetiredCIKeys(cfg.CI, "repo")
 
 	return cfg, nil
 }
@@ -2811,10 +2760,7 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		// maintainer's resources rather than the contributor's: every rerun is
 		// another provider-side workflow run billed to the repository, so a
 		// pushed branch must not be able to raise its own rerun budget to the
-		// cap. ci.revalidate_repairs is a validation boundary in the same
-		// sense: it decides whether a CI repair commit must re-pass Review
-		// before it is published, so a pushed branch must not be able to turn
-		// the maintainer's revalidation requirement off for its own repairs.
+		// cap.
 		effective.CI = trusted.CI
 		// rebase.strategy is gate-control in the same sense no_ci is. It decides
 		// whether integrating a moved base leaves an auditable merge commit
@@ -3177,30 +3123,14 @@ func applyProvidersOverrides(dst *Providers, src *ProvidersRaw) {
 	}
 }
 
-// autoFixDefaults returns the default auto-fix configuration.
-func autoFixDefaults() AutoFix {
-	return AutoFix{
-		Lint:     3,
-		Test:     3,
-		Review:   0,
-		Document: 3,
-		CI:       3,
-		Rebase:   3,
-	}
-}
-
 // ciDefaults returns the default CI-step settings. Rerunning cancelled checks
 // is off by default: a CANCELLED conclusion does not say who cancelled, so the
 // safe baseline is to escalate rather than risk restarting a job a maintainer
 // or a concurrency rule deliberately stopped. Repositories that know their
 // cancellations are provider-side opt in via ci.rerun_transient.
-// Post-repair revalidation is off for the reason recorded on
-// DefaultCIRevalidateRepairs: it is the pipeline's most expensive single
-// behavior, so it is opted into rather than paid for by default.
 func ciDefaults() CI {
 	return CI{
-		RerunTransient:    DefaultCIRerunTransient,
-		RevalidateRepairs: DefaultCIRevalidateRepairs,
+		RerunTransient: DefaultCIRerunTransient,
 	}
 }
 
@@ -3238,56 +3168,6 @@ func applyCIOverrides(dst *CI, src *CIRaw) {
 	if src.RerunTransient != nil {
 		dst.RerunTransient = min(max(*src.RerunTransient, 0), MaxCIRerunTransient)
 	}
-	// Applied independently of the rerun budget so a config that sets only one
-	// of the two keys does not silently discard the other, and so an explicit
-	// `revalidate_repairs: false` in the later (repository) source overrides an
-	// earlier `true` rather than reading as "unset".
-	if src.RevalidateRepairs != nil {
-		dst.RevalidateRepairs = *src.RevalidateRepairs
-	}
-}
-
-// applyAutoFixOverrides applies non-nil raw values onto resolved defaults.
-func applyAutoFixOverrides(dst *AutoFix, src *AutoFixRaw) {
-	if src.Lint != nil {
-		dst.Lint = *src.Lint
-	}
-	if src.Test != nil {
-		dst.Test = *src.Test
-	}
-	if src.Review != nil {
-		dst.Review = *src.Review
-	}
-	if src.Document != nil {
-		dst.Document = *src.Document
-	}
-	if src.CI != nil {
-		dst.CI = *src.CI
-	}
-	if src.Rebase != nil {
-		dst.Rebase = *src.Rebase
-	}
-}
-
-// AutoFixLimit returns the max auto-fix attempts for a given step.
-// Steps without auto-fix support return 0.
-func (c *Config) AutoFixLimit(step types.StepName) int {
-	switch step {
-	case types.StepLint:
-		return c.AutoFix.Lint
-	case types.StepTest:
-		return c.AutoFix.Test
-	case types.StepReview:
-		return c.AutoFix.Review
-	case types.StepDocument:
-		return c.AutoFix.Document
-	case types.StepCI:
-		return c.AutoFix.CI
-	case types.StepRebase:
-		return c.AutoFix.Rebase
-	default:
-		return 0
-	}
 }
 
 // Merge combines global and per-repo config. Per-repo agent values, including
@@ -3312,10 +3192,6 @@ func MergeForRemote(global *GlobalConfig, repo *RepoConfig, remote string) *Conf
 }
 
 func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride) *Config {
-	af := autoFixDefaults()
-	applyAutoFixOverrides(&af, &global.AutoFix)
-	applyAutoFixOverrides(&af, &repo.AutoFix)
-
 	ci := ciDefaults()
 	// The operator's global value is a machine-wide floor they can always set;
 	// the repo value is trusted-only (EffectiveRepoConfig sourced it from the
@@ -3433,7 +3309,6 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		Gates:          copyGates(repo.Gates),
 		IgnorePatterns: repo.IgnorePatterns,
 		ProtectedPaths: repo.ProtectedPaths,
-		AutoFix:        af,
 		CI:             ci,
 		Rebase:         rebase,
 		Commit:         commit,

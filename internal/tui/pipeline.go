@@ -212,32 +212,28 @@ func appendRightLabel(line, label string, width int) string {
 // renderActionBar renders the approval prompt and action keys as a standalone element.
 // Per DESIGN.md: "Sits below the pipeline box, above findings/diff"
 // showDiff controls whether the 'd' key label says "findings" (to toggle back) or "diff".
-// Selection actions are hidden in diff mode since they don't apply.
-func renderActionBar(steps []ipc.StepResultInfo, showSelectionActions bool, allowFix bool, showDiff bool, selectedCount int, totalCount int, confirmAbort bool, hasDiff bool, approvalReady bool, retryAvailable bool) string {
+func renderActionBar(steps []ipc.StepResultInfo, showDiff bool, confirmAbort bool, hasDiff bool, approvalReady bool, retryAvailable bool, retryGate bool) string {
 	step := awaitingStep(steps)
 	if step == nil {
 		if retryAvailable {
 			promptStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ansiYellow))
-			return promptStyle.Render("Review state unavailable:") + "\n" + renderApprovalActions(false, false, false, 0, 0, confirmAbort, false, false, true)
+			return promptStyle.Render("Review state unavailable:") + "\n" + renderApprovalActions(false, confirmAbort, false, false, true, false)
 		}
 		return ""
 	}
 
 	var b strings.Builder
 	promptStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ansiYellow))
-	prompt := fmt.Sprintf("%s awaiting action:", stepLabel(step.StepName))
-	if step.Status == types.StepStatusFixReview {
-		prompt = fmt.Sprintf("%s - review fix:", stepLabel(step.StepName))
-	}
-	b.WriteString(promptStyle.Render(prompt))
+	b.WriteString(promptStyle.Render(fmt.Sprintf("%s awaiting action:", stepLabel(step.StepName))))
 	b.WriteString("\n")
-	// Hide selection actions in diff mode since toggle/A/N keys don't work there.
-	effectiveSelection := showSelectionActions && !showDiff
-	b.WriteString(renderApprovalActions(effectiveSelection, allowFix, showDiff, selectedCount, totalCount, confirmAbort, hasDiff, approvalReady, retryAvailable))
+	b.WriteString(renderApprovalActions(showDiff, confirmAbort, hasDiff, approvalReady, retryAvailable, retryGate))
 	return b.String()
 }
 
-func renderApprovalActions(showSelectionActions bool, allowFix bool, showDiff bool, selectedCount int, totalCount int, confirmAbort bool, hasDiff bool, approvalReady bool, retryAvailable bool) string {
+// renderApprovalActions lists the keys a parked gate accepts. There is no fix
+// key: the coding agent fixes, commits, and re-attaches. retryGate adds the
+// retry key at the two gates that accept it (pipeline.RetryAllowed).
+func renderApprovalActions(showDiff bool, confirmAbort bool, hasDiff bool, approvalReady bool, retryAvailable bool, retryGate bool) string {
 	boldKey := lipgloss.NewStyle().Bold(true)
 	renderAction := func(key, label string) string {
 		return boldKey.Render(key) + " " + label
@@ -249,7 +245,7 @@ func renderApprovalActions(showSelectionActions bool, allowFix bool, showDiff bo
 		abortLabel = warnStyle.Render("x again to abort")
 	}
 	if !approvalReady {
-		status := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack)).Render("loading fix diff...")
+		status := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack)).Render("loading diff...")
 		if retryAvailable {
 			status = renderAction("r", "retry")
 		}
@@ -257,12 +253,8 @@ func renderApprovalActions(showSelectionActions bool, allowFix bool, showDiff bo
 	}
 
 	primary := []string{renderAction("a", "approve")}
-	if allowFix {
-		fixLabel := "fix"
-		if selectedCount > 0 && selectedCount < totalCount {
-			fixLabel = fmt.Sprintf("fix (%d/%d)", selectedCount, totalCount)
-		}
-		primary = append(primary, renderAction("f", fixLabel))
+	if retryGate {
+		primary = append(primary, renderAction("r", "retry"))
 	}
 	primary = append(primary, renderAction("s", "skip"), renderAction("x", abortLabel))
 	if hasDiff {
@@ -274,12 +266,7 @@ func renderApprovalActions(showSelectionActions bool, allowFix bool, showDiff bo
 	}
 
 	result := " " + strings.Join(primary, "  ")
-
-	if showSelectionActions {
-		dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
-		selection := []string{renderAction("\u2423", "toggle"), renderAction("e", "edit"), renderAction("+", "add"), renderAction("A", "all"), renderAction("N", "none")}
-		result += " " + dimStyle.Render("│") + " " + strings.Join(selection, "  ")
-	} else if showDiff {
+	if showDiff {
 		dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 		nav := []string{renderAction("n", "next"), renderAction("p", "prev")}
 		result += " " + dimStyle.Render("│") + " " + strings.Join(nav, "  ")
@@ -416,7 +403,7 @@ func renderHelpOverlay(width int, run *ipc.RunInfo, hasAwaitingStep bool, showDi
 		content.WriteString("\n")
 		actions := []helpEntry{
 			{"a", "approve"},
-			{"f", "fix"},
+			{"r", "retry (protected-path refusal or leftover Test work only)"},
 			{"s", "skip"},
 			{"x x", "abort (press twice)"},
 		}
@@ -424,15 +411,6 @@ func renderHelpOverlay(width int, run *ipc.RunInfo, hasAwaitingStep bool, showDi
 			actions = append(actions, helpEntry{"d", "diff/findings toggle"})
 		}
 		content.WriteString(section("Actions", actions))
-		if !showDiff {
-			content.WriteString("\n")
-			content.WriteString(section("Selection", []helpEntry{
-				{"\u2423", "toggle current"},
-				{"A", "select all"},
-				{"N", "select none"},
-				{"e", "edit instruction / + add finding / D delete"},
-			}))
-		}
 	}
 	if run != nil {
 		if content.Len() > 0 {
@@ -455,9 +433,9 @@ func renderHelpOverlay(width int, run *ipc.RunInfo, hasAwaitingStep bool, showDi
 		footerEntries = append(footerEntries, helpEntry{"x x", "abort pipeline"})
 	}
 	footerEntries = append(footerEntries, helpEntry{"?", "close help"})
-	yoloDesc := "auto-resolve every finding"
+	yoloDesc := "yolo: pass gates with nothing actionable"
 	if yolo {
-		yoloDesc = "end yolo (auto-resolve)"
+		yoloDesc = "end yolo"
 	}
 	footerEntries = append(footerEntries, helpEntry{"y", yoloDesc})
 	footerEntries = append(footerEntries, helpEntry{"u", "refresh/sync local branch when offered"})

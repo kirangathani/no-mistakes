@@ -2,17 +2,12 @@ package tui
 
 import (
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
-
-	// Route to modal editor first, if one is open. ctrl+c always quits.
-	if m.editorActive() && key != "ctrl+c" {
-		updated, cmd := m.updateEditor(msg)
-		return updated, cmd
-	}
 
 	if m.syncConfirm {
 		switch key {
@@ -185,65 +180,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case " ":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				m.toggleCurrentFinding(step.StepName)
-				m.moveFindingCursor(step.StepName, 1)
-			}
-		}
-		return m, nil
-
-	case "A":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				m.selectAllFindings(step.StepName)
-			}
-		}
-		return m, nil
-
-	case "N":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				m.clearAllFindings(step.StepName)
-			}
-		}
-		return m, nil
-
-	case "e":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				if item, ok := m.findingAtCursor(step.StepName); ok && item.ID != "" {
-					existing := ""
-					if byStep := m.findingInstructions[step.StepName]; byStep != nil {
-						existing = byStep[item.ID]
-					}
-					if item.Source == types.FindingSourceUser {
-						existing = item.UserInstructions
-					}
-					m.editor = newInstructionEditor(step.StepName, item.ID, existing)
-				}
-			}
-		}
-		return m, nil
-	case "+":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				m.editor = newAddFindingEditor(step.StepName)
-			}
-		}
-		return m, nil
-	case "D":
-		if !m.showDiff {
-			if step := awaitingStep(m.steps); step != nil {
-				if item, ok := m.findingAtCursor(step.StepName); ok && item.Source == types.FindingSourceUser {
-					m.removeUserFinding(step.StepName, item.ID)
-					m.moveFindingCursor(step.StepName, 0)
-				}
-			}
-		}
-		return m, nil
-
 	case "u":
 		if m.syncRefreshing || m.branchSync == nil {
 			return m, nil
@@ -269,8 +205,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "a":
 		return m, m.respondCmd(types.ActionApprove)
-	case "f":
-		return m, m.respondCmd(types.ActionFix)
 	case "s":
 		return m, m.respondCmd(types.ActionSkip)
 	case "o":
@@ -279,6 +213,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "r":
+		if step := awaitingStep(m.steps); step != nil && pipeline.RetryAllowed(m.stepFindings[step.StepName]) {
+			return m, m.respondCmd(types.ActionRetry)
+		}
 		if m.reviewRetryAvailable() {
 			return m, m.retryReviewCmd()
 		}

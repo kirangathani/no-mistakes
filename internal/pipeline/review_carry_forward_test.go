@@ -2,8 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +15,12 @@ import (
 // round positively records that it re-checked the finding's file and no longer
 // reports the defect, or until the operator approves, skips, or aborts the
 // gate. See resolveVerifiedFindingsJSON and Executor.executeStep.
+//
+// No round selects findings any more (there is no fix action), so the only
+// selections are the ones an older daemon's fix rounds recorded on a parked
+// gate's rounds. Recovery still reads them (recoveredGate), so the executor
+// tests below seed such a legacy selection and resume the gate with an answer,
+// the one re-entry a review gate still takes.
 
 const reviewCarryTwoFindings = `{"findings":[` +
 	`{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref on the error path","action":"ask-user"},` +
@@ -60,6 +64,63 @@ func seedRecoveredReviewGate(t *testing.T, database *db.DB, run *db.Run, finding
 	return stepResult, recoveredRun
 }
 
+// resumeRecoveredReview resumes a seeded review gate and answers it as soon as
+// the executor is parked on it, returning the channel Resume reports on.
+func resumeRecoveredReview(t *testing.T, exec *Executor, run *db.Run, repo *db.Repo) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Error("recovered executor did not return after cancel")
+		}
+	})
+	go func() {
+		done <- exec.Resume(ctx, run, repo, t.TempDir())
+		close(finished)
+	}()
+	respondWhenParked(t, exec, types.ActionAnswer)
+	return done
+}
+
+// respondWhenParked retries a response until the executor is waiting on the
+// review gate: Respond refuses while nothing is parked yet.
+func respondWhenParked(t *testing.T, exec *Executor, action types.ApprovalAction) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := exec.Respond(types.StepReview, action)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("respond %s to the review gate: %v", action, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waitResumeDone(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("recovered review did not finish")
+	}
+}
+
+// TestExecutor_ReviewCarryForward_RecoverySeedsPendingVerification is the half
+// of the contract that lets a selected finding leave: once a later round
+// positively records that it covered the finding's file and no longer reports
+// the defect, it clears. Without this the carry set could only grow and a
+// verified fix would park forever. The gate is a legacy fix_review row.
 func TestExecutor_ReviewCarryForward_RecoverySeedsPendingVerification(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	findings := `{"findings":[{"id":"review-1","severity":"error","file":"service.go","description":"selected issue","action":"ask-user"}],"summary":"1 finding"}`
@@ -68,192 +129,47 @@ func TestExecutor_ReviewCarryForward_RecoverySeedsPendingVerification(t *testing
 		return &StepOutcome{ReviewedPaths: []string{"service.go"}, ReviewablePaths: []string{"service.go"}}, nil
 	}}
 	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- exec.Resume(ctx, recoveredRun, repo, t.TempDir()) }()
-
-	deadline := time.Now().Add(5 * time.Second)
-	var respondErr error
-	for time.Now().Before(deadline) {
-		if respondErr = exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); respondErr == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if respondErr != nil {
-		t.Fatalf("respond to recovered review: %v", respondErr)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Resume: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatal("recovered review did not complete after positive verification")
-	}
+	waitResumeDone(t, resumeRecoveredReview(t, exec, recoveredRun, repo))
 
 	got, err := database.GetStepResult(stepResult.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got.Status != types.StepStatusCompleted {
+		t.Fatalf("step status = %s, want %s", got.Status, types.StepStatusCompleted)
+	}
 	if got.FindingsJSON != nil {
 		t.Fatalf("verified recovered finding remained outstanding: %s", *got.FindingsJSON)
 	}
+	stats, err := database.StepFindingStats(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.FixedFindings != 1 {
+		t.Errorf("stats reported %d fixed findings, want the one positively verified finding", stats.FixedFindings)
+	}
 }
 
-func TestExecutor_ReviewCarryForward_RecoveryPersistsRemappedSelection(t *testing.T) {
+// TestExecutor_ReviewCarryForward_SilenceKeepsALegacySelectionParked is the
+// other half, and the journey that made the predecessor carry design (PR #704)
+// a work-loss hole: a selected finding, then a round that reports nothing new
+// without positively covering the finding's file. The selected finding must
+// still be outstanding, blocking the gate, with its identity and action intact -
+// the run must park again, never pass.
+func TestExecutor_ReviewCarryForward_SilenceKeepsALegacySelectionParked(t *testing.T) {
 	database, p, run, repo := setupTest(t)
-	findings := `{"findings":[` +
-		`{"id":"user-1","severity":"warning","file":"old.go","description":"old carried issue","action":"ask-user"},` +
-		`{"id":"review-1","severity":"error","file":"service.go","description":"selected issue","action":"ask-user"}],"summary":"2 findings"}`
-	_, recoveredRun := seedRecoveredReviewGate(t, database, run, findings, types.StepStatusAwaitingApproval, "")
+	stepResult, recoveredRun := seedRecoveredReviewGate(t, database, run, reviewCarryTwoFindings, types.StepStatusFixReview, `["review-1"]`)
 	step := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
-		return &StepOutcome{NeedsApproval: true, ReviewedPaths: []string{"service.go", "new.go"}, ReviewablePaths: []string{"service.go", "new.go"}}, nil
+		// The round reports nothing new and offers no coverage record for
+		// service.go: it did not look there, so nothing about the finding is
+		// proven. Silence may never read as resolution.
+		return &StepOutcome{}, nil
 	}}
 	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- exec.Resume(ctx, recoveredRun, repo, t.TempDir()) }()
+	done := resumeRecoveredReview(t, exec, recoveredRun, repo)
 
-	added := []types.Finding{{ID: "user-1", Severity: types.FindingSeverityInfo, File: "new.go", Description: "new user note", Action: types.ActionNoOp}}
-	deadline := time.Now().Add(5 * time.Second)
-	var respondErr error
-	for time.Now().Before(deadline) {
-		if respondErr = exec.RespondWithOverrides(types.StepReview, types.ActionFix, []string{"review-1"}, nil, added, ""); respondErr == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if respondErr != nil {
-		t.Fatalf("respond to recovered review: %v", respondErr)
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	var rounds []*db.StepRound
-	for time.Now().Before(deadline) {
-		steps, err := database.GetStepsByRun(run.ID)
-		if err == nil && len(steps) > 0 {
-			rounds, err = database.GetRoundsByStep(steps[0].ID)
-			if err == nil && len(rounds) >= 2 && steps[0].Status == types.StepStatusFixReview {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if len(rounds) < 2 {
-		t.Fatal("recovered review did not reach its rereview gate")
-	}
-	selected := findingIDsFromSelectionJSON(derefString(rounds[0].SelectedFindingIDs))
-	if !containsString(selected, "review-2") || containsString(selected, "user-1") {
-		t.Fatalf("recovered selection IDs = %v, want remapped review-2 without stale user-1", selected)
-	}
-	if rounds[0].UserFindingsJSON == nil {
-		t.Fatal("expected remapped user findings to be persisted")
-	}
-	persistedUserFindings, err := types.ParseFindingsJSON(*rounds[0].UserFindingsJSON)
-	if err != nil {
-		t.Fatalf("parse persisted user findings: %v", err)
-	}
-	if !containsFindingID(persistedUserFindings.Items, "review-2") || containsFindingID(persistedUserFindings.Items, "user-1") {
-		t.Fatalf("persisted user finding IDs = %v, want remapped review-2 without user-1", findingIDs(persistedUserFindings.Items))
-	}
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Resume: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("recovered review did not finish after approval")
-	}
-}
-
-func derefString(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
-func containsFindingID(items []types.Finding, want string) bool {
-	for _, item := range items {
-		if item.ID == want {
-			return true
-		}
-	}
-	return false
-}
-
-func findingIDs(items []types.Finding) []string {
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		ids = append(ids, item.ID)
-	}
-	return ids
-}
-
-// TestExecutor_ReviewCarryForward_NoOpFixKeepsFindingParked mirrors the journey
-// that made the predecessor carry design (PR #704) a work-loss hole, inverted to
-// prove the hole is closed: the review reports two ask-user findings, the
-// operator selects one, the fixer writes a commit that does not fix it, and the
-// rereview reports nothing new without positively covering the finding's file.
-// The selected finding must still be outstanding, blocking the gate, with its
-// identity and action intact - the run must park again, never pass.
-func TestExecutor_ReviewCarryForward_NoOpFixKeepsFindingParked(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-	initGitRepo(t, workDir)
-
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        reviewCarryTwoFindings,
-					ReviewedPaths:   []string{"service.go", "cache.go"},
-					ReviewablePaths: []string{"service.go", "cache.go"},
-				}, nil
-			}
-			// The fixer writes a commit that does not fix the selected defect.
-			if err := os.WriteFile(filepath.Join(workDir, "unrelated.txt"), []byte("tidy\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			execGit(t, workDir, "add", "unrelated.txt")
-			execGit(t, workDir, "commit", "-m", "tidy unrelated code")
-			// The rereview reports nothing new and offers no coverage record for
-			// service.go: it did not look there, so nothing about the finding is
-			// proven. Silence may never read as resolution.
-			return &StepOutcome{FixSummary: "tidy unrelated code"}, nil
-		},
-	}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-
+	waitForRounds(t, database, stepResult.ID, 2)
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// The gate re-parks instead of the run completing: the rereview that
-	// reported nothing new did not verify the selected finding.
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
 
 	steps, err := database.GetStepsByRun(run.ID)
 	if err != nil {
@@ -273,7 +189,7 @@ func TestExecutor_ReviewCarryForward_NoOpFixKeepsFindingParked(t *testing.T) {
 		}
 	}
 	if selected == nil {
-		t.Fatalf("selected finding review-1 is not outstanding after a no-op fix: %s", *steps[0].FindingsJSON)
+		t.Fatalf("selected finding review-1 is not outstanding after a silent round: %s", *steps[0].FindingsJSON)
 	}
 	if selected.Action != types.ActionAskUser {
 		t.Errorf("selected finding action = %q, want %q", selected.Action, types.ActionAskUser)
@@ -305,273 +221,65 @@ func TestExecutor_ReviewCarryForward_NoOpFixKeepsFindingParked(t *testing.T) {
 
 	// Approving is the explicit operator action that clears what silence may
 	// not: the operator may still ship past the finding deliberately.
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	waitExecutorDone(t, done)
+	respondWhenParked(t, exec, types.ActionApprove)
+	waitResumeDone(t, done)
 }
 
-// TestExecutor_ReviewCarryForward_PositiveCoverageClearsFinding is the other
-// half of the same contract: a selected finding does leave the outstanding set
-// once the rereview positively records that it covered the finding's file and
-// no longer reports the defect. Without this the carry set could only grow and
-// a verified fix would park forever.
-func TestExecutor_ReviewCarryForward_UserAddedFindingStaysOutstanding(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	calls := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(*StepContext) (*StepOutcome, error) {
-			calls++
-			if calls == 1 {
-				return &StepOutcome{
-					NeedsApproval: true,
-					Findings:      `{"findings":[{"id":"review-1","severity":"error","file":"service.go","description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`,
-				}, nil
-			}
-			return &StepOutcome{}, nil
-		},
-	}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	added := []types.Finding{{Severity: types.FindingSeverityWarning, File: "logger.go", Description: "audit logger setup", Action: types.ActionAskUser}}
-	if err := exec.RespondWithOverrides(types.StepReview, types.ActionFix, []string{"review-1"}, nil, added, ""); err != nil {
-		t.Fatalf("fix with added finding: %v", err)
-	}
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse outstanding findings: %v", err)
-	}
-	found := false
-	for _, item := range parsed.Items {
-		if item.ID == "user-1" && item.Description == "audit logger setup" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("user-added finding was dropped from outstanding carry: %s", *steps[0].FindingsJSON)
-	}
-
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	waitExecutorDone(t, done)
-}
-
-func TestExecutor_ReviewCarryForward_RemintsUserAddedCollisionForPendingVerification(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(*StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval: true,
-					Findings: `{"findings":[` +
-						`{"id":"user-1","severity":"warning","file":"old.go","description":"old carried issue","action":"ask-user"},` +
-						`{"id":"review-1","severity":"error","file":"service.go","description":"selected issue","action":"ask-user"}],"summary":"2 findings"}`,
-				}, nil
-			}
-			return &StepOutcome{
-				NeedsApproval:   true,
-				ReviewedPaths:   []string{"service.go", "new.go"},
-				ReviewablePaths: []string{"service.go", "new.go"},
-			}, nil
-		},
-	}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	added := []types.Finding{{
-		ID:          "user-1",
-		Severity:    types.FindingSeverityInfo,
-		File:        "new.go",
-		Description: "new user note",
-		Action:      types.ActionNoOp,
-	}}
-	if err := exec.RespondWithOverrides(types.StepReview, types.ActionFix, []string{"review-1"}, nil, added, ""); err != nil {
-		t.Fatalf("fix with colliding user finding: %v", err)
-	}
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("expected the unselected carried finding to remain outstanding")
-	}
-	parsed, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse outstanding findings: %v", err)
-	}
-	for _, item := range parsed.Items {
-		if item.Description == "new user note" {
-			t.Fatalf("reminted user finding was not tracked for verification: %s", *steps[0].FindingsJSON)
-		}
-	}
-
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	waitExecutorDone(t, done)
-}
-
+// TestExecutor_ReviewCarryForward_PendingSelectionsSurviveLaterRounds pins that
+// a selection a round did not verify stays pending for the next one: a round
+// that covers another file leaves it outstanding, and a later round that covers
+// its file clears it while a still-reported neighbour stays.
 func TestExecutor_ReviewCarryForward_PendingSelectionsSurviveLaterRounds(t *testing.T) {
 	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
+	findings := `{"findings":[` +
+		`{"id":"review-1","severity":"error","file":"service.go","description":"nil deref","action":"ask-user"},` +
+		`{"id":"review-2","severity":"warning","file":"cache.go","description":"unbounded cache","action":"ask-user"}],"summary":"2 findings"}`
+	stepResult, recoveredRun := seedRecoveredReviewGate(t, database, run, findings, types.StepStatusFixReview, `["review-1"]`)
 
 	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(*StepContext) (*StepOutcome, error) {
-			round++
-			switch round {
-			case 1:
-				return &StepOutcome{
-					NeedsApproval: true,
-					Findings: `{"findings":[` +
-						`{"id":"review-1","severity":"error","file":"service.go","description":"nil deref","action":"ask-user"},` +
-						`{"id":"review-2","severity":"warning","file":"cache.go","description":"unbounded cache","action":"ask-user"}],"summary":"2 findings"}`,
-				}, nil
-			case 2:
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        `{"findings":[{"id":"review-2","severity":"warning","file":"cache.go","description":"unbounded cache","action":"ask-user"}],"summary":"1 finding"}`,
-					ReviewedPaths:   []string{"cache.go"},
-					ReviewablePaths: []string{"service.go", "cache.go"},
-				}, nil
-			default:
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        `{"findings":[{"id":"review-2","severity":"warning","file":"cache.go","description":"unbounded cache","action":"ask-user"}],"summary":"1 finding"}`,
-					ReviewedPaths:   []string{"service.go"},
-					ReviewablePaths: []string{"service.go", "cache.go"},
-				}, nil
-			}
-		},
-	}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	waitForRounds := func(want int) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			steps, err := database.GetStepsByRun(run.ID)
-			if err == nil && len(steps) > 0 {
-				rounds, roundsErr := database.GetRoundsByStep(steps[0].ID)
-				if roundsErr == nil && len(rounds) >= want && steps[0].Status == types.StepStatusFixReview {
-					return
-				}
-			}
-			time.Sleep(25 * time.Millisecond)
+	step := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
+		round++
+		reviewed := []string{"cache.go"}
+		if round > 1 {
+			reviewed = []string{"service.go"}
 		}
-		t.Fatalf("review did not reach round %d", want)
-	}
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
-		t.Fatal(err)
-	}
-	waitForRounds(2)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-2"}); err != nil {
-		t.Fatal(err)
-	}
-	waitForRounds(3)
+		return &StepOutcome{
+			NeedsApproval:   true,
+			Findings:        `{"findings":[{"id":"review-2","severity":"warning","file":"cache.go","description":"unbounded cache","action":"ask-user"}],"summary":"1 finding"}`,
+			ReviewedPaths:   reviewed,
+			ReviewablePaths: []string{"service.go", "cache.go"},
+		}, nil
+	}}
+	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
+	done := resumeRecoveredReview(t, exec, recoveredRun, repo)
 
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
+	outstandingAfter := func(rounds int) map[string]bool {
+		t.Helper()
+		got := waitForRounds(t, database, stepResult.ID, rounds)
+		return outstandingIDs(t, derefFindings(t, got[len(got)-1]))
 	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("finding B did not remain outstanding")
+	if ids := outstandingAfter(2); !ids["review-1"] || !ids["review-2"] {
+		t.Fatalf("a round that covered only cache.go changed the outstanding set to %v", ids)
 	}
-	parsed, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse outstanding findings: %v", err)
+	respondWhenParked(t, exec, types.ActionAnswer)
+	ids := outstandingAfter(3)
+	if ids["review-1"] {
+		t.Fatalf("finding A remained outstanding after a later positive verification: %v", ids)
 	}
-	var hasA, hasB bool
-	for _, item := range parsed.Items {
-		hasA = hasA || item.ID == "review-1"
-		hasB = hasB || item.ID == "review-2"
-	}
-	if hasA {
-		t.Fatalf("finding A remained outstanding after a later positive verification: %s", *steps[0].FindingsJSON)
-	}
-	if !hasB {
-		t.Fatalf("finding B was not preserved while A was verified: %s", *steps[0].FindingsJSON)
+	if !ids["review-2"] {
+		t.Fatalf("finding B was not preserved while A was verified: %v", ids)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	waitExecutorDone(t, done)
+	respondWhenParked(t, exec, types.ActionApprove)
+	waitResumeDone(t, done)
 }
 
-func TestExecutor_ReviewCarryForward_PositiveCoverageClearsFinding(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        `{"findings":[{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`,
-					ReviewedPaths:   []string{"service.go"},
-					ReviewablePaths: []string{"service.go"},
-				}, nil
-			}
-			return &StepOutcome{ReviewedPaths: []string{"service.go"}, ReviewablePaths: []string{"service.go"}}, nil
-		},
+func derefFindings(t *testing.T, round *db.StepRound) string {
+	t.Helper()
+	if round.FindingsJSON == nil {
+		t.Fatalf("round %d persisted no findings", round.Round)
 	}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
-		t.Fatal(err)
-	}
-	waitExecutorDone(t, done)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if steps[0].Status != types.StepStatusCompleted {
-		t.Fatalf("step status = %s, want %s", steps[0].Status, types.StepStatusCompleted)
-	}
-	if steps[0].FindingsJSON != nil {
-		t.Fatalf("verified finding still stored as outstanding: %s", *steps[0].FindingsJSON)
-	}
-	stats, err := database.StepFindingStats(steps[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.FixedFindings != 1 {
-		t.Errorf("stats reported %d fixed findings, want the one positively verified finding", stats.FixedFindings)
-	}
+	return *round.FindingsJSON
 }
 
 // TestExecutor_ReviewCarryForward_AnOpenQuestionDoesNotBlockVerification pins
@@ -582,60 +290,33 @@ func TestExecutor_ReviewCarryForward_PositiveCoverageClearsFinding(t *testing.T)
 // EVERY selected finding for as long as any question stayed open.
 func TestExecutor_ReviewCarryForward_AnOpenQuestionDoesNotBlockVerification(t *testing.T) {
 	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        `{"findings":[{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`,
-					ReviewedPaths:   []string{"service.go"},
-					ReviewablePaths: []string{"service.go"},
-				}, nil
-			}
-			// The fix is verified - service.go was reviewed and reports
-			// nothing - while an unanswered question rides along, exactly as
-			// ReviewStep.Execute appends one to its own output.
-			return &StepOutcome{
-				NeedsApproval:   true,
-				Findings:        `{"findings":[{"id":"question-q1","severity":"warning","description":"Review question awaiting an answer: keep the legacy route?","action":"ask-user","category":"review-question"}],"summary":"one open question"}`,
-				ReviewedPaths:   []string{"service.go"},
-				ReviewablePaths: []string{"service.go"},
-			}, nil
-		},
-	}
-
+	findings := `{"findings":[{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`
+	stepResult, recoveredRun := seedRecoveredReviewGate(t, database, run, findings, types.StepStatusFixReview, `["review-1"]`)
+	step := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
+		// The fix is verified - service.go was reviewed and reports nothing -
+		// while an unanswered question rides along, exactly as
+		// ReviewStep.Execute appends one to its own output.
+		return &StepOutcome{
+			NeedsApproval:   true,
+			Findings:        `{"findings":[{"id":"question-q1","severity":"warning","description":"Review question awaiting an answer: keep the legacy route?","action":"ask-user","category":"review-question"}],"summary":"one open question"}`,
+			ReviewedPaths:   []string{"service.go"},
+			ReviewablePaths: []string{"service.go"},
+		}, nil
+	}}
 	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
+	done := resumeRecoveredReview(t, exec, recoveredRun, repo)
 
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
-		t.Fatal(err)
+	rounds := waitForRounds(t, database, stepResult.ID, 2)
+	gate := derefFindings(t, rounds[len(rounds)-1])
+	if strings.Contains(gate, `"review-1"`) {
+		t.Fatalf("the verified finding stayed outstanding because a question was open: %s", gate)
 	}
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("the gate carries no findings at all, so the open question was lost")
-	}
-	if strings.Contains(*steps[0].FindingsJSON, `"review-1"`) {
-		t.Fatalf("the verified finding stayed outstanding because a question was open: %s", *steps[0].FindingsJSON)
-	}
-	if !strings.Contains(*steps[0].FindingsJSON, "question-q1") {
-		t.Fatalf("the open question is missing from the gate: %s", *steps[0].FindingsJSON)
+	if !strings.Contains(gate, "question-q1") {
+		t.Fatalf("the open question is missing from the gate: %s", gate)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitExecutorDone(t, done)
+	respondWhenParked(t, exec, types.ActionApprove)
+	waitResumeDone(t, done)
 }
 
 // TestExecutor_ReviewCarryForward_AnUnreadableHistoryDoesNotBlockVerification
@@ -648,57 +329,30 @@ func TestExecutor_ReviewCarryForward_AnOpenQuestionDoesNotBlockVerification(t *t
 // so the category-keyed drop does not reach it.
 func TestExecutor_ReviewCarryForward_AnUnreadableHistoryDoesNotBlockVerification(t *testing.T) {
 	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        `{"findings":[{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`,
-					ReviewedPaths:   []string{"service.go"},
-					ReviewablePaths: []string{"service.go"},
-				}, nil
-			}
-			return &StepOutcome{
-				NeedsApproval:   true,
-				Findings:        `{"findings":[{"id":"review-questions-unreadable","severity":"warning","description":"The reviewer's question history could not be read in full. Decide this gate yourself.","action":"ask-user"}],"summary":"unreadable question history"}`,
-				ReviewedPaths:   []string{"service.go"},
-				ReviewablePaths: []string{"service.go"},
-			}, nil
-		},
-	}
-
+	findings := `{"findings":[{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref","action":"ask-user"}],"summary":"1 finding"}`
+	stepResult, recoveredRun := seedRecoveredReviewGate(t, database, run, findings, types.StepStatusFixReview, `["review-1"]`)
+	step := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
+		return &StepOutcome{
+			NeedsApproval:   true,
+			Findings:        `{"findings":[{"id":"review-questions-unreadable","severity":"warning","description":"The reviewer's question history could not be read in full. Decide this gate yourself.","action":"ask-user"}],"summary":"unreadable question history"}`,
+			ReviewedPaths:   []string{"service.go"},
+			ReviewablePaths: []string{"service.go"},
+		}, nil
+	}}
 	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
+	done := resumeRecoveredReview(t, exec, recoveredRun, repo)
 
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
-		t.Fatal(err)
+	rounds := waitForRounds(t, database, stepResult.ID, 2)
+	gate := derefFindings(t, rounds[len(rounds)-1])
+	if strings.Contains(gate, `"review-1"`) {
+		t.Fatalf("the verified finding stayed outstanding because the question history was unreadable: %s", gate)
 	}
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("the gate carries no findings at all, so the marker was lost")
-	}
-	if strings.Contains(*steps[0].FindingsJSON, `"review-1"`) {
-		t.Fatalf("the verified finding stayed outstanding because the question history was unreadable: %s", *steps[0].FindingsJSON)
-	}
-	if !strings.Contains(*steps[0].FindingsJSON, "review-questions-unreadable") {
-		t.Fatalf("the unreadable-history marker is missing from the gate: %s", *steps[0].FindingsJSON)
+	if !strings.Contains(gate, "review-questions-unreadable") {
+		t.Fatalf("the unreadable-history marker is missing from the gate: %s", gate)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitExecutorDone(t, done)
+	respondWhenParked(t, exec, types.ActionApprove)
+	waitResumeDone(t, done)
 }
 
 // TestExecutor_ReviewCarryForward_AnAnswerRoundWithdrawsByName covers the round
@@ -745,7 +399,7 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundWithdrawsByName(t *testing.T) 
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	waitExecutorDone(t, done)
@@ -803,7 +457,7 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundSilenceKeepsAnUnrelatedFinding
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	// Respond returns before the round runs, so the pre-answer snapshot is
@@ -836,7 +490,7 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundSilenceKeepsAnUnrelatedFinding
 		t.Fatalf("the withdrawn finding survived its own retraction: %s", *steps[0].FindingsJSON)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionApprove); err != nil {
 		t.Fatal(err)
 	}
 	waitExecutorDone(t, done)
@@ -954,23 +608,6 @@ func TestResolveVerifiedFindingsJSON_FilelessPendingFinding(t *testing.T) {
 	}
 }
 
-func TestRemapFindingIDsJSON_UsesRemintedAutomaticSelection(t *testing.T) {
-	merged := mergeOutstandingFindingsJSON(reviewCarryTwoFindings, `{"findings":[{"id":"review-1","severity":"error","file":"other.go","description":"new automatic defect","action":"auto-fix"}],"summary":"1 finding"}`, nil)
-	selected := autoFixableFindingsJSON(`{"findings":[{"id":"review-1","severity":"error","file":"other.go","description":"new automatic defect","action":"auto-fix"}],"summary":"1 finding"}`)
-	remapped := remapFindingIDsJSON(merged, selected)
-	parsed, err := types.ParseFindingsJSON(remapped)
-	if err != nil {
-		t.Fatalf("parse remapped findings: %v", err)
-	}
-	if len(parsed.Items) != 1 || parsed.Items[0].ID != "review-3" {
-		t.Fatalf("automatic selection ID = %q, want reminted review-3: %s", parsed.Items[0].ID, remapped)
-	}
-}
-
-// TestMergeOutstandingFindingsJSON_AppendsAndKeepsSelectionIdentity pins the
-// append-only merge: the accumulated set is never reduced, an item keeps its
-// ID (the selector `axi respond --findings <id>` uses), and a colliding new ID
-// is re-minted rather than silently replacing the outstanding item.
 func TestMergeOutstandingFindingsJSON_UsesCurrentReviewedPathsWhenRoundIsEmpty(t *testing.T) {
 	prior := `{"findings":[` +
 		`{"id":"review-1","severity":"error","file":"service.go","description":"old issue","action":"ask-user"},` +
@@ -990,6 +627,10 @@ func TestMergeOutstandingFindingsJSON_UsesCurrentReviewedPathsWhenRoundIsEmpty(t
 	}
 }
 
+// TestMergeOutstandingFindingsJSON_AppendsAndKeepsSelectionIdentity pins the
+// append-only merge: the accumulated set is never reduced, an item keeps its
+// ID (the one a recorded selection names), and a colliding new ID is re-minted
+// rather than silently replacing the outstanding item.
 func TestMergeOutstandingFindingsJSON_AppendsAndKeepsSelectionIdentity(t *testing.T) {
 	merged := mergeOutstandingFindingsJSON(reviewCarryTwoFindings, `{"findings":[{"id":"review-1","severity":"info","file":"other.go","description":"restated as a new item","action":"ask-user"}],"summary":"1 finding"}`, nil)
 	if !strings.Contains(merged, "service.go") || !strings.Contains(merged, "cache.go") {
@@ -1109,20 +750,22 @@ func TestRetainFindingIDsByIdentity_KeepsGenuineSameFindingAcrossRounds(t *testi
 
 func strPtr(v string) *string { return &v }
 
-// TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw pins the retraction
+// TestExecutor_ReviewCarryForward_ARetryRoundCannotWithdraw pins the retraction
 // list to the round type it was written for.
 //
 // withdrawn_findings lives in the findings schema every review turn shares, so
-// a fix-round rereview is offered the field too - and the schema's "answer
-// rounds only" description is guidance to the agent, never enforcement. A fix
-// round that claimed it would clear a selected finding with no coverage record
-// at all: exactly the no-op fix TestExecutor_ReviewCarryForward_NoOpFixKeepsFindingParked
-// exists to catch, taking a different route out of the outstanding set. Only a
-// finalize turn may retract; every other round stays on the coverage rule.
-func TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw(t *testing.T) {
+// any re-entered round is offered the field too - and the schema's "answer
+// rounds only" description is guidance to the agent, never enforcement. A
+// retry round that claimed it would clear an outstanding finding with no
+// coverage record at all. Only a finalize turn may retract; every other round
+// stays on the coverage rule.
+func TestExecutor_ReviewCarryForward_ARetryRoundCannotWithdraw(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	workDir := t.TempDir()
-	initGitRepo(t, workDir)
+
+	// A protected-path refusal is what makes the gate accept retry.
+	refusal := ProtectedPathOutcome(&ProtectedPathError{Path: "package.lock", Rule: "*.lock"}).Findings
+	firstRound := mergeFindingsJSON(reviewCarryTwoFindings, refusal)
 
 	round := 0
 	step := &adaptiveCallStep{
@@ -1132,21 +775,17 @@ func TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw(t *testing.T) {
 			if round == 1 {
 				return &StepOutcome{
 					NeedsApproval:   true,
-					Findings:        reviewCarryTwoFindings,
+					Findings:        firstRound,
 					ReviewedPaths:   []string{"service.go", "cache.go"},
 					ReviewablePaths: []string{"service.go", "cache.go"},
 				}, nil
 			}
-			if err := os.WriteFile(filepath.Join(workDir, "unrelated.txt"), []byte("tidy\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			execGit(t, workDir, "add", "unrelated.txt")
-			execGit(t, workDir, "commit", "-m", "tidy unrelated code")
-			// The rereview never looked at service.go, so it has no coverage
-			// record to clear the selected finding with - and tries to retract
-			// it by name instead.
+			// The retried round never looked at service.go, so it has no
+			// coverage record to clear the finding with - and tries to retract
+			// it by name instead. Its own finding marks that it landed.
 			return &StepOutcome{
-				FixSummary:        "tidy unrelated code",
+				NeedsApproval:     true,
+				Findings:          `{"findings":[{"id":"review-9","severity":"info","file":"cache.go","line":1,"description":"retried round ran","action":"no-op"}],"summary":"retry"}`,
 				WithdrawnFindings: []types.WithdrawnFinding{{ID: "review-1", Reason: "the answer settled it"}},
 			}, nil
 		},
@@ -1156,21 +795,15 @@ func TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw(t *testing.T) {
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"}); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionRetry); err != nil {
 		t.Fatal(err)
 	}
-
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
+	steps := waitForFindings(t, database, run.ID, "retried round ran")
+	if !outstandingIDs(t, *steps[0].FindingsJSON)["review-1"] {
+		t.Fatalf("a retry round withdrew a finding no round verified: %s", *steps[0].FindingsJSON)
 	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("the outstanding set is empty: a fix round's retraction cleared a finding nothing verified")
-	}
-	if !strings.Contains(*steps[0].FindingsJSON, "review-1") {
-		t.Fatalf("a fix round withdrew a selected finding no round verified: %s", *steps[0].FindingsJSON)
+	if got := withdrawnIDs(t, *steps[0].FindingsJSON); len(got) != 0 {
+		t.Fatalf("a refused retraction was recorded as if it had been applied: %v", got)
 	}
 
 	parked, err := database.GetRun(run.ID)
@@ -1178,13 +811,15 @@ func TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw(t *testing.T) {
 		t.Fatal(err)
 	}
 	if parked.Status == types.RunCompleted {
-		t.Fatal("run completed over a finding a fix round retracted without verifying")
+		t.Fatal("run completed over a finding a retry round retracted without verifying")
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
+	respondWhenParked(t, exec, types.ActionAbort)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor did not return after abort")
 	}
-	waitExecutorDone(t, done)
 }
 
 // TestExecutor_ReviewCarryForward_AnAnswerRoundDoesNotCarryItsOwnQuestions
@@ -1201,7 +836,7 @@ func TestExecutor_ReviewCarryForward_AFixRoundCannotWithdraw(t *testing.T) {
 // (keyed on the category and the unreadable-marker ID, never the "question-"
 // prefix) never removes it, it re-parks the gate as an ordinary ask-user
 // warning, HasUnansweredReviewQuestion is false for it so --yes and the TUI's
-// yolo hand the fixer a question row, and the `axi answer` its own description
+// yolo treat it as ordinary work, and the `axi answer` its own description
 // instructs records a duplicate that releases nothing.
 func TestExecutor_ReviewCarryForward_AnAnswerRoundDoesNotCarryItsOwnQuestions(t *testing.T) {
 	database, p, run, repo := setupTest(t)
@@ -1234,7 +869,7 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundDoesNotCarryItsOwnQuestions(t 
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	waitExecutorDone(t, done)
@@ -1261,135 +896,53 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundDoesNotCarryItsOwnQuestions(t 
 }
 
 // TestExecutor_ReviewCarryForward_AnAnswerRoundCannotWithdrawTheOperatorsOwnFinding
-// covers the one finding a retraction may never reach. `respond --action fix
-// --add-finding` stamps the item Source=user with a user-N id, and that id and
-// source both survive into the outstanding set - so an answer round's carried
-// set hands it to the finalize turn like any other row. It is not a claim the
-// reviewer made, it is an instruction the operator gave, so a turn naming it in
-// withdrawn_findings must change nothing: it leaves only on positive coverage
-// or on the operator's own approve, skip or abort, which is the contract
-// docs/.../pipeline-steps.md already states for a selected finding.
+// covers the one finding a retraction may never reach. An older daemon's
+// `respond --action fix --add-finding` stamped the item Source=user with a
+// user-N id, and that id and source both survive into a parked gate's
+// outstanding set - so an answer round's carried set hands it to the finalize
+// turn like any other row. It is not a claim the reviewer made, it is an
+// instruction the operator gave, so a turn naming it in withdrawn_findings must
+// change nothing: it leaves only on positive coverage or on the operator's own
+// approve, skip or abort.
 func TestExecutor_ReviewCarryForward_AnAnswerRoundCannotWithdrawTheOperatorsOwnFinding(t *testing.T) {
 	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-	initGitRepo(t, workDir)
+	findings := `{"findings":[` +
+		`{"id":"review-1","severity":"error","file":"service.go","line":10,"description":"nil deref on the error path","action":"ask-user"},` +
+		`{"id":"user-1","severity":"error","file":"service.go","line":10,"description":"the operator's own instruction: keep the /v1 shim","action":"ask-user","source":"user"}],` +
+		`"summary":"2 findings"}`
+	_, recoveredRun := seedRecoveredReviewGate(t, database, run, findings, types.StepStatusAwaitingApproval, "")
 
-	round := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			round++
-			if round == 1 {
-				return &StepOutcome{
-					NeedsApproval:   true,
-					Findings:        reviewCarryTwoFindings,
-					ReviewedPaths:   []string{"service.go", "cache.go"},
-					ReviewablePaths: []string{"service.go", "cache.go"},
-				}, nil
-			}
-			if round == 2 {
-				// The fix round's rereview offers no coverage record, so
-				// nothing clears the ordinary way and the gate re-parks with
-				// the operator's own finding still outstanding.
-				return &StepOutcome{FixSummary: "no change"}, nil
-			}
-			// The finalize turn tries to retract the operator's instruction.
-			// It reports no coverage either, so the withdrawal is the only
-			// route by which user-1 could leave. The extra finding is how the
-			// test sees this round land: the gate is already parked as
-			// fix_review from the round before, so the status alone would let
-			// it read a pre-answer snapshot and pass vacuously.
-			return &StepOutcome{
-				NeedsApproval: true,
-				Findings:      `{"findings":[{"id":"review-9","severity":"info","file":"service.go","line":1,"description":"finalize turn ran","action":"no-op"}],"summary":"finalize"}`,
-				WithdrawnFindings: []types.WithdrawnFinding{
-					{ID: "user-1", Reason: "the answer says this is intended"},
-				},
-			}, nil
-		},
-	}
-
+	step := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
+		// The finalize turn tries to retract the operator's instruction. It
+		// reports no coverage, so the withdrawal is the only route by which
+		// user-1 could leave. The extra finding is how the test sees this round
+		// land: the seeded gate already reads awaiting_approval.
+		return &StepOutcome{
+			NeedsApproval: true,
+			Findings:      `{"findings":[{"id":"review-9","severity":"info","file":"service.go","line":1,"description":"finalize turn ran","action":"no-op"}],"summary":"finalize"}`,
+			WithdrawnFindings: []types.WithdrawnFinding{
+				{ID: "user-1", Reason: "the answer says this is intended"},
+			},
+		}, nil
+	}}
 	exec := NewExecutor(database, p, nil, nil, []Step{step}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
+	done := resumeRecoveredReview(t, exec, recoveredRun, repo)
 
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.RespondWithOverrides(types.StepReview, types.ActionFix, nil, nil, []types.Finding{{
-		Severity:    types.FindingSeverityError,
-		File:        "service.go",
-		Line:        10,
-		Description: "the operator's own instruction: keep the /v1 shim",
-		Action:      types.ActionAskUser,
-	}}, ""); err != nil {
-		t.Fatal(err)
-	}
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("the gate carries no findings at all")
-	}
-	parsed, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse gate findings: %v", err)
-	}
-	var operatorID string
-	for _, item := range parsed.Items {
-		if item.Source == types.FindingSourceUser {
-			operatorID = item.ID
-		}
-	}
-	if operatorID != "user-1" {
-		t.Fatalf("fixture did not produce the operator-authored user-1 finding: %s", *steps[0].FindingsJSON)
-	}
-
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
-		t.Fatal(err)
-	}
-	// The gate is already fix_review, so the status cannot say the answer round
-	// landed; its own finding is what does.
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		steps, err = database.GetStepsByRun(run.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(steps) > 0 && steps[0].FindingsJSON != nil && strings.Contains(*steps[0].FindingsJSON, "finalize turn ran") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the answer round never landed")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	steps := waitForFindings(t, database, run.ID, "finalize turn ran")
 	// Parsed, not substring-matched: an applied retraction records the id it
 	// removed on the round, so the id is present in the payload either way.
-	after, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse gate findings: %v", err)
-	}
-	var stillOutstanding bool
-	for _, item := range after.Items {
-		if item.ID == "user-1" {
-			stillOutstanding = true
-		}
-	}
-	if !stillOutstanding {
+	if !outstandingIDs(t, *steps[0].FindingsJSON)["user-1"] {
 		t.Fatalf("the reviewer retracted the operator's own finding; it may leave only on coverage or the operator's verdict: %s", *steps[0].FindingsJSON)
 	}
-	for _, w := range after.WithdrawnFindings {
-		if w.ID == "user-1" {
+	for _, id := range withdrawnIDs(t, *steps[0].FindingsJSON) {
+		if id == "user-1" {
 			t.Fatalf("a refused retraction was recorded as if it had been applied: %s", *steps[0].FindingsJSON)
 		}
 	}
 
 	// The same id still clears the ordinary way: the operator's own verdict.
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitExecutorDone(t, done)
+	respondWhenParked(t, exec, types.ActionApprove)
+	waitResumeDone(t, done)
 }
 
 // outstandingIDs is the ids still OUTSTANDING in a persisted findings payload.
@@ -1432,9 +985,9 @@ func withdrawnIDs(t *testing.T, raw string) []string {
 // outstanding set it carries forward BEFORE the stamp, so the record cannot
 // ride along with it.
 //
-// It does not reach the merge-inheritance route: both of its resolutions are
-// answers, and only an operator `--action fix` after a retracting answer round
-// merges from the stamped payload. That route is guarded by the
+// It does not reach the merge-inheritance route, where a round merges from the
+// stamped payload itself (recovery rebuilds the set from it). That route is
+// guarded by the
 // WithdrawnFindings resets in mergeOutstandingFindingsJSON, covered by
 // TestExecutor_ReviewCarryForward_AnEmptyOutstandingSetRecordsNoRetraction and
 // TestExecutor_ReviewCarryForward_ARecoveredRoundInheritsNoRetractionRecord.
@@ -1479,7 +1032,7 @@ func TestExecutor_ReviewCarryForward_ARetractionIsRecordedOnlyOnTheRoundThatMade
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	steps := waitForFindings(t, database, run.ID, "answer round finding")
@@ -1493,9 +1046,7 @@ func TestExecutor_ReviewCarryForward_ARetractionIsRecordedOnlyOnTheRoundThatMade
 	// way in; the round then reports nothing of its own, taking the merge
 	// branch that rebuilds the set from itself. Its row must carry no
 	// retraction: it made none.
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
-		t.Fatal(err)
-	}
+	respondWhenParked(t, exec, types.ActionAnswer)
 	rounds := waitForRounds(t, database, steps[0].ID, 3)
 	last := rounds[len(rounds)-1]
 	if last.FindingsJSON == nil {
@@ -1505,9 +1056,7 @@ func TestExecutor_ReviewCarryForward_ARetractionIsRecordedOnlyOnTheRoundThatMade
 		t.Fatalf("a round that retracted nothing recorded %v; the record belongs to the round that made it: %s", got, *last.FindingsJSON)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
+	respondWhenParked(t, exec, types.ActionApprove)
 	waitExecutorDone(t, done)
 }
 
@@ -1553,7 +1102,7 @@ func TestExecutor_ReviewCarryForward_AnEmptyOutstandingSetRecordsNoRetraction(t 
 	done, _ := startExecutor(t, exec, run, repo, workDir)
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	steps := waitForFindings(t, database, run.ID, "finalize turn finding")
@@ -1561,9 +1110,8 @@ func TestExecutor_ReviewCarryForward_AnEmptyOutstandingSetRecordsNoRetraction(t 
 		t.Fatalf("a retraction the executor never applied was recorded as if it had been: %v (%s)", got, *steps[0].FindingsJSON)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
+	// The findings land before the gate is waiting, so respond once it is.
+	respondWhenParked(t, exec, types.ActionApprove)
 	waitExecutorDone(t, done)
 }
 
@@ -1636,7 +1184,7 @@ func TestExecutor_ReviewCarryForward_ARecoveredRoundInheritsNoRetractionRecord(t
 	deadline := time.Now().Add(5 * time.Second)
 	var respondErr error
 	for time.Now().Before(deadline) {
-		if respondErr = exec.Respond(types.StepReview, types.ActionAnswer, nil); respondErr == nil {
+		if respondErr = exec.Respond(types.StepReview, types.ActionAnswer); respondErr == nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1654,8 +1202,6 @@ func TestExecutor_ReviewCarryForward_ARecoveredRoundInheritsNoRetractionRecord(t
 		t.Fatalf("a recovered round that retracted nothing inherited the record %v: %s", got, *last.FindingsJSON)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatal(err)
-	}
+	respondWhenParked(t, exec, types.ActionApprove)
 	waitExecutorDone(t, done)
 }

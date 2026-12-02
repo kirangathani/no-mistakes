@@ -132,9 +132,9 @@ func newAxiRunCmd() *cobra.Command {
 		Short: "Validate your code changes, blocking until a decision point or the outcome",
 		Long: "Triggers a pipeline run for the current branch and drives it. Without\n" +
 			"--yes it blocks until the first approval gate, CI-ready point, or final outcome and\n" +
-			"prints it. With --yes it auto-resolves eligible gates (fixing actionable\n" +
-			"findings - including ask-user findings, with no escalation - then\n" +
-			"accepting the result) until a decision point or outcome.\n" +
+			"prints it. With --yes it approves gates that hold no actionable findings\n" +
+			"and returns at the first gate with one: fix those yourself, commit, and\n" +
+			"re-attach. No Mistakes has no fixer.\n" +
 			"Protected-path and Test unvalidated-work refusals require an explicit\n" +
 			"response, even with --yes.\n\n" +
 			"--intent is required when starting a new run: pass what the user set out\n" +
@@ -172,7 +172,7 @@ func newAxiRunCmd() *cobra.Command {
 			"agent. The daemon requires a supported native agent binary, the `agent: cursor`\n" +
 			"or `agent: devin` ACP alias, or an explicit `acp:<target>` through `acpx`, and\n" +
 			"fails before the first step when none can run.\n\n" +
-			preserveGateFixCommitsGuidance,
+			preservePipelineCommitsGuidance,
 		Args:          cobra.NoArgs,
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -198,7 +198,7 @@ func newAxiRunCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "auto-resolve eligible gates (fix findings, then accept) until a decision point or outcome; protected-path and Test unvalidated-work refusals require an explicit response")
+	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path and Test unvalidated-work refusals require an explicit response")
 	cmd.Flags().StringVar(&skipValue, "skip", "", "comma-separated pipeline steps to skip")
 	cmd.Flags().StringVar(&intent, "intent", "", "what the user set out to accomplish (not a description of the diff); used instead of inferring from transcripts (required to start a run)")
 	cmd.Flags().StringVar(&launchNonce, "launch-nonce", "", "opaque nonce for a daemon-bound pre-drive launch receipt")
@@ -929,12 +929,10 @@ func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
 // autoApprove is set it resolves each gate and continues; otherwise it returns
 // at the first gate so the caller can surface it for a human/agent decision.
 //
-// Auto-resolution means "agree to fix every finding": a gate with actionable
-// findings is fixed (every finding selected), and the resulting fix_review is
-// accepted; gates with only non-actionable findings are approved. Each step is
-// fixed at most once so a finding the fix cannot clear converges to an approval
-// instead of looping forever. Protected-path and Test unvalidated-work refusals
-// always return their gate for an explicit response, including under --yes.
+// Auto-resolution approves only a gate with no actionable findings; a gate with
+// an actionable finding returns, because the coding agent fixes it, commits,
+// and re-attaches. Protected-path and Test unvalidated-work refusals always
+// return their gate for an explicit response, including under --yes.
 //
 // The CI step monitors an open PR until a human merges or closes it (a live
 // status the TUI shows), so it never reaches a terminal state on its own. An
@@ -949,7 +947,6 @@ func driveRun(ctx context.Context, progress io.Writer, client *ipc.Client, socke
 
 func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc.Client, reconciler *runReconciler, runID string, autoApprove bool) (run *ipc.RunInfo, ciReady bool, err error) {
 	pp := &progressPrinter{w: progress, seen: map[string]string{}}
-	fixedSteps := map[string]bool{}
 	pendingGate := ""
 	for {
 		run, err := reconciler.Next(ctx)
@@ -974,24 +971,17 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 				return run, false, nil
 			}
 			// An open review question is resolved by an answer, so --yes has no
-			// standing consent to give. Without this it had: the question is an
-			// ask-user finding on the ordinary channel, so gateResolution
-			// selected its id like any other and sent --action fix, handing the
-			// FIXER the question text as work. It guessed an answer and edited
-			// code, the rereview re-emitted the still-open question, and the
-			// second gate was approved as already-fixed - pipeline-authored
-			// changes derived from a question no human ever saw. Same carve-out
-			// shape as the protected-path refusal above, and inert when the
-			// review conversation is off, because a review-question finding
-			// cannot exist then.
+			// standing consent to give. Same carve-out shape as the
+			// protected-path refusal above, and inert when the review
+			// conversation is off, because a review-question finding cannot
+			// exist then.
 			if pipeline.HasUnansweredReviewQuestion(gate.FindingsJSON) {
 				fmt.Fprintf(progress, "%s: an open review question needs an explicit answer (no-mistakes axi answer --question <id> --answer \"...\"); --yes leaves this gate awaiting one\n", gate.Name)
 				return run, false, nil
 			}
 			// The reviewer's question history could not be read in full, so
-			// the gate asks a human to decide it: answers are refused, and a
-			// fixer handed "decide this gate yourself" can only edit code and
-			// converge on an approve. Keyed on the finding ID rather than the
+			// the gate asks a human to decide it: answers are refused. Keyed on
+			// the finding ID rather than the
 			// review-question category, which this marker deliberately does not
 			// carry because the answer-first help would be wrong for it.
 			if pipeline.HasUnreadableReviewQuestionHistory(gate.FindingsJSON) {
@@ -1009,11 +999,15 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 				// the same gate twice.
 				continue
 			}
-			action, findingIDs := gateResolution(gate, fixedSteps[gate.Name])
-			if action == types.ActionFix {
-				fixedSteps[gate.Name] = true
+			// Actionable findings are the coding agent's to fix, commit, and
+			// re-attach; there is no fixer to hand them to, and approving them
+			// would publish them unaddressed. --yes approves only a gate with
+			// nothing actionable.
+			if gateHasActionableFindings(gate) {
+				fmt.Fprintf(progress, "%s: actionable findings are yours to fix; fix them, commit, and re-attach (--yes leaves this gate awaiting a response)\n", gate.Name)
+				return run, false, nil
 			}
-			if err := sendRespond(client, runID, types.StepName(gate.Name), action, findingIDs, nil, nil, ""); err != nil {
+			if err := sendRespond(client, runID, types.StepName(gate.Name), types.ActionApprove, ""); err != nil {
 				return nil, false, fmt.Errorf("auto-resolve %s: %w", gate.Name, err)
 			}
 			pendingGate = gateKey
@@ -1041,31 +1035,19 @@ func ciReadyToMerge(rv runView) bool {
 	return false
 }
 
-// gateResolution decides how --yes answers an approval gate. A gate with
-// actionable findings (anything other than purely informational "no-op") is
-// fixed with every finding selected, unless this step was already fixed once -
-// in which case the gate is approved so the run converges instead of looping on
-// a finding the fix cannot clear. Gates with only non-actionable findings, no
-// findings, or actionable findings that carry no IDs (which a fix would resolve
-// to zero selections) are approved.
-func gateResolution(gate stepView, alreadyFixed bool) (types.ApprovalAction, []string) {
-	if alreadyFixed || gate.Status == string(types.StepStatusFixReview) {
-		return types.ActionApprove, nil
+// gateHasActionableFindings reports whether a gate holds anything other than
+// purely informational "no-op" findings. A gate with no findings payload has
+// nothing actionable; an unparseable payload counts as actionable, so --yes
+// never approves what it cannot read.
+func gateHasActionableFindings(gate stepView) bool {
+	if strings.TrimSpace(gate.FindingsJSON) == "" {
+		return false
 	}
 	parsed, err := types.ParseFindingsJSON(gate.FindingsJSON)
-	if err != nil || !types.HasActionableFindings(parsed) {
-		return types.ActionApprove, nil
+	if err != nil {
+		return true
 	}
-	ids := make([]string, 0, len(parsed.Items))
-	for _, f := range parsed.Items {
-		if f.ID != "" {
-			ids = append(ids, f.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return types.ActionApprove, nil
-	}
-	return types.ActionFix, ids
+	return types.HasActionableFindings(parsed)
 }
 
 // waitStepLeavesGate blocks until the named step's status changes away from the
@@ -1099,14 +1081,11 @@ func getRunInfo(ctx context.Context, socketPath, runID string) (*ipc.RunInfo, er
 }
 
 // sendRespond issues an approval action to the daemon for a step.
-func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, findingIDs []string, instructions map[string]string, added []types.Finding, approvalReason string) error {
+func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, approvalReason string) error {
 	params := &ipc.RespondParams{
 		RunID:          runID,
 		Step:           step,
 		Action:         action,
-		FindingIDs:     findingIDs,
-		Instructions:   instructions,
-		AddedFindings:  added,
 		ApprovalReason: approvalReason,
 	}
 	var result ipc.RespondResult
@@ -1209,7 +1188,7 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 		return nil
 	}
 
-	help := []string{preserveGateFixCommitsGuidance}
+	help := []string{preservePipelineCommitsGuidance}
 	if hasBranchSync {
 		help = append(help, branchSyncAgentGuidance)
 	}
@@ -1221,41 +1200,41 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 	return &exitError{code: 1}
 }
 
-// appendFixesField adds a fixes table when the pipeline applied any fixes.
+// appendFixesField adds the pipeline_commits table when the pipeline committed on top of the change.
 func appendFixesField(fields []toon.Field, fixes []fixRow) []toon.Field {
 	if len(fixes) == 0 {
 		return fields
 	}
-	return append(fields, toon.Field{Key: "fixes", Value: fixes})
+	return append(fields, toon.Field{Key: "pipeline_commits", Value: fixes})
 }
 
 // successReportHelp returns the reporting instructions for a successful
 // outcome: always summarize the run for the user, and when the pipeline
-// applied fixes, own the misses and list every fix for the user's review.
+// committed on top of the change, say so and take those commits.
 func successReportHelp(fixes []fixRow) []string {
 	help := []string{"Summarize this pipeline run for the user in a concise, easily readable format: what was validated and what was found."}
 	if len(fixes) > 0 {
-		help = append(help, "The pipeline fixed findings the original change missed (see `fixes`) - acknowledge the misses and list each fix so the user can review them.")
+		help = append(help, "The pipeline committed on top of your change (see `pipeline_commits`); list them for the user and run `no-mistakes axi sync` before any later commit.")
 	}
-	help = append(help, preserveGateFixCommitsGuidance)
+	help = append(help, preservePipelineCommitsGuidance)
 	return help
 }
 
 func newAxiRespondCmd() *cobra.Command {
-	var action, step, findings, instructions, addFinding, reason string
+	var action, step, reason string
 	var autoYes bool
 	var wait time.Duration
 
 	cmd := &cobra.Command{
 		Use:   "respond",
 		Short: "Answer the current approval gate and continue the run",
-		Long: "Sends approve/fix/skip for the step currently awaiting approval, then\n" +
+		Long: "Sends approve/retry/skip for the step currently awaiting approval, then\n" +
 			"blocks until the next gate, CI-ready decision point, or final outcome.\n\n" +
 			"--wait bounds this hold (default 8m) so an agent harness with a 10-minute\n" +
 			"tool cap gets a structured return instead of an unbounded hang. Elapsed wait\n" +
 			"is not a failed run: inspect with axi status and reattach. A slow live daemon\n" +
 			"is retried after a health probe rather than reported as I/O failure.\n\n" +
-			preserveGateFixCommitsGuidance,
+			preservePipelineCommitsGuidance,
 		Args:          cobra.NoArgs,
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -1265,38 +1244,29 @@ func newAxiRespondCmd() *cobra.Command {
 				"auto_yes": autoYes,
 			}, func() error {
 				return runAxiRespond(cmd, respondArgs{
-					action:       action,
-					step:         step,
-					findings:     findings,
-					instructions: instructions,
-					addFinding:   addFinding,
-					reason:       reason,
-					autoYes:      autoYes,
-					wait:         wait,
+					action:  action,
+					step:    step,
+					reason:  reason,
+					autoYes: autoYes,
+					wait:    wait,
 				})
 			})
 		},
 	}
-	cmd.Flags().StringVar(&action, "action", "", "approve | fix | skip (required)")
+	cmd.Flags().StringVar(&action, "action", "", "approve | retry | skip (required); retry applies only to a protected-path refusal or leftover Test work")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
-	cmd.Flags().StringVar(&findings, "findings", "", "comma-separated finding IDs to fix (with --action fix)")
-	cmd.Flags().StringVar(&instructions, "instructions", "", "guidance applied to the selected findings (with --action fix)")
 	cmd.Flags().StringVar(&reason, "reason", "", "exception reason preserved with Test approval (with --action approve)")
-	cmd.Flags().StringVar(&addFinding, "add-finding", "", "JSON finding object to add and fix (with --action fix)")
-	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "auto-resolve subsequent eligible gates until a decision point or outcome; protected-path and Test unvalidated-work refusals require an explicit response")
+	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve subsequent gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path and Test unvalidated-work refusals require an explicit response")
 	bindAxiWaitFlag(cmd, &wait)
 	return cmd
 }
 
 type respondArgs struct {
-	action       string
-	step         string
-	findings     string
-	instructions string
-	addFinding   string
-	reason       string
-	autoYes      bool
-	wait         time.Duration
+	action  string
+	step    string
+	reason  string
+	autoYes bool
+	wait    time.Duration
 }
 
 func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
@@ -1312,13 +1282,16 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 
 	act := types.ApprovalAction(strings.TrimSpace(ra.action))
 	switch act {
-	case types.ActionApprove, types.ActionFix, types.ActionSkip:
+	case types.ActionApprove, types.ActionRetry, types.ActionSkip:
+	case "fix":
+		return emitError(cmd, 2, types.FixActionRemoved,
+			"Fix the findings in your own worktree, commit, then run `no-mistakes axi run --intent \"...\"`")
 	case "":
 		return emitError(cmd, 2, "--action is required",
-			"Run `no-mistakes axi respond --action approve|fix|skip`")
+			"Run `no-mistakes axi respond --action approve|retry|skip`")
 	default:
 		return emitError(cmd, 2, fmt.Sprintf("unknown action %q", ra.action),
-			"Valid actions: approve, fix, skip")
+			"Valid actions: approve, retry, skip")
 	}
 
 	env, err := openAxiDaemonEnv()
@@ -1335,7 +1308,7 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 	source := &ipcRunStateSource{socketPath: env.p.Socket()}
 	if err := source.callWithSlowReplyRetry(driveCtx, ipc.MethodGetActiveRun, activeRunLookupParams(env.repo.ID, branch), &active); err != nil {
 		if isAxiWaitElapsed(ctx, driveCtx, err) {
-			return emitAxiWaitElapsed(cmd, ra.wait, "no-mistakes axi respond --action approve|fix|skip")
+			return emitAxiWaitElapsed(cmd, ra.wait, "no-mistakes axi respond --action approve|retry|skip")
 		}
 		return emitError(cmd, 1, fmt.Sprintf("get active run: %v", err))
 	}
@@ -1348,7 +1321,7 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 	run, err := getRunInfo(driveCtx, env.p.Socket(), runID)
 	if err != nil {
 		if isAxiWaitElapsed(ctx, driveCtx, err) {
-			return emitAxiWaitElapsed(cmd, ra.wait, "no-mistakes axi respond --action approve|fix|skip")
+			return emitAxiWaitElapsed(cmd, ra.wait, "no-mistakes axi respond --action approve|retry|skip")
 		}
 		return emitError(cmd, 1, fmt.Sprintf("load run: %v", err))
 	}
@@ -1371,32 +1344,7 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 		return emitError(cmd, 2, "--reason applies only to --action approve on the Test step")
 	}
 
-	findingIDs := splitCSV(ra.findings)
-	var instructions map[string]string
-	var added []types.Finding
-
-	if act == types.ActionFix {
-		if len(findingIDs) == 0 && ra.addFinding == "" {
-			return emitError(cmd, 2, "--action fix requires --findings <id,...> or --add-finding <json>",
-				"Run `no-mistakes axi status` to list finding IDs")
-		}
-		if note := strings.TrimSpace(ra.instructions); note != "" && len(findingIDs) > 0 {
-			instructions = make(map[string]string, len(findingIDs))
-			for _, id := range findingIDs {
-				instructions[id] = note
-			}
-		}
-		if ra.addFinding != "" {
-			f, err := parseAddFinding(ra.addFinding)
-			if err != nil {
-				return emitError(cmd, 2, fmt.Sprintf("invalid --add-finding: %v", err),
-					`Expected a JSON object, e.g. {"description":"...","action":"auto-fix"}`)
-			}
-			added = append(added, f)
-		}
-	}
-
-	if err := sendRespond(env.client, runID, stepName, act, findingIDs, instructions, added, ra.reason); err != nil {
+	if err := sendRespond(env.client, runID, stepName, act, ra.reason); err != nil {
 		return emitError(cmd, 1, fmt.Sprintf("respond to %s: %v", stepName, err))
 	}
 
@@ -1440,11 +1388,9 @@ func newAxiAbortCmd() *cobra.Command {
 			"current branch. Pass --run <id> to cancel a specific run by its id from\n" +
 			"anywhere - including outside its worktree - so an orphaned CI monitor\n" +
 			"(e.g. after a worktree was torn down) can be reaped deterministically.\n\n" +
-			"While a run is active, do NOT abort (or rerun) to go fix a finding\n" +
-			"yourself - that discards the pipeline's in-flight work and forces a full\n" +
-			"re-validation. abort and rerun are for between runs (after a failed or\n" +
-			"cancelled outcome), never to circumvent a gate.\n\n" +
-			preserveGateFixCommitsGuidance,
+			"To address a gate's findings you do not need to abort: fix them, commit,\n" +
+			"and re-attach with axi run, which supersedes the parked run.\n\n" +
+			preservePipelineCommitsGuidance,
 		Args:          cobra.NoArgs,
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -1779,19 +1725,4 @@ func resolveDaemonDownAbortTruth(cmd *cobra.Command, p *paths.Paths, runID strin
 func isExactRunNotFound(err error, runID string) bool {
 	var rpcErr *ipc.RPCError
 	return errors.As(err, &rpcErr) && rpcErr.Message == "run not found: "+runID
-}
-
-func splitCSV(s string) []string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

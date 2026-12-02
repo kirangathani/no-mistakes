@@ -301,30 +301,6 @@ func TestIntentReconcile_AnAgentThatEditsTheWorktreeFailsTheStep(t *testing.T) {
 	}
 }
 
-func TestIntentReconcile_FixRoundUpdatesTheRecordAndCommits(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation)
-	before := f.sctx.Run.HeadSHA
-	f.agent.runFn = func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		if !strings.Contains(opts.Prompt, "docs/plan.md") {
-			t.Errorf("fix prompt lacks the selected record")
-		}
-		_ = os.WriteFile(filepath.Join(opts.CWD, "docs", "plan.md"), []byte("Marking: web ELN and CLI.\n"), 0o644)
-		return &agent.Result{Output: json.RawMessage(`{"summary":"record the CLI marking door"}`)}, nil
-	}
-	f.sctx.Fixing = true
-	f.sctx.PreviousFindings = `{"findings":[{"id":"decision-record-1","severity":"warning","file":"docs/plan.md","description":"Decision record docs/plan.md does not reflect this decision","action":"auto-fix"}],"summary":"s"}`
-	outcome, err := (&IntentStep{}).Execute(f.sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.FixSummary != changesAppliedSummary || f.sctx.Run.HeadSHA == before {
-		t.Fatalf("outcome = %+v, head %s -> %s", outcome, before, f.sctx.Run.HeadSHA)
-	}
-	if got := gitStatusPorcelain(t, f.sctx.WorkDir); got != "" {
-		t.Fatalf("fix left the worktree dirty: %q", got)
-	}
-}
-
 func TestIntentReconcile_PRSectionShowsTheChangesWithTheirCitations(t *testing.T) {
 	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, reconcileGap{Record: "docs/plan.md", Decision: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "CLI command"}}}))
 	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {

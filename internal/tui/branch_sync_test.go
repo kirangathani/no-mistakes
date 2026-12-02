@@ -134,7 +134,7 @@ func TestBranchSyncActionRefreshesEquivalentDivergedBeforeConfirmation(t *testin
 func TestFreshAttachUsesPersistedCIReadyAndCompletedSubscriptionCloseIsNotError(t *testing.T) {
 	ciRun := &ipc.RunInfo{ID: "run-ci", Branch: "feature", Status: types.RunRunning, CIReady: true, Steps: []ipc.StepResultInfo{{RunID: "run-ci", StepName: types.StepCI, Status: types.StepStatusRunning}}}
 	m := NewModel("socket", nil, ciRun)
-	view := stripANSI(renderCIViewWithSelection(ciRun, m.steps, "", nil, 80, 20, 0, nil))
+	view := stripANSI(renderCIViewWithSelection(ciRun, m.steps, "", nil, 80, 20, 0))
 	if !strings.Contains(view, "Checks passed") || strings.Contains(view, "Monitoring CI checks") {
 		t.Fatalf("fresh CI view ignored persisted readiness:\n%s", view)
 	}

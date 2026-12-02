@@ -3,68 +3,22 @@ package steps
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps/internal/stepstest"
 	"github.com/kunchenguid/no-mistakes/internal/scm"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// driveCI executes the CI step the way the executor does: an observation,
-// then one fix round per auto-fix observation while auto_fix.ci allows.
+// driveCI executes the CI step the way the executor does. There is no fix
+// round to drive any more: every settled observation parks.
 func driveCI(t *testing.T, step *CIStep, sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	t.Helper()
-	return stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
-}
-
-// ciGateFindingsJSON is the findings a human's fix selection hands back for
-// the named failing checks.
-func ciGateFindingsJSON(names ...string) string {
-	return stepstest.CIGateFindingsJSON(names...)
-}
-
-// ciTargetsFor builds the fix targets a CI fix round would receive for the
-// named failing checks and an optional merge conflict, the way the executor
-// hands them over as the previous observation's auto-fix findings.
-func ciTargetsFor(names []string, mergeConflict bool) ciFixTargets {
-	findings := Findings{Summary: "CI issues"}
-	for i, name := range names {
-		findings.Items = append(findings.Items, Finding{
-			ID:          "ci-" + itoaTest(i+1),
-			Severity:    types.FindingSeverityError,
-			Action:      types.ActionAutoFix,
-			Category:    types.FindingCategoryCICheck,
-			Check:       name,
-			Description: "CI check failing: " + name,
-		})
-	}
-	if mergeConflict {
-		findings.Items = append(findings.Items, Finding{
-			ID:          "ci-conflict",
-			Severity:    types.FindingSeverityError,
-			Action:      types.ActionAutoFix,
-			Category:    types.FindingCategoryCIMergeConflict,
-			Description: "PR has merge conflicts with the base branch",
-		})
-	}
-	encoded, err := types.MarshalFindingsJSON(findings)
-	if err != nil {
-		panic(err)
-	}
-	targets, err := parseCIFixTargets(encoded)
-	if err != nil {
-		panic(err)
-	}
-	return targets
+	return step.Execute(sctx)
 }
 
 // The classifier reads provider structure only. Every row here is one kind of
@@ -127,16 +81,8 @@ func TestCIObservationFindings_ClassifiesEachIssueByProviderStructure(t *testing
 		}
 	}
 
-	outcome := ciObservationOutcome(findings)
-	if !outcome.NeedsApproval || !outcome.AutoFixable {
-		t.Fatalf("outcome = %+v, want blocking and auto-fixable", outcome)
-	}
-	targets, err := parseCIFixTargets(outcome.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !targets.MergeConflict || strings.Join(targets.checkNames(), ",") != "Greptile Review,ci/external,flaky,test" {
-		t.Fatalf("targets = %+v, want every check named once plus the conflict", targets)
+	if outcome := ciObservationOutcome(findings); !outcome.NeedsApproval {
+		t.Fatalf("outcome = %+v, want a park", outcome)
 	}
 }
 
@@ -157,18 +103,6 @@ func TestCIObservationFindings_PreservesSameNamedCheckIdentityAndClassification(
 	}
 	if findings.Items[1].CheckID != "github-check-run:42" || findings.Items[1].Action != types.ActionAskUser {
 		t.Fatalf("second finding = %+v, want the review-bot identity and ask-user", findings.Items[1])
-	}
-
-	encoded, err := types.MarshalFindingsJSON(findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targets, err := parseCIFixTargets(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(targets.Checks) != 2 || targets.Checks[0].ProviderID != "github-check-run:41" || targets.Checks[1].ProviderID != "github-check-run:42" {
-		t.Fatalf("targets = %+v, want both same-named provider identities", targets.Checks)
 	}
 }
 
@@ -244,64 +178,10 @@ func TestReviewBotFindings_BoundsEntireObservationAcrossRepeatedChecks(t *testin
 	}
 }
 
-func TestCIRepairParkOutcome_PreservesDeferredAskUserFindings(t *testing.T) {
-	t.Parallel()
-	selected := ciTargetsFor([]string{"test"}, false)
-	deferred, err := types.MarshalFindingsJSON(Findings{Items: []Finding{{
-		ID:          "ci-2",
-		Severity:    types.FindingSeverityWarning,
-		Action:      types.ActionAskUser,
-		Category:    types.FindingCategoryCIReviewBot,
-		Check:       "Greptile Review",
-		Description: "Greptile review needs a decision",
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	outcome := ciRepairParkOutcome(selected.Findings, deferred, "nothing to change")
-	parsed, err := types.ParseFindingsJSON(outcome.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(parsed.Items) != 2 || parsed.Items[0].Check != "test" || parsed.Items[1].Check != "Greptile Review" {
-		t.Fatalf("parked findings = %+v, want selected and deferred findings", parsed.Items)
-	}
-	for _, item := range parsed.Items {
-		if item.Action != types.ActionAskUser {
-			t.Fatalf("parked finding = %+v, want ask-user", item)
-		}
-	}
-}
-
-func TestCIRepairParkOutcome_RelabelsEveryFindingAskUser(t *testing.T) {
-	t.Parallel()
-	targets := ciTargetsFor([]string{"test"}, true)
-	outcome := ciRepairParkOutcome(targets.Findings, "", "attestation failure is external to the PR code")
-	if !outcome.NeedsApproval || outcome.AutoFixable {
-		t.Fatalf("outcome = %+v, want a park the auto-fix loop cannot re-enter", outcome)
-	}
-	parsed, err := types.ParseFindingsJSON(outcome.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parsed.Summary != "attestation failure is external to the PR code" || len(parsed.Items) != 2 {
-		t.Fatalf("parked = %+v, want the summary and every selected finding", parsed)
-	}
-	for _, item := range parsed.Items {
-		if item.Action != types.ActionAskUser || item.ID == "" {
-			t.Fatalf("parked item = %+v, want ask-user with its id kept", item)
-		}
-	}
-	if types.HasAskUserFindings(parsed) != true || len(types.AutoFixableFindings(parsed).Items) != 0 {
-		t.Fatal("parked findings must be ask-user only")
-	}
-}
-
 // The first concrete case of the findings model: a red Greptile check is the
 // bot's opinion, not a verdict, so it parks as ask-user findings anchored to
-// each comment and never spends an auto_fix.ci round, even with budget left.
-func TestCIStep_GreptileOnlyRedParksAsAskUserAndSpendsNoAutoFixRound(t *testing.T) {
+// each comment and runs no agent.
+func TestCIStep_GreptileOnlyRedParksAsAskUser(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -315,7 +195,6 @@ func TestCIStep_GreptileOnlyRedParksAsAskUserAndSpendsNoAutoFixRound(t *testing.
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 30 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -328,14 +207,14 @@ func TestCIStep_GreptileOnlyRedParksAsAskUserAndSpendsNoAutoFixRound(t *testing.
 	if err != nil {
 		t.Fatalf("CI step returned error: %v", err)
 	}
-	if outcome == nil || !outcome.NeedsApproval || outcome.AutoFixable {
-		t.Fatalf("outcome = %#v, want a blocking, non-auto-fixable park", outcome)
+	if outcome == nil || !outcome.NeedsApproval {
+		t.Fatalf("outcome = %#v, want a park", outcome)
 	}
 	if len(ag.calls) != 0 {
-		t.Fatalf("agent invocations = %d, want none: a review bot's verdict never spends an auto_fix.ci round", len(ag.calls))
+		t.Fatalf("agent invocations = %d, want none: the CI step never runs an agent", len(ag.calls))
 	}
 	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("head moved to %s without a fix round", got)
+		t.Fatalf("head moved to %s", got)
 	}
 	if step.TransientRerunRecorded("Greptile Review") {
 		t.Fatal("a review bot check must not enter the transient rerun path")
@@ -369,237 +248,147 @@ func TestCIStep_GreptileOnlyRedParksAsAskUserAndSpendsNoAutoFixRound(t *testing.
 	}
 }
 
-// A real job failure next to a red review-bot check: only the job failure is
-// handed to the fix round, and the round still sees the bot's comments as
-// untrusted context, exactly as before.
-func TestCIStep_MixedGreptileAndTestFailureRoutesOnlyTheTestToAutoFix(t *testing.T) {
+// A real job failure next to a red review-bot check: one settled observation
+// parks both, the job failure as an auto-fix error for the coding agent and
+// each bot comment as an ask-user warning, and no agent runs.
+func TestCIStep_MixedGreptileAndTestFailureParksBoth(t *testing.T) {
 	t.Parallel()
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	os.WriteFile(filepath.Join(dir, "init.txt"), []byte("init"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "initial")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("feature"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "feature")
+	dir, baseSHA, headSHA := setupGitRepo(t)
 
 	checksJSON := `[{"name":"test","state":"FAILURE","bucket":"fail","app":"github-actions","link":"https://github.com/test/repo/actions/runs/1/job/2"},{"name":"Greptile Review","state":"FAILURE","bucket":"fail","app":"greptile-apps","link":"https://greptile.com/"}]`
 	env := append(fakeCIGH(t, "OPEN", checksJSON),
 		`FAKE_CLI_REVIEW_COMMENTS=[{"author":"greptile-apps[bot]","path":"feature.txt","line":1,"body":"Missing mirror reports success"}]`)
 
-	var prompts []string
-	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		prompts = append(prompts, opts.Prompt)
-		os.WriteFile(filepath.Join(opts.CWD, "fix.txt"), []byte("fixed"), 0o644)
-		return &agent.Result{Output: json.RawMessage(`{"summary":"repair the failing test","code_change_needed":true}`)}, nil
-	}}
+	ag := &mockAgent{name: "test"}
 	prURL := "https://github.com/test/repo/pull/42"
 	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Config.CITimeout = 30 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
-	sctx.Config.CI.RevalidateRepairs = true
 	sctx.Log = func(string) {}
 
 	step := &CIStep{waitForNextPoll: func(context.Context, time.Duration) error { return nil }}
-	first, err := step.Execute(sctx)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatalf("observation error: %v", err)
 	}
-	parsed, err := types.ParseFindingsJSON(first.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixable := types.AutoFixableFindings(parsed)
-	if len(fixable.Items) != 1 || fixable.Items[0].Check != "test" || len(parsed.Items) != 2 {
-		t.Fatalf("observation = %+v, want the test failure auto-fix and the Greptile comment ask-user", parsed.Items)
-	}
-
-	outcome, err := driveCI(t, step, sctx)
-	assertCIRestartsValidation(t, outcome, err)
-	deferred, err := types.ParseFindingsJSON(outcome.Findings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !types.HasAskUserFindings(deferred) {
-		t.Fatalf("outcome = %+v, want the deferred Greptile decision to block before restart", outcome)
-	}
-	if len(deferred.Items) != 1 || deferred.Items[0].Check != "Greptile Review" || deferred.Items[0].Action != types.ActionAskUser {
-		t.Fatalf("deferred findings = %+v, want only the Greptile ask-user finding", deferred.Items)
-	}
-	if len(prompts) != 1 {
-		t.Fatalf("agent invocations = %d, want exactly one round for the test failure", len(prompts))
-	}
-	if !strings.Contains(prompts[0], "- failing checks: test\n") {
-		t.Fatalf("prompt names %q as failing checks, want only test:\n%s", "failing checks", prompts[0])
-	}
-	if strings.Contains(prompts[0], "Missing mirror reports success") {
-		t.Fatalf("prompt contains the unselected review-bot finding:\n%s", prompts[0])
-	}
-	if !strings.Contains(prompts[0], "Findings to address") || !strings.Contains(prompts[0], `"check":"test"`) {
-		t.Fatalf("prompt lost the selected findings:\n%s", prompts[0])
-	}
-	if outcome.FixSummary != "repair the failing test" {
-		t.Fatalf("FixSummary = %q, want the agent's summary carried on the round", outcome.FixSummary)
-	}
-	if !outcome.RepairPublished {
-		t.Fatal("published repair outcome did not carry durable repair evidence")
-	}
-}
-
-// A published repair keeps every cost guardrail: one agent round, one push,
-// the step reports it is monitoring again, and the next poll that still
-// shows the repaired check waits for the provider instead of re-escalating.
-func TestCIResumedRepairSnapshotsSelectedCheckCompletion(t *testing.T) {
-	t.Parallel()
-
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	completed := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
-	ag := &mockAgent{name: "test", runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"summary":"no code change","code_change_needed":false}`)}, nil
-	}}
-	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.PreviousFindings = `{"findings":[{"id":"ci-1","severity":"error","description":"failed","action":"auto-fix","category":"ci-check","check":"test","check_id":"github-check-run:42"}]}`
-	host := &completionSnapshotHost{checks: []scm.Check{{Name: "test", ProviderID: "github-check-run:42", Bucket: scm.CheckBucketFail, CompletedAt: completed}}}
-	step := &CIStep{}
-
-	outcome, err := step.repairFromFindings(sctx, host, &scm.PR{Number: "42"})
-	if err != nil || outcome == nil || !outcome.NeedsApproval {
-		t.Fatalf("repair outcome = %#v, err = %v", outcome, err)
-	}
-	if host.headSHA != headSHA {
-		t.Fatalf("snapshot PR head = %q, want expected run head %q", host.headSHA, headSHA)
-	}
-	if got := step.observedCompletedAt["id:github-check-run:42"].CompletedAt; !got.Equal(completed) {
-		t.Fatalf("snapshotted completion = %v, want %v", got, completed)
-	}
-}
-
-type completionSnapshotHost struct {
-	scm.Host
-	checks  []scm.Check
-	headSHA string
-}
-
-func (h *completionSnapshotHost) Capabilities() scm.Capabilities { return scm.Capabilities{} }
-func (h *completionSnapshotHost) GetChecks(_ context.Context, pr *scm.PR) ([]scm.Check, error) {
-	h.headSHA = pr.HeadSHA
-	return h.checks, nil
-}
-
-func TestCIStep_PublishedRepairPropagatesMarkRunningFailure(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	markErr := errors.New("persist running status")
-	f.sctx.MarkRunning = func() error { return markErr }
-
-	outcome, err := f.run(t)
-	if outcome != nil || !errors.Is(err, markErr) {
-		t.Fatalf("outcome = %#v err = %v, want MarkRunning failure", outcome, err)
-	}
-}
-
-func TestCIStep_PublishedRepairResumesMonitoringAndWaitsForTheRerun(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	marked := 0
-	f.sctx.MarkRunning = func() error { marked++; return nil }
-
-	outcome, err := f.run(t)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("outcome = %#v err = %v, want the monitor still polling when the poll budget cancels it\nlog:\n%s", outcome, err, f.log())
-	}
-	if marked != 1 {
-		t.Fatalf("MarkRunning calls = %d, want exactly one after the repair was published", marked)
-	}
-	if f.remoteHead(t) == f.headSHA || f.remoteHead(t) != f.localHead(t) {
-		t.Fatalf("repair not published: local=%s remote=%s original=%s", f.localHead(t), f.remoteHead(t), f.headSHA)
-	}
-	if calls := len(f.sctx.Agent.(*mockAgent).calls); calls != 1 {
-		t.Fatalf("agent invocations = %d, want one", calls)
-	}
-	if !strings.Contains(f.log(), "fix already attempted for these issues, waiting for CI re-run") {
-		t.Fatalf("the poll after the push must wait for the provider, log:\n%s", f.log())
-	}
-	if strings.Count(f.log(), "issues detected:") != 1 {
-		t.Fatalf("a stale poll must not be re-escalated as a new observation, log:\n%s", f.log())
-	}
-	if f.sctx.Fixing != true {
-		t.Fatal("the driver must have entered a fix round")
-	}
-}
-
-// A transient check parks as ask-user, and when the human selects it and
-// answers fix, the round is told about that check.
-func TestCIStep_UserFixOfTransientFindingIsHonored(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	checksJSON := `[{"name":"flaky","state":"CANCELLED","bucket":"cancel","app":"github-actions"}]`
-	var prompts []string
-	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		prompts = append(prompts, opts.Prompt)
-		return &agent.Result{Output: json.RawMessage(`{"summary":"nothing to change","code_change_needed":false}`)}, nil
-	}}
-	prURL := "https://github.com/test/repo/pull/42"
-	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Env = fakeCIGH(t, "OPEN", checksJSON)
-	sctx.Run.PRURL = &prURL
-	sctx.Config.CITimeout = 30 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
-	sctx.Log = func(string) {}
-	step := &CIStep{waitForNextPoll: func(context.Context, time.Duration) error { return nil }}
-
-	outcome, err := driveCI(t, step, sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome == nil || !outcome.NeedsApproval || outcome.AutoFixable || len(ag.calls) != 0 {
-		t.Fatalf("outcome = %#v calls = %d, want an ask-user park with no round spent", outcome, len(ag.calls))
+	if outcome == nil || !outcome.NeedsApproval {
+		t.Fatalf("outcome = %#v, want a park", outcome)
 	}
 	parsed, err := types.ParseFindingsJSON(outcome.Findings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Items) != 1 || parsed.Items[0].Category != types.FindingCategoryCITransient || parsed.Items[0].Check != "flaky" {
-		t.Fatalf("findings = %+v, want one ci-transient finding for flaky", parsed.Items)
+	byCheck := map[string]Finding{}
+	for _, item := range parsed.Items {
+		byCheck[item.Check] = item
 	}
-
-	// The human answers fix, selecting the transient finding.
-	sctx.Fixing = true
-	sctx.PreviousFindings = outcome.Findings
-	parked, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
+	if len(parsed.Items) != 2 || byCheck["test"].Action != types.ActionAutoFix || byCheck["Greptile Review"].Action != types.ActionAskUser {
+		t.Fatalf("observation = %+v, want the test failure auto-fix and the Greptile comment ask-user", parsed.Items)
 	}
-	if len(prompts) != 1 || !strings.Contains(prompts[0], "- failing checks: flaky\n") {
-		t.Fatalf("prompts = %d, want the selected transient check named in one fix round: %v", len(prompts), prompts)
-	}
-	if parked == nil || !parked.NeedsApproval || parked.AutoFixable {
-		t.Fatalf("outcome = %#v, want the no-change conclusion parked", parked)
+	if len(ag.calls) != 0 {
+		t.Fatalf("agent invocations = %d, want none", len(ag.calls))
 	}
 }
 
-func itoaTest(v int) string {
-	digits := "0123456789"
-	if v == 0 {
-		return "0"
+// A transient check no rerun will replace parks as one ask-user finding and
+// runs no agent.
+func TestCIStep_UnresolvedTransientCheckParksAsAskUser(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	checksJSON := `[{"name":"flaky","state":"CANCELLED","bucket":"cancel","app":"github-actions"}]`
+	ag := &mockAgent{name: "test"}
+	prURL := "https://github.com/test/repo/pull/42"
+	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Env = fakeCIGH(t, "OPEN", checksJSON)
+	sctx.Run.PRURL = &prURL
+	sctx.Config.CITimeout = 30 * time.Second
+	sctx.Log = func(string) {}
+	step := &CIStep{waitForNextPoll: func(context.Context, time.Duration) error { return nil }}
+
+	outcome, err := driveCI(t, step, sctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var out []byte
-	for v > 0 {
-		out = append([]byte{digits[v%10]}, out...)
-		v /= 10
+	if outcome == nil || !outcome.NeedsApproval || len(ag.calls) != 0 {
+		t.Fatalf("outcome = %#v calls = %d, want an ask-user park with no agent run", outcome, len(ag.calls))
 	}
-	return string(out)
+	parsed, err := types.ParseFindingsJSON(outcome.Findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Items) != 1 || parsed.Items[0].Category != types.FindingCategoryCITransient || parsed.Items[0].Check != "flaky" || parsed.Items[0].Action != types.ActionAskUser {
+		t.Fatalf("findings = %+v, want one ask-user ci-transient finding for flaky", parsed.Items)
+	}
+}
+
+// A settled observation with failing checks parks with one blocking finding
+// per failing check and runs no agent.
+func TestCIStep_FailingChecksParkWithOneFindingPerCheck(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+
+	checksJSON := `[
+		{"name":"build","state":"SUCCESS","bucket":"pass"},
+		{"name":"test","state":"FAILURE","bucket":"fail"},
+		{"name":"lint","state":"ACTION_REQUIRED","bucket":"fail"},
+		{"name":"deploy","state":"NEUTRAL"}
+	]`
+	env := fakeCIGH(t, "OPEN", checksJSON)
+
+	ag := &mockAgent{name: "test"}
+
+	prURL := "https://github.com/test/repo/pull/42"
+	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Env = env
+	sctx.Run.PRURL = &prURL
+	sctx.Config.CITimeout = 3 * time.Second
+
+	var logs []string
+	sctx.Log = func(s string) { logs = append(logs, s) }
+
+	pollCount := 0
+	step := &CIStep{
+		waitForNextPoll: func(ctx context.Context, interval time.Duration) error {
+			pollCount++
+			return nil
+		},
+	}
+	outcome, err := driveCI(t, step, sctx)
+	if err != nil {
+		t.Fatalf("expected approval outcome, got error: %v", err)
+	}
+	if !outcome.NeedsApproval {
+		t.Fatal("expected a blocking observation when CI checks fail")
+	}
+
+	var findings Findings
+	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
+		t.Fatalf("unmarshal findings: %v", err)
+	}
+	if findings.Summary != "2 CI checks failing" {
+		t.Fatalf("findings summary = %q, want %q", findings.Summary, "2 CI checks failing")
+	}
+	if len(findings.Items) != 2 {
+		t.Fatalf("expected 2 failing-check findings, got %d: %+v", len(findings.Items), findings.Items)
+	}
+	for i, want := range []string{"lint", "test"} {
+		item := findings.Items[i]
+		if !strings.HasPrefix(item.Description, "CI check failing: "+want) {
+			t.Fatalf("finding %d = %q, want it to name %q", i, item.Description, want)
+		}
+		if item.Check != want || item.Category != types.FindingCategoryCICheck || item.Action != types.ActionAutoFix || item.Severity != types.FindingSeverityError {
+			t.Fatalf("finding %d = %+v, want an auto-fix ci-check error for %q", i, item, want)
+		}
+	}
+
+	if len(ag.calls) > 0 {
+		t.Errorf("expected no agent calls, got %d", len(ag.calls))
+	}
+	if pollCount != 0 {
+		t.Errorf("expected the settled observation to return before polling again, got %d polls", pollCount)
+	}
+	if len(logs) == 0 || !strings.Contains(strings.Join(logs, "\n"), "issues detected: 2 CI checks failing") {
+		t.Errorf("expected the observation to be logged, got: %v", logs)
+	}
 }

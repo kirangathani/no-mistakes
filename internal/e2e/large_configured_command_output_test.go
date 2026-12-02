@@ -15,16 +15,15 @@ import (
 
 const largeCommandMiddleMarker = "OMITTED_SECRET_MIDDLE_MARKER_7f9c"
 
-func TestLargeConfiguredTestAndLintFailuresRemainUsableThroughAXIFix(t *testing.T) {
+func TestLargeConfiguredTestAndLintFailuresRemainUsableThroughAXI(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		step       types.StepName
 		branch     string
 		commandKey string
-		findingID  string
 	}{
-		{name: "test", step: types.StepTest, branch: "large-test-output", commandKey: "test", findingID: "test-1"},
-		{name: "lint", step: types.StepLint, branch: "large-lint-output", commandKey: "lint", findingID: "lint-1"},
+		{name: "test", step: types.StepTest, branch: "large-test-output", commandKey: "test"},
+		{name: "lint", step: types.StepLint, branch: "large-lint-output", commandKey: "lint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := NewHarness(t, SetupOpts{Agent: "claude"})
@@ -86,16 +85,15 @@ exit 1
 				t.Fatalf("AXI scanner still overflowed:\n%s", status)
 			}
 
-			response, err := h.Run("axi", "respond", "--action", "fix", "--findings", tc.findingID)
+			response, err := h.Run("axi", "respond", "--action", "approve")
 			if err != nil {
-				t.Fatalf("AXI fix response for large %s output failed: %v\n%s", tc.step, err, response)
+				t.Fatalf("AXI approve response for large %s output failed: %v\n%s", tc.step, err, response)
 			}
 			if strings.Contains(response, "argument list too long") || strings.Contains(response, "bufio.Scanner: token too long") {
-				t.Fatalf("large %s fix hit an old size limit:\n%s", tc.step, response)
+				t.Fatalf("large %s response hit an old size limit:\n%s", tc.step, response)
 			}
-			fixed := waitForStepStatus(t, h, tc.branch, tc.step, types.StepStatusFixReview, 60*time.Second)
-			if fixed.Status != types.RunRunning {
-				t.Fatalf("run status after %s fix = %s", tc.step, fixed.Status)
+			if finished := h.WaitForRun(tc.branch, 60*time.Second); finished.Status != types.RunCompleted {
+				t.Fatalf("run status after approving %s = %s (error=%v)", tc.step, finished.Status, deref(finished.Error))
 			}
 
 			logData := readStepLog(t, h, run.ID, string(tc.step))
@@ -106,24 +104,6 @@ exit 1
 			}
 			if len(logData) < 2*1024*1024 {
 				t.Fatalf("full %s log was truncated to %d bytes", tc.step, len(logData))
-			}
-
-			var repairPrompt string
-			for _, invocation := range h.AgentInvocations() {
-				if strings.Contains(invocation.Prompt, "Previous "+tc.name+" findings to address") {
-					repairPrompt = invocation.Prompt
-				}
-			}
-			if repairPrompt == "" {
-				t.Fatalf("no %s repair prompt recorded", tc.step)
-			}
-			for _, want := range []string{"HEAD_MARKER context line", "TAIL_MARKER 最后的错误🙂", fmt.Sprintf("--step %s --full", tc.name)} {
-				if !strings.Contains(repairPrompt, want) {
-					t.Errorf("%s repair prompt missing %q", tc.step, want)
-				}
-			}
-			if strings.Contains(repairPrompt, largeCommandMiddleMarker) {
-				t.Fatalf("%s repair prompt retained omitted middle output", tc.step)
 			}
 		})
 	}

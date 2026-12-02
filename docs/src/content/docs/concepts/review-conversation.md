@@ -6,7 +6,7 @@ description: How the reviewer asks questions while it works, how answers reach i
 The review step used to be a monologue. One agent turn read the diff, returned
 every finding at the end, and any finding it could not decide became an
 `ask-user` finding that parked the run until a human answered it. The human's
-answer then arrived as a gate response - approve, fix, or skip - which is a
+answer then arrived as a gate response - approve or skip - which is a
 verdict on the whole round, not an answer to the question that was asked.
 
 The review conversation is **opt-in and off by default**. A repository asks for
@@ -29,19 +29,12 @@ channel that runs *while* the review runs:
   turn ends and the step parks, so nothing idles and no timeout burns;
 - an answer wakes the *same* reviewer session to finalize, so nothing is
   re-read from scratch;
-- once code changes, a fresh cold reviewer reads the result.
+- once the coding agent changes the code and re-attaches, the new run's
+  reviewer starts cold.
 
 The independence guarantee `internal/pipeline/steps/review.go` documents is
 unchanged: a reviewer session never spans a code change, so a reviewer never
 certifies its own prescription.
-
-The conversation is how the reviewer resolves a question it cannot settle
-itself. What it does with an observation it *can* settle, but whose remedy
-belongs to a later step, is the separate
-[review handoff reports](/no-mistakes/concepts/review-handoff-reports/)
-mechanism: documentation and comment wording, and anything the project's lint
-command or type checker would catch, leave the findings list as notes rather
-than parking the run.
 
 ## The file protocol
 
@@ -102,9 +95,8 @@ and a per-adapter support matrix for a capability the agent already has.
   had been retracted - but it is a new **ask**, not an edit of the answered one.
 
   An `id` is chosen by the reviewer and is only unique by accident - every
-  review turn of a run appends to the same file, and a cold rereview in a fix
-  round is shown only the questions still open, so it can reuse `q1` for a
-  genuinely different question. So each **ask** is settled only by an answer of
+  review turn of a run appends to the same file, and a later turn can reuse
+  `q1` for a genuinely different question. So each **ask** is settled only by an answer of
   its own: an answer carries the `ask_ordinal` it settles (see below), and a
   re-ask re-opens the entry and parks the gate again rather than inheriting an
   answer written before it. An answer with no `ask_ordinal` - which only an
@@ -179,12 +171,11 @@ open in the part of the history that was read, and points at the run's
 silent. It deliberately carries no review-question category: that category is
 what resumes the reviewer once nothing is open, and nothing may resume a
 reviewer off a history it could not read. Both automatic resolvers - `axi
---yes` and the TUI's yolo - instead stand aside on it by finding ID, because a
-fixer handed "decide this gate yourself" can only edit code and converge on an
-approve; a human's own approve, fix or skip stays allowed. For the same
-no-file reason it is also dropped from the review carry-forward's verification
-input, exactly as an open question is: it anchors to no path, so leaving it in
-would refuse to clear every genuinely fixed finding for as long as the
+--yes` and the TUI's yolo - instead stand aside on it by finding ID, so only a
+human decides the gate; a human's own approve or skip stays allowed. For the
+same no-file reason it is also dropped from the review carry-forward's
+verification input, exactly as an open question is: it anchors to no path, so
+leaving it in would refuse to clear any carried finding for as long as the
 append-only history stayed incomplete.
 
 A dropped ANSWER line is deliberately not the same: an answer that scrolled out
@@ -256,11 +247,11 @@ decision is not a question; it is a finding or a pass.
                            findings → gate            back to waiting-on-answers
                                        │
                            ┌───────────┴────────────┐
-                    human approves            findings fixed
-                           │                        │
-                           ▼                        ▼
-                    step completes       code changes → reviewer session
-                                         dropped → next pass is COLD
+                    human approves       coding agent fixes,
+                           │             commits, re-attaches
+                           ▼                        │
+                    step completes                  ▼
+                                         new run → its review is COLD
 ```
 
 `waiting-on-answers` is deliberately the pipeline's existing approval park, not
@@ -321,9 +312,8 @@ not ask for - a push - and it never learns that time passed.
 A live `--input-format stream-json` stdin channel to a held-open subprocess was
 considered and rejected: a park lasts tens of minutes to hours, a daemon restart
 would kill the held process, and the reviewer has no idle window that channel
-could serve that the resume does not. The resume path already exists for the
-fixer and survives a daemon restart, because the session id is persisted in
-`run_agent_sessions`.
+could serve that the resume does not. The resume path survives a daemon
+restart, because the session id is persisted in `run_agent_sessions`.
 
 ## Session lifecycle
 
@@ -331,9 +321,7 @@ fixer and survives a daemon restart, because the session id is persisted in
 | --- | --- | --- |
 | Initial review pass | fresh `reviewer` session, persisted | the finalize turn must be able to resume it |
 | Finalize after answers | resumes `reviewer` | conversational within a round; nothing re-read |
-| Re-review after any code change | cold | independence: a reviewer must not certify its own prescription |
-| In-run fix round (`sctx.Fixing`) | cold, and the `reviewer` session is dropped first | same reason |
-| A restart back to review (a CI repair's `RestartFrom`) | fresh, the stored identity dropped first | it re-enters the step on a new head inside the same run, so the identity in hand reviewed the OLD head |
+| Review in a new run after the coding agent re-attaches | cold | independence: a reviewer must not certify its own prescription |
 
 The table assumes the default [`session_reuse: true`](/no-mistakes/reference/global-config/#session_reuse). With it off no reviewer identity is persisted and the finalize turn runs cold like every other turn; it still receives the answers, because the finalize prompt is the whole review prompt plus them.
 
@@ -343,9 +331,7 @@ run the rule is stated as a single narrow permission rather than a list of
 exclusions: a stored reviewer identity may be resumed by the finalize turn of
 the pass that created it, and by nothing else. Every other entry into the
 review step calls `Forget(SessionRoleReviewer)` first, which deletes the
-persisted row too, so the rule holds across a daemon restart. That covers the
-fix round and the restart-back-to-review above without either needing its own
-special case.
+persisted row too, so the rule holds across a daemon restart.
 
 An answer settles only the question it answers. The finalize prompt says so
 explicitly: an answer of "that is intended" closes the question it names and
@@ -353,24 +339,20 @@ gives the reviewer no licence to soften a finding it did not ask about.
 
 ### The finalize turn re-adjudicates what it carried in
 
-That matters for the outstanding finding set. A review finding stays outstanding
-until a later round positively verifies it under the
-[Review carry-forward rule](/no-mistakes/reference/pipeline-steps/#review),
-and a fix round earns that right for the findings it dispatched to the fixer.
-
-An answer round earns no pending-verification entries of its own, and the set it
-carries in is not given any. The one exception is inherited rather than earned
-here: when the question was asked by a rereview INSIDE a fix round, that fix
-round's dispatched findings already earned their entries and keep them, so the
-finalize turn is still their verification rereview under the ordinary coverage
+That matters for the outstanding finding set. The finalize turn carries in the
+findings the parked review reported, under the
+[Review carry-forward rule](/no-mistakes/reference/pipeline-steps/#review).
+An answer round earns no pending-verification entries, and the set it carries in
+is not given any. The one exception is a finding an older daemon's fix round
+selected: it keeps the pending-verification entry recorded on its round, so the
+finalize turn is still its verification rereview under the ordinary coverage
 rule. For every finding the answer round merely carries, silence keeps it.
 
-A fix CHANGES the code, so a rereview that names the file and no longer reports
-the defect is evidence the change worked. An answer changes nothing but what the
-reviewer knows, so the same silence proves nothing about any particular finding:
-a finalize turn that covered a file used to take every carried finding in it,
+An answer changes nothing but what the reviewer knows, so a rereview that covers
+a file and no longer reports a finding proves nothing about that finding: a
+finalize turn that covered a file used to take every carried finding in it,
 including ones the answers had no bearing on, and the gate could complete having
-silently dropped a defect nobody fixed, selected or approved.
+silently dropped a defect nobody fixed or approved.
 
 So an answer round retracts by NAMING. The carried set rides the prompt, the
 turn walks it item by item with the answers in hand, and each finding either
@@ -388,15 +370,14 @@ The coverage rule itself is untouched for every other round type, and a
 withdrawal is a claim the reviewer has to make in its own words, which is
 reviewable after the fact in a way silence never was. Only a finalize turn may
 retract, and two layers keep it that way: the `withdrawn_findings` property is
-declared only for a finalize turn with the conversation on, so an initial review
-or a fix-round rereview is never offered it at all, and the executor applies a
-retraction list only when the round it came from is a finalize turn. Those
-rounds are held to the coverage rule, and a retraction they claimed would clear
-a selected finding nothing positively verified.
+declared only for a finalize turn with the conversation on, so an initial
+review is never offered it at all, and the executor applies a retraction list
+only when the round it came from is a finalize turn. A retraction any other
+round claimed would clear a finding nothing positively verified.
 
-A retraction also has a floor. An operator-authored finding - one the operator
-added with `respond --action fix --add-finding` - is never retractable, whatever
-the turn names: it is not a claim the reviewer made but an instruction the
+A retraction also has a floor. An operator-authored finding - which only an
+older daemon's `respond --action fix --add-finding` could add - is never
+retractable, whatever the turn names: it is not a claim the reviewer made but an instruction the
 operator gave, so it leaves the outstanding set only on positive coverage or on
 the operator's own approve, skip or abort. The carried-findings prompt marks
 those rows `[operator]` so the turn does not spend a round trying. Every
@@ -445,10 +426,9 @@ Nothing deletes those rows, for the same reason nothing deletes a branch
 decision - an answer a human gave about this branch keeps standing.
 
 The ask ordinal is part of the key, and it is what makes that promise true. A
-question id belongs to the agent and is unique only by accident: a cold rereview
-in a fix round is shown only the still-open questions, so it starts numbering at
-`q1` again for a genuinely different question, and the reader treats that as a
-re-ask rather than a correction. One row per settled ASK therefore keeps both
+question id belongs to the agent and is unique only by accident: a later review
+turn can number a genuinely different question `q1` again, and the reader treats
+that as a re-ask rather than a correction. One row per settled ASK therefore keeps both
 decisions; a correction to the same ask still replaces. Keyed by id alone within
 a run, answering the second `q1` would have overwritten the first's row, and the
 earlier decision would have disappeared from the section below and from the PR
@@ -478,11 +458,11 @@ same line/byte budget as the other decision channels
 
 ## Round history across a supersede
 
-With the coding agent applying the fixes, a worker push supersedes the parked run
-and a new run starts. The superseded run's per-round fix summaries would be lost:
-`stepRoundHistorySection` is scoped to one step result, and
-`uncertifiedRoundHistoryPromptSection` covers only *pipeline-authored* commits a
-previous run left uncertified.
+The coding agent fixes findings itself and re-attaches, so its push supersedes
+the parked run and a new run starts. The superseded run's review rounds would be
+lost: `stepRoundHistorySection` is scoped to one step result, and
+`uncertifiedRoundHistoryPromptSection` covers only *pipeline-authored* commits
+an older daemon's fix round left uncertified.
 
 The initial review of a run therefore also receives the most recent *other*
 run's review rounds on the same branch - the selector is deliberately
@@ -491,21 +471,20 @@ a branch whose previous run completed as well as for a supersede - as a
 **Previous run's review rounds** section. It deliberately carries no fix-round provenance clause, and it does not
 characterise the authorship of those commits in either direction. The
 adversarial framing is only ever *added*, by `fixRoundProvenanceClause`, which
-returns the empty string when neither `sctx.Fixing` nor an uncertified range
-applies - so nothing in the prompt applies that standard by default and this
-section has nothing to correct. Claiming the commits are the author's own would
-be worse than silence: the selector is unfiltered by run status on purpose, so
-the previous run may well have taken a pipeline fix round that completed, which
-certifies its range and leaves `UncertifiedSourceRunID` empty, so the skip in
-`BindPreviousRunReviewRounds` does not fire and the fixer's commits are inside
-this run's own `base..head` scope.
+returns the empty string unless an uncertified range recorded by an older
+daemon applies - so nothing in the prompt applies that standard by default and
+this section has nothing to correct. Claiming the commits are the author's own
+would be worse than silence: the selector is unfiltered by run status on
+purpose, so the previous run may have committed on the branch itself (the
+Document step's edits, or an older daemon's completed fix round), and those
+commits are inside this run's own `base..head` scope.
 
 ## No round cap
 
 There is none, and none may be added. The captain's ruling of 2026-09-15:
 "there is no round cap we have introduced here". The pipeline enforces no limit
-on review fix rounds - neither user-driven nor answer-driven - and there is no
-`review.max_fix_rounds` setting. A worker-side convention about filing
+on answer rounds or on the runs a coding agent starts by re-attaching, and there
+is no `review.max_fix_rounds` setting. A worker-side convention about filing
 follow-ups after a couple of rounds is a convention; it is not a pipeline limit
 and must not become one.
 
@@ -528,5 +507,3 @@ questions so a length bound cannot be what drops it.
 - Test runs after review, document and lint as today.
 - Attestation semantics, the tests-kept gate and the checks-green gate are
   untouched.
-- The in-run fixer path still exists and still works; it is simply no longer
-  the default route for review findings.

@@ -11,8 +11,8 @@ import (
 )
 
 // FirstReviewRound is the only door to the deep first review, so it must be
-// true on exactly one execution: a live run's first review round. A fix round
-// (and therefore every rereview) keeps the single-review contract.
+// true on exactly one execution: a live run's first review round. A re-entry
+// at the review's own gate (an answer round) keeps the single-review contract.
 func TestExecutor_FirstReviewRoundIsOnlyTheLiveFirstRound(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	var mu sync.Mutex
@@ -28,8 +28,7 @@ func TestExecutor_FirstReviewRoundIsOnlyTheLiveFirstRound(t *testing.T) {
 			if round == 1 {
 				return &StepOutcome{
 					NeedsApproval:   true,
-					AutoFixable:     true,
-					Findings:        `{"findings":[{"id":"review-1","severity":"warning","file":"a.go","line":1,"description":"off by one","action":"auto-fix"}],"summary":"1"}`,
+					Findings:        `{"findings":[{"id":"question-q1","severity":"warning","description":"Review question awaiting an answer: intended?","action":"ask-user","category":"review-question"}],"summary":"1"}`,
 					ReviewedPaths:   []string{"a.go"},
 					ReviewablePaths: []string{"a.go"},
 				}, nil
@@ -37,8 +36,12 @@ func TestExecutor_FirstReviewRoundIsOnlyTheLiveFirstRound(t *testing.T) {
 			return &StepOutcome{ReviewedPaths: []string{"a.go"}, ReviewablePaths: []string{"a.go"}}, nil
 		},
 	}
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{Review: 1}}, nil, []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{}, nil, []Step{step}, nil)
 	done, _ := startExecutor(t, exec, run, repo, t.TempDir())
+	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	waitExecutorDone(t, done)
 
 	mu.Lock()
@@ -102,7 +105,7 @@ func TestExecutor_RecoveredRunNeverGetsAFirstReviewRound(t *testing.T) {
 	go func() { done <- exec.Resume(context.Background(), run, repo, t.TempDir()) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := exec.Respond(types.StepRebase, types.ActionApprove, nil); err == nil {
+		if err := exec.Respond(types.StepRebase, types.ActionApprove); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {

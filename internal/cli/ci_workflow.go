@@ -154,7 +154,7 @@ func generateCIWorkflow(dir string, force bool) error {
 	fmt.Printf("  %s  %s\n", sGreen.Render("✓"), "CI workflow generated")
 	fmt.Printf("  %s  %s\n", sDim.Render("    "), workflowPath)
 	if lint == "" {
-		fmt.Printf("  %s  %s\n", sDim.Render("    "), "(test only; lint uses combined document+lint)")
+		fmt.Printf("  %s  %s\n", sDim.Render("    "), "(test only; no lint command configured)")
 	}
 	fmt.Println()
 	fmt.Printf("  %s\n", sDim.Render("Commit and push this file to enable GitHub checks:"))

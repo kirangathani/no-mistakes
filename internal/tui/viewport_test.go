@@ -14,12 +14,8 @@ func TestRenderFindings_ViewportShowsSubset(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	// 10 findings, viewport fits 4 items, cursor at 0 (top).
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
-	out, _ := renderFindingsWithSelection(raw, 80, 0, selected, 4)
+	out, _ := renderFindingsWithSelection(raw, 80, 0, 4)
 	plain := stripANSI(out)
 
 	// Should show first 4 findings (f1 through f4).
@@ -38,12 +34,8 @@ func TestRenderFindings_ViewportShowsSubset(t *testing.T) {
 func TestRenderFindings_ViewportScrollDownIndicator(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, selected, 4)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, 4)
 
 	// Down indicator is returned as scrollFooter (for embedding in box border).
 	if !strings.Contains(scrollFooter, "6 more below") {
@@ -54,13 +46,9 @@ func TestRenderFindings_ViewportScrollDownIndicator(t *testing.T) {
 func TestRenderFindings_ViewportScrollUpIndicator(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor at item 9 (index 9, last item) - up indicator should be in scrollFooter.
-	out, scrollFooter := renderFindingsWithSelection(raw, 80, 9, selected, 4)
+	out, scrollFooter := renderFindingsWithSelection(raw, 80, 9, 4)
 	plain := stripANSI(out)
 
 	// Should show finding 10 (cursor is on it).
@@ -92,7 +80,7 @@ func TestFindingsBoxTitle_MultipleSeverities(t *testing.T) {
 	m.width = 80
 	m.height = 40
 	m.stepFindings[types.StepTest] = findingsJSON
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 
 	view := m.View()
 	plain := stripANSI(view)
@@ -113,7 +101,7 @@ func TestFindingsBoxTitle_NoCursorPosition(t *testing.T) {
 	m.width = 80
 	m.height = 40
 	m.stepFindings[types.StepReview] = findingsJSON
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	// Title should show severity counts, not cursor position.
 	m.findingCursor[types.StepReview] = 2
@@ -137,7 +125,7 @@ func TestModel_View_FindingsViewportApplied(t *testing.T) {
 	m.width = 80
 	m.height = 30 // small terminal height -> should trigger viewport
 	m.stepFindings[types.StepReview] = makeManyFindings(15)
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := m.View()
 	plain := stripANSI(view)
@@ -297,8 +285,8 @@ func TestRenderCIView_LogTailFillsAvailableHeight(t *testing.T) {
 	}
 
 	// With height=20, more logs should show than with height=10.
-	tall := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 20, 0, nil))
-	short := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 10, 0, nil))
+	tall := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 20, 0))
+	short := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 10, 0))
 
 	countLogLines := func(s string) int {
 		n := 0
@@ -330,7 +318,7 @@ func TestRenderCIView_LogTailTinyStillShowsSome(t *testing.T) {
 		"all checks passing",
 	}
 
-	out := stripANSI(renderCIViewWithSelection(run, run.Steps, "", logs, 80, 10, 0, nil))
+	out := stripANSI(renderCIViewWithSelection(run, run.Steps, "", logs, 80, 10, 0))
 
 	if !strings.Contains(out, "all checks passing") {
 		t.Error("expected at least the last log line even in tiny terminal")
@@ -347,7 +335,7 @@ func TestRenderCIView_ZeroHeightOmitsLogTail(t *testing.T) {
 		"all checks passing",
 	}
 
-	out := stripANSI(renderCIViewWithSelection(run, run.Steps, "", logs, 80, 0, 0, nil))
+	out := stripANSI(renderCIViewWithSelection(run, run.Steps, "", logs, 80, 0, 0))
 
 	if !strings.Contains(out, "Monitoring CI checks") {
 		t.Fatalf("expected CI status to remain visible, got:\n%s", out)
@@ -397,8 +385,8 @@ func TestRenderCIView_LogTailScalesWithHeight(t *testing.T) {
 		manyLogs = append(manyLogs, fmt.Sprintf("log-%d", i))
 	}
 
-	tall := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 40, 0, nil))
-	compact := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 15, 0, nil))
+	tall := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 40, 0))
+	compact := stripANSI(renderCIViewWithSelection(run, run.Steps, "", manyLogs, 80, 15, 0))
 
 	countLogLines := func(s string) int {
 		n := 0

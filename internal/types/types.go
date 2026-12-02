@@ -260,11 +260,14 @@ const (
 	StepStatusPending          StepStatus = "pending"
 	StepStatusRunning          StepStatus = "running"
 	StepStatusAwaitingApproval StepStatus = "awaiting_approval"
-	StepStatusFixing           StepStatus = "fixing"
-	StepStatusFixReview        StepStatus = "fix_review"
-	StepStatusCompleted        StepStatus = "completed"
-	StepStatusSkipped          StepStatus = "skipped"
-	StepStatusFailed           StepStatus = "failed"
+	// StepStatusFixing and StepStatusFixReview are legacy: nothing writes them
+	// since the fixer was removed, but rows written by an older daemon still
+	// carry them, so readers keep recognising them.
+	StepStatusFixing    StepStatus = "fixing"
+	StepStatusFixReview StepStatus = "fix_review"
+	StepStatusCompleted StepStatus = "completed"
+	StepStatusSkipped   StepStatus = "skipped"
+	StepStatusFailed    StepStatus = "failed"
 )
 
 // ApprovalAction represents user responses at approval points.
@@ -272,9 +275,12 @@ type ApprovalAction string
 
 const (
 	ActionApprove ApprovalAction = "approve"
-	ActionFix     ApprovalAction = "fix"
-	ActionSkip    ApprovalAction = "skip"
-	ActionAbort   ApprovalAction = "abort"
+	// ActionRetry re-runs the parked step from the top with nothing handed to
+	// an agent. It is accepted only at a protected-path refusal or leftover
+	// Test work (pipeline.RetryAllowed); it never fixes anything.
+	ActionRetry ApprovalAction = "retry"
+	ActionSkip  ApprovalAction = "skip"
+	ActionAbort ApprovalAction = "abort"
 	// ActionAnswer releases a review gate that parked on the reviewer's own
 	// open questions, once every one of them is answered. It is neither a
 	// verdict on the round nor a request to fix anything: the same reviewer
@@ -283,6 +289,12 @@ const (
 	// operator (see docs concepts/review-conversation).
 	ActionAnswer ApprovalAction = "answer"
 )
+
+// FixActionRemoved is the one wording every surface gives for the removed fix
+// action. No Mistakes runs no fixer agent: the coding agent that wrote the
+// change fixes every finding itself, commits, and re-attaches, which starts a
+// new run on the new head.
+const FixActionRemoved = "there is no fix action: fix the findings yourself, commit, and re-attach (no-mistakes axi run), which validates the new head"
 
 // AgentName identifies a supported agent backend. Explicit ACP targets use
 // dynamic acp:<target> values; first-class ACP aliases have constants below.

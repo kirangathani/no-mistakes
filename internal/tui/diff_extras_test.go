@@ -221,8 +221,7 @@ func TestRenderFindings_FocusedDescriptionNotDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"b.go","line":2,"description":"other text"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f1 focused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f1 focused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
@@ -244,8 +243,7 @@ func TestRenderFindings_UnfocusedDescriptionDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"b.go","line":2,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f2 unfocused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f2 unfocused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 	// wrapIndentedText produces "        second issue" (8-char indent + text).
@@ -265,11 +263,10 @@ func TestRenderFindings_FocusChangesDescriptionStyle(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"b.go","line":2,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
 	// Cursor at 0: f1 focused, f2 unfocused (dim).
-	content0, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
+	content0, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 	if !strings.Contains(content0, dimStyle.Render("        second issue")) {
 		t.Error("with cursor=0, second issue description should be dim")
 	}
@@ -278,7 +275,7 @@ func TestRenderFindings_FocusChangesDescriptionStyle(t *testing.T) {
 	}
 
 	// Cursor at 1: f2 focused, f1 unfocused (dim).
-	content1, _ := renderFindingsWithSelection(raw, 80, 1, selected, 0)
+	content1, _ := renderFindingsWithSelection(raw, 80, 1, 0)
 	if !strings.Contains(content1, dimStyle.Render("        first issue")) {
 		t.Error("with cursor=1, first issue description should be dim")
 	}

@@ -1,17 +1,11 @@
 package steps
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
@@ -69,8 +63,11 @@ func TestRebaseStep_ConflictTriesAllTargets(t *testing.T) {
 	if !outcome.NeedsApproval {
 		t.Fatal("expected NeedsApproval for conflict")
 	}
-	if !outcome.AutoFixable {
-		t.Fatal("expected AutoFixable for conflict")
+	if !strings.Contains(outcome.Findings, "resolve the conflict, commit, and re-attach") {
+		t.Errorf("expected findings to hand the conflict to the coding agent, got: %s", outcome.Findings)
+	}
+	if len(ag.calls) != 0 {
+		t.Fatalf("agent calls = %d, want none: no agent resolves a conflict", len(ag.calls))
 	}
 	if !strings.Contains(outcome.Findings, "origin/feature") {
 		t.Errorf("expected findings to mention conflict target, got: %s", outcome.Findings)
@@ -156,106 +153,6 @@ func TestRebaseStep_UsesConfiguredPRBaseBranch(t *testing.T) {
 	}
 }
 
-func TestRebaseStep_FixModeCallsAgent(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("base content\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "base commit")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "main")
-
-	gitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("feature change\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature change")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	gitCmd(t, dir, "checkout", "main")
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("main change\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "main conflict")
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "checkout", "feature")
-
-	// Agent simulates resolving conflicts: resolve file, git add, git rebase --continue
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			// Resolve the conflict by writing the merged content
-			os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("resolved content\n"), 0o644)
-			cmd := exec.Command("git", "add", "shared.txt")
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(),
-				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@test.com",
-				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@test.com",
-			)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("git add: %s: %w", out, err)
-			}
-			cmd = exec.Command("git", "rebase", "--continue")
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(),
-				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@test.com",
-				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@test.com",
-				"GIT_EDITOR=true",
-			)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("git rebase --continue: %s: %w", out, err)
-			}
-			return &agent.Result{
-				Output: json.RawMessage(`{"summary":"resolve merge conflict in shared.txt"}`),
-			}, nil
-		},
-	}
-
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Run.Branch = "refs/heads/feature"
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"warning","file":"other.txt","description":"merge conflict rebasing onto origin/feature"}]}`
-	sctx.UserIntent = "user wanted conflict resolution to preserve the extracted intent"
-
-	step := &RebaseStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Fatal("expected no approval after successful fix")
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected 1 agent call, got %d", len(ag.calls))
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "shared.txt") {
-		t.Error("expected agent prompt to mention conflicting file")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "other.txt") && !strings.Contains(ag.calls[0].Prompt, "Current conflicted files") {
-		t.Fatalf("expected prompt to scope fixes using current conflicted files, got: %s", ag.calls[0].Prompt)
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "user wanted conflict resolution to preserve the extracted intent") {
-		t.Fatalf("expected agent prompt to include extracted user intent, got: %s", ag.calls[0].Prompt)
-	}
-	if !strings.Contains(ag.calls[0].Prompt, dir) || !strings.Contains(ag.calls[0].Prompt, "Path contract:") {
-		t.Fatalf("expected agent prompt to include execution context with workdir, got: %s", ag.calls[0].Prompt)
-	}
-	assertTestQualityRulePrompt(t, ag.calls[0].Prompt)
-	// Verify rebase completed - feature is now ahead of origin/main
-	mergeBase := gitCmd(t, dir, "merge-base", "HEAD", "origin/main")
-	originMain := gitCmd(t, dir, "rev-parse", "origin/main")
-	if mergeBase != originMain {
-		t.Fatalf("merge-base = %s, want origin/main %s", mergeBase, originMain)
-	}
-}
-
 func TestRebaseStep_ForkSyncsPushBranchBeforeDefaultBranch(t *testing.T) {
 	t.Parallel()
 	parent := t.TempDir()
@@ -323,7 +220,7 @@ func TestRebaseStep_ForkSyncsPushBranchBeforeDefaultBranch(t *testing.T) {
 	}
 }
 
-func TestRebaseStep_FixModeNonConflictFailureReturnsError(t *testing.T) {
+func TestRebaseStep_NonConflictFailureReturnsError(t *testing.T) {
 	t.Parallel()
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
@@ -365,7 +262,6 @@ func TestRebaseStep_FixModeNonConflictFailureReturnsError(t *testing.T) {
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Repo.UpstreamURL = upstream
-	sctx.Fixing = true
 
 	step := &RebaseStep{}
 	_, err := step.Execute(sctx)
@@ -386,7 +282,7 @@ func TestRebaseStep_NonConflictFailureWithRebaseMetadataReturnsError(t *testing.
 	gitCmd(t, dir, "init")
 	gitCmd(t, dir, "config", "user.name", "test")
 	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	// See TestRebaseStep_FixModeNonConflictFailureReturnsError: an ambient
+	// See TestRebaseStep_NonConflictFailureReturnsError: an ambient
 	// global rebase.autoStash=true would defeat the dirty-worktree premise.
 	gitCmd(t, dir, "config", "rebase.autoStash", "false")
 	gitCmd(t, dir, "checkout", "-b", "main")
@@ -411,7 +307,7 @@ func TestRebaseStep_NonConflictFailureWithRebaseMetadataReturnsError(t *testing.
 	gitCmd(t, dir, "checkout", "feature")
 
 	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("dirty\n"), 0o644)
-	rebaseMergeDir := gitCmd(t, dir, "rev-parse", "--git-path", "rebase-merge")
+	rebaseMergeDir := gitCmd(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge")
 	if err := os.MkdirAll(rebaseMergeDir, 0o755); err != nil {
 		t.Fatalf("mkdir rebase metadata: %v", err)
 	}
@@ -569,53 +465,6 @@ func TestRebaseStep_RemapsUncertifiedRangeWhenHeadRewritten(t *testing.T) {
 	}
 }
 
-func TestRebaseStep_HangingConflictAgentFailsAfterTimeout(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("base\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "base commit")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "main")
-
-	gitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("feature-origin\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature origin change")
-	gitCmd(t, dir, "push", "origin", "feature")
-
-	gitCmd(t, dir, "reset", "--soft", "HEAD~1")
-	os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("feature-local\n"), 0o644)
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "feature local change")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	ag := &mockAgent{
-		name: "hanging-rebase-agent",
-		runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-			<-ctx.Done()
-			return &agent.Result{Output: json.RawMessage(`{"summary":"resolve conflicts"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Run.Branch = "refs/heads/feature"
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Fixing = true
-	sctx.Config.AgentTimeout = 20 * time.Millisecond
-
-	if _, err := (&RebaseStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "timed out after 20ms") {
-		t.Fatalf("hanging rebase agent error = %v, want timeout", err)
-	}
-}
-
 func TestRebaseStep_BaseFetchFailureFailsBeforeRewritingHead(t *testing.T) {
 	t.Parallel()
 	upstream := t.TempDir()
@@ -697,44 +546,29 @@ func TestRebaseStep_BaseUnreachableAfterRebaseStillCompletesTheStep(t *testing.T
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
 
 	gitCmd(t, dir, "checkout", "main")
-	if err := os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("main change\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "main.txt"), []byte("main change\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "main conflict")
+	gitCmd(t, dir, "commit", "-m", "main update")
 	gitCmd(t, dir, "push", "origin", "main")
 	gitCmd(t, dir, "checkout", "feature")
 
-	// The agent resolves the conflict, then the upstream becomes unreachable:
-	// any base-branch fetch after the rebase rewrote HEAD would now fail.
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if err := os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("resolved content\n"), 0o644); err != nil {
-				return nil, err
-			}
-			gitCmd(t, dir, "add", "shared.txt")
-			cmd := exec.Command("git", "rebase", "--continue")
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(),
-				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@test.com",
-				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@test.com",
-				"GIT_EDITOR=true",
-			)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("git rebase --continue: %s: %w", out, err)
-			}
-			if err := os.Rename(upstream, upstream+".gone"); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"resolve conflict"}`)}, nil
-		},
-	}
-
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Repo.UpstreamURL = upstream
-	sctx.Fixing = true
+	// The upstream becomes unreachable the moment the rebased head is
+	// persisted: any base-branch fetch after the rebase rewrote HEAD would now
+	// fail.
+	logLine := sctx.Log
+	sctx.Log = func(line string) {
+		logLine(line)
+		if strings.HasPrefix(line, "updated head SHA to ") {
+			if err := os.Rename(upstream, upstream+".gone"); err != nil {
+				t.Errorf("make upstream unreachable: %v", err)
+			}
+		}
+	}
 
 	if _, err := (&RebaseStep{}).Execute(sctx); err != nil {
 		t.Fatalf("rebase step failed after HEAD was rewritten and persisted: %v", err)

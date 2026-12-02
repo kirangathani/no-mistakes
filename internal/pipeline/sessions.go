@@ -10,24 +10,20 @@ import (
 )
 
 // SessionRole identifies which durable review-loop session an invocation
-// belongs to. The fixer role spans every review-fix turn of a run. The
-// reviewer role spans one review PASS - its initial turn plus the finalize
-// turn that answers its own open questions - and nothing more: a rereview
-// certifies fixes implementing the previous review turn's findings, so
-// resuming a review session across a code change would seat the prescriber of
-// those fixes as their certifier and degrade the rereview into checking that
-// its own prescription was implemented.
+// belongs to. The reviewer role spans one review PASS - its initial turn plus
+// the finalize turn that answers its own open questions - and nothing more:
+// resuming a review session across a code change would seat a reviewer as the
+// judge of code written in response to its own findings.
 type SessionRole string
 
 const (
 	// SessionRoleReviewer spans ONE review pass: the initial turn, and the
 	// finalize turn that resumes it once the operator has answered every
 	// question that turn left open. It never spans a code change - the review
-	// step Forgets it before any fix round, and a new run gets a new manager -
-	// so a reviewer is never seated as the certifier of its own prescription.
+	// step Forgets it before every other turn, and a new run gets a new
+	// manager.
 	// See docs/src/content/docs/concepts/review-conversation.md.
 	SessionRoleReviewer SessionRole = "reviewer"
-	SessionRoleFixer    SessionRole = "review-fixer"
 )
 
 // RunSessions manages the per-run, per-role durable agent sessions of the

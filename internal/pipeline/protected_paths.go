@@ -25,7 +25,7 @@ func HasProtectedPathRefusal(findingsJSON string) bool {
 
 // HasUnvalidatedWorkRefusal identifies a Test budget-cut gate whose worktree
 // holds work no Test turn validated. Approve is refused there because the
-// steps after Test would commit and publish that work; fix validates it.
+// steps after Test would commit and publish that work; retry re-runs Test over it.
 func HasUnvalidatedWorkRefusal(findingsJSON string) bool {
 	return hasFindingID(findingsJSON, types.FindingIDTestAgentUnvalidatedWork)
 }
@@ -92,11 +92,19 @@ func HasUnreadableReviewQuestionHistory(findingsJSON string) bool {
 func approvalRefusal(step types.StepName, findingsJSON string) string {
 	switch {
 	case HasProtectedPathRefusal(findingsJSON):
-		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use fix to retry %s; approval would skip unfinished work", step)
+		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use retry to re-run %s; approval would skip unfinished work", step)
 	case HasUnvalidatedWorkRefusal(findingsJSON):
-		return fmt.Sprintf("cannot approve %s: the run worktree holds work no Test turn validated and approval would publish it; inspect it as the findings describe, then use fix to validate it, or abort", step)
+		return fmt.Sprintf("cannot approve %s: the run worktree holds work no Test turn validated and approval would publish it; inspect it as the findings describe, then use retry to re-run Test over it, or abort", step)
 	}
 	return ""
+}
+
+// RetryAllowed reports whether a gate accepts types.ActionRetry. Retry exists
+// only at the two gates where the removed fix action meant "try again" rather
+// than "hand these findings to a fixer": a protected-path refusal and leftover
+// Test work. Everywhere else the coding agent fixes, commits, and re-attaches.
+func RetryAllowed(findingsJSON string) bool {
+	return HasProtectedPathRefusal(findingsJSON) || HasUnvalidatedWorkRefusal(findingsJSON)
 }
 
 type ProtectedPathError struct {

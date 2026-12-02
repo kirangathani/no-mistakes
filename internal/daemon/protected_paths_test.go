@@ -345,7 +345,7 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 		_, worktreeErr := os.Stat(workDir)
 		t.Fatalf("approval bypassed refused Push: run=%s published=%v worktree_exists=%v", run.Status, publicationErr == nil, worktreeErr == nil)
 	}
-	if !strings.Contains(approvalErr.Error(), "protected") || !strings.Contains(approvalErr.Error(), "fix") {
+	if !strings.Contains(approvalErr.Error(), "protected") || !strings.Contains(approvalErr.Error(), "retry") {
 		t.Fatalf("approval refusal lacks retry guidance: %v", approvalErr)
 	}
 	t.Logf("respond approve: %v", approvalErr)
@@ -363,7 +363,7 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 	// The operator resolves the protected edit, then explicitly retries Push.
 	gitCmd(t, workDir, "restore", "--source=HEAD", "--staged", "--worktree", "--", "test.txt")
 	if err := client.Call(ipc.MethodRespond, &ipc.RespondParams{
-		RunID: result.RunID, Step: types.StepPush, Action: types.ActionFix,
+		RunID: result.RunID, Step: types.StepPush, Action: types.ActionRetry,
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 	if got := gitOutput(t, publicationDir, "rev-parse", "refs/heads/feature"); got != headSHA {
 		t.Fatalf("published head = %s, want %s", got, headSHA)
 	}
-	t.Logf("after explicit resolution + respond fix: run=%s last_pushed_sha=%s bare-remote feature=%s", run.Status, *run.LastPushedSHA, gitOutput(t, publicationDir, "rev-parse", "refs/heads/feature"))
+	t.Logf("after explicit resolution + respond retry: run=%s last_pushed_sha=%s bare-remote feature=%s", run.Status, *run.LastPushedSHA, gitOutput(t, publicationDir, "rev-parse", "refs/heads/feature"))
 	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(workDir); os.IsNotExist(err) {
@@ -403,15 +403,11 @@ func (s protectedPathCommitStep) Execute(sctx *pipeline.StepContext) (*pipeline.
 	if err := os.WriteFile(file, []byte("unstaged edit\n"), 0o644); err != nil {
 		return nil, err
 	}
-	if s.Name() == types.StepTest {
-		sctx.Fixing = true
-		sctx.Agent = recoveredRunTestAgent{}
-	}
 	return s.step.Execute(sctx)
 }
 
 func TestProtectedPathRefusalParksBeforeManagerCleanup(t *testing.T) {
-	for _, step := range []pipeline.Step{&steps.PushStep{}, &steps.TestStep{}} {
+	for _, step := range []pipeline.Step{&steps.PushStep{}} {
 		t.Run(string(step.Name()), func(t *testing.T) {
 			p, database := startTestDaemonWithSteps(t, func() []pipeline.Step {
 				return []pipeline.Step{protectedPathCommitStep{step: step}}

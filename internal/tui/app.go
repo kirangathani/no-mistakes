@@ -43,22 +43,18 @@ type Model struct {
 	resubscribeTries int
 	// fetchStepDiff reads a fix-review gate's working-tree diff. Nil in
 	// production, where the IPC client is used; injectable for tests.
-	fetchStepDiff       func(types.StepName) (string, error)
-	steps               []ipc.StepResultInfo
-	stepFindings        map[types.StepName]string            // step name → raw findings JSON
-	stepDiffs           map[types.StepName]string            // step name → raw unified diff (fetched on demand)
-	stepDiffTruncated   map[types.StepName]bool              // steps whose fetched diff was capped
-	stepDiffFetching    map[types.StepName]bool              // steps with an in-flight diff read
-	stepDiffLoaded      map[types.StepName]bool              // steps whose current diff request completed
-	stepDiffRequestID   map[types.StepName]uint64            // latest request generation per step
-	pendingDiffFetch    []stepDiffRequest                    // diff reads to issue on the next update
-	findingSelections   map[types.StepName]map[string]bool   // step name → finding ID → selected
-	findingCursor       map[types.StepName]int               // step name → current finding cursor
-	findingInstructions map[types.StepName]map[string]string // step name → finding ID → user note
-	addedFindings       map[types.StepName][]types.Finding   // user-authored findings per step
-	editor              *editorState                         // active modal editor (nil when none)
-	logs                []string
-	logPartial          string // buffered partial line (no trailing newline yet)
+	fetchStepDiff     func(types.StepName) (string, error)
+	steps             []ipc.StepResultInfo
+	stepFindings      map[types.StepName]string // step name → raw findings JSON
+	stepDiffs         map[types.StepName]string // step name → raw unified diff (fetched on demand)
+	stepDiffTruncated map[types.StepName]bool   // steps whose fetched diff was capped
+	stepDiffFetching  map[types.StepName]bool   // steps with an in-flight diff read
+	stepDiffLoaded    map[types.StepName]bool   // steps whose current diff request completed
+	stepDiffRequestID map[types.StepName]uint64 // latest request generation per step
+	pendingDiffFetch  []stepDiffRequest         // diff reads to issue on the next update
+	findingCursor     map[types.StepName]int    // step name → current finding cursor
+	logs              []string
+	logPartial        string // buffered partial line (no trailing newline yet)
 
 	// Timing.
 	stepStartTimes map[types.StepName]time.Time // when each step started running
@@ -79,9 +75,8 @@ type Model struct {
 	spinnerFrame     int
 	spinnerScheduled bool
 	syntheticSteps   bool
-	yoloMode         bool                    // auto-resolve every step awaiting human action
+	yoloMode         bool                    // auto-approve gates whose findings are all non-actionable
 	yoloApproved     map[types.StepName]bool // steps already finalized (approved) this run
-	yoloFixed        map[types.StepName]bool // steps yolo has already requested a fix for
 
 	// Guarded local-branch synchronization. Cached state is rendered passively;
 	// only the explicit u flow calls Refresh or Apply.
@@ -102,34 +97,30 @@ func NewModel(socketPath string, client *ipc.Client, run *ipc.RunInfo) Model {
 	steps := normalizePipelineSteps(run.ID, run.Status, run.Steps)
 	run.Steps = steps
 	m := Model{
-		socketPath:          socketPath,
-		client:              client,
-		runID:               run.ID,
-		subscriptionID:      1,
-		run:                 run,
-		done:                run.Status.Terminal(),
-		steps:               steps,
-		stepFindings:        make(map[types.StepName]string),
-		stepDiffs:           make(map[types.StepName]string),
-		stepDiffTruncated:   make(map[types.StepName]bool),
-		stepDiffFetching:    make(map[types.StepName]bool),
-		stepDiffLoaded:      make(map[types.StepName]bool),
-		stepDiffRequestID:   make(map[types.StepName]uint64),
-		findingSelections:   make(map[types.StepName]map[string]bool),
-		findingCursor:       make(map[types.StepName]int),
-		findingInstructions: make(map[types.StepName]map[string]string),
-		addedFindings:       make(map[types.StepName][]types.Finding),
-		stepStartTimes:      make(map[types.StepName]time.Time),
-		syntheticSteps:      syntheticSteps,
-		yoloApproved:        make(map[types.StepName]bool),
-		yoloFixed:           make(map[types.StepName]bool),
+		socketPath:        socketPath,
+		client:            client,
+		runID:             run.ID,
+		subscriptionID:    1,
+		run:               run,
+		done:              run.Status.Terminal(),
+		steps:             steps,
+		stepFindings:      make(map[types.StepName]string),
+		stepDiffs:         make(map[types.StepName]string),
+		stepDiffTruncated: make(map[types.StepName]bool),
+		stepDiffFetching:  make(map[types.StepName]bool),
+		stepDiffLoaded:    make(map[types.StepName]bool),
+		stepDiffRequestID: make(map[types.StepName]uint64),
+		findingCursor:     make(map[types.StepName]int),
+		stepStartTimes:    make(map[types.StepName]time.Time),
+		syntheticSteps:    syntheticSteps,
+		yoloApproved:      make(map[types.StepName]bool),
 	}
 	// Populate findings and start times from initial step data (for re-attach scenarios).
 	for _, s := range steps {
 		if s.FindingsJSON != nil && *s.FindingsJSON != "" {
 			m.stepFindings[s.StepName] = *s.FindingsJSON
 			if s.Status == types.StepStatusAwaitingApproval || s.Status == types.StepStatusFixReview {
-				m.resetFindingSelection(s.StepName)
+				m.resetFindingCursor(s.StepName)
 			}
 		}
 		// Seed start times from DB so elapsed time can be computed on re-attach.

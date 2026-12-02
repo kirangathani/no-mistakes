@@ -17,9 +17,9 @@ type RoundedRole struct {
 	LateFrom int
 }
 
-// ReviewRoles carries both review-loop roles with their optional later-round
-// overlays.
-type ReviewRoles struct{ Reviewer, Fixer RoundedRole }
+// ReviewRoles carries the review-loop role with its optional later-round
+// overlay. There is no fixer role: No Mistakes runs no fixer agent.
+type ReviewRoles struct{ Reviewer RoundedRole }
 
 // agents lists every non-nil agent this role owns, primary first.
 func (r RoundedRole) agents() []Agent {
@@ -47,73 +47,40 @@ func (r RoundedRole) pick(round int, fallback Agent) Agent {
 	return fallback
 }
 
-// WithReviewAgents routes only review and review-fix invocations to dedicated
-// role agents for every round. It is the round-agnostic form of
-// WithReviewRoles.
-func WithReviewAgents(primary, reviewer, fixer Agent) Agent {
-	return WithReviewRoles(primary, ReviewRoles{
-		Reviewer: RoundedRole{Agent: reviewer},
-		Fixer:    RoundedRole{Agent: fixer},
-	})
-}
-
-// WithReviewRoles routes only review and review-fix invocations. Empty roles
-// keep the default agent (including its fallback chain). Ownership of all
-// supplied agents transfers to the wrapper; every supplied agent must be an
-// independent instance. Only the fixer resumes sessions; review turns remain
-// fresh.
+// WithReviewRoles routes only review invocations. An empty role keeps the
+// default agent (including its fallback chain). Ownership of all supplied
+// agents transfers to the wrapper; every supplied agent must be an independent
+// instance.
 func WithReviewRoles(primary Agent, roles ReviewRoles) Agent {
-	if len(roles.Reviewer.agents()) == 0 && len(roles.Fixer.agents()) == 0 {
+	if len(roles.Reviewer.agents()) == 0 {
 		return primary
 	}
-	return &reviewAgents{primary: primary, reviewer: roles.Reviewer, fixer: roles.Fixer}
+	return &reviewAgents{primary: primary, reviewer: roles.Reviewer}
 }
 
 type reviewAgents struct {
 	primary  Agent
 	reviewer RoundedRole
-	fixer    RoundedRole
 }
 
 func (a *reviewAgents) Name() string { return a.primary.Name() }
 
-// fixAgents lists every agent that can serve a fix turn in this run. Session
-// capability is reported for the whole set, not for the first round's fixer:
-// a later-round fixer that cannot resume must not inherit an earlier one's
-// capability, because the session it would be handed is not resumable.
-func (a *reviewAgents) fixAgents() []Agent {
-	candidates := a.fixer.agents()
-	if len(candidates) == 0 {
-		return []Agent{a.primary}
-	}
-	if a.fixer.Agent == nil {
-		return append([]Agent{a.primary}, candidates...)
-	}
-	return candidates
-}
-
+// Session capability is the primary agent's. Review turns routed to a role
+// agent run session-free (Run clears opts.Session), so only an invocation the
+// primary serves can resume; this is what it reported before the fixer role was
+// retired, when no fixer was configured.
 func (a *reviewAgents) SupportsSessionResume() bool {
-	for _, current := range a.fixAgents() {
-		if !SupportsSessionResume(current) {
-			return false
-		}
-	}
-	return true
+	return SupportsSessionResume(a.primary)
 }
 
 func (a *reviewAgents) SupportsSessionProvider(provider string) bool {
-	for _, current := range a.fixAgents() {
-		if !SupportsSessionProvider(current, provider) {
-			return false
-		}
-	}
-	return true
+	return SupportsSessionProvider(a.primary, provider)
 }
 
 func (a *reviewAgents) ReportsAgentAttempts() bool { return true }
 
 func (a *reviewAgents) all() []Agent {
-	return append([]Agent{a.primary}, append(a.reviewer.agents(), a.fixer.agents()...)...)
+	return append([]Agent{a.primary}, a.reviewer.agents()...)
 }
 
 func (a *reviewAgents) NeutralizesGateInstructions() bool {
@@ -135,8 +102,6 @@ func (a *reviewAgents) Run(ctx context.Context, opts RunOpts) (*Result, error) {
 		// code change in between, so they route through the same reviewer chain.
 		selected = a.reviewer.pick(opts.Round, a.primary)
 		opts.Session = nil
-	case "review-fix":
-		selected = a.fixer.pick(opts.Round, a.primary)
 	}
 	started := time.Now()
 	result, err := selected.Run(ctx, opts)

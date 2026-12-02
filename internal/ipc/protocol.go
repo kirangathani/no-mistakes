@@ -235,20 +235,13 @@ type SubscribeParams struct {
 	RunID string `json:"run_id"`
 }
 
-// RespondParams sends a user action for a step awaiting approval.
-//
-// Instructions carries optional per-finding notes keyed by finding ID, which
-// the daemon attaches to the corresponding finding before dispatching a fix.
-// AddedFindings carries user-authored findings that are merged into the round
-// alongside agent-produced ones. Both fields only apply when Action triggers
-// a fix round.
+// RespondParams sends a user action for a step awaiting approval. There is no
+// fix action and so no finding selection: the coding agent fixes, commits, and
+// re-attaches.
 type RespondParams struct {
 	RunID          string               `json:"run_id"`
 	Step           types.StepName       `json:"step"`
 	Action         types.ApprovalAction `json:"action"`
-	FindingIDs     []string             `json:"finding_ids,omitempty"`
-	Instructions   map[string]string    `json:"instructions,omitempty"`
-	AddedFindings  []types.Finding      `json:"added_findings,omitempty"`
 	ApprovalReason string               `json:"approval_reason,omitempty"` // Test approval only
 }
 
@@ -467,7 +460,6 @@ type StepResultInfo struct {
 	FixSummaries     []string `json:"fix_summaries,omitempty"`
 	RoundCount       int      `json:"round_count,omitempty"`
 	FixRoundCount    int      `json:"fix_round_count,omitempty"`
-	AutoFixLimit     int      `json:"auto_fix_limit,omitempty"`
 	PendingFixSource string   `json:"pending_fix_source,omitempty"`
 	Error            *string  `json:"error,omitempty"`
 	StartedAt        *int64   `json:"started_at,omitempty"`

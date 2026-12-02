@@ -88,15 +88,9 @@ func resolveTestEvidenceGate(sctx *pipeline.StepContext, baseSHA string, baselin
 }
 
 // changedProductPaths returns the changed paths this repository counts as
-// product or UI files. In fix mode the comparison is against the working tree,
-// matching how the review step reads its own changed set, because the fixer's
-// edits are not committed to Run.HeadSHA yet.
+// product or UI files.
 func changedProductPaths(sctx *pipeline.StepContext, baseSHA string, nonProduct []string) ([]string, error) {
-	rangeArg := baseSHA + ".." + sctx.Run.HeadSHA
-	if sctx.Fixing {
-		rangeArg = baseSHA
-	}
-	return diffProductPaths(sctx.Ctx, sctx.WorkDir, nonProduct, rangeArg)
+	return diffProductPaths(sctx.Ctx, sctx.WorkDir, nonProduct, baseSHA+".."+sctx.Run.HeadSHA)
 }
 
 func diffProductPaths(ctx context.Context, workDir string, nonProduct []string, rangeArg string) ([]string, error) {
@@ -174,14 +168,11 @@ func reusableBranchVerdict(sctx *pipeline.StepContext, nonProduct []string) (tes
 		if parseErr != nil || findings.Verdict != types.TestVerdictGo || findings.TestedHeadSHA == "" {
 			continue
 		}
-		if findings.TestedHeadSHA == sctx.Run.HeadSHA && !sctx.Fixing {
+		if findings.TestedHeadSHA == sctx.Run.HeadSHA {
 			// Same head, nothing to diff.
 			return reuseDecision(sctx, entry.RunID, findings), true
 		}
 		rangeArg := findings.TestedHeadSHA + ".." + sctx.Run.HeadSHA
-		if sctx.Fixing {
-			rangeArg = findings.TestedHeadSHA
-		}
 		product, diffErr := diffProductPaths(sctx.Ctx, sctx.WorkDir, nonProduct, rangeArg)
 		if diffErr != nil {
 			sctx.Log(fmt.Sprintf("could not diff against the head run %s validated (%v); running the live-evidence agent", entry.RunID, diffErr))
@@ -236,7 +227,6 @@ func gatedTestOutcome(
 	baselineFindings []Finding,
 	baselineSummary string,
 	baselineExitCode int,
-	fixSummary string,
 	delegatedSuite string,
 ) (*pipeline.StepOutcome, error) {
 	findings := gate.Reused
@@ -267,9 +257,7 @@ func gatedTestOutcome(
 	}
 	return &pipeline.StepOutcome{
 		NeedsApproval: needsApproval,
-		AutoFixable:   needsApproval,
 		Findings:      string(findingsJSON),
 		ExitCode:      baselineExitCode,
-		FixSummary:    fixSummary,
 	}, nil
 }

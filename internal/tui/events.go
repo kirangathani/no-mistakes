@@ -151,9 +151,7 @@ func (m *Model) applyEvent(event ipc.Event) bool {
 			m.showDiff = false
 			m.diffOffset = 0
 			if event.Status != nil && (types.StepStatus(*event.Status) == types.StepStatusAwaitingApproval || types.StepStatus(*event.Status) == types.StepStatusFixReview) {
-				delete(m.findingInstructions, *event.StepName)
-				delete(m.addedFindings, *event.StepName)
-				m.resetFindingSelection(*event.StepName)
+				m.resetFindingCursor(*event.StepName)
 			}
 		}
 		// The fix-review diff no longer rides the event stream: it is
@@ -259,7 +257,7 @@ func (m *Model) reconcileGateState(steps []ipc.StepResultInfo, oldFindings, find
 		m.clearGateState(newGate.StepName)
 	}
 	if newGate != nil {
-		m.resetFindingSelection(newGate.StepName)
+		m.resetFindingCursor(newGate.StepName)
 	}
 }
 
@@ -277,13 +275,7 @@ func sameGateState(oldGate, newGate *ipc.StepResultInfo, oldFindings, newFinding
 }
 
 func (m *Model) clearGateState(step types.StepName) {
-	delete(m.findingSelections, step)
 	delete(m.findingCursor, step)
-	delete(m.findingInstructions, step)
-	delete(m.addedFindings, step)
-	if m.editor != nil && m.editor.step == step {
-		m.editor = nil
-	}
 }
 
 // requestStepDiff queues one on-demand read of a fix-review gate's

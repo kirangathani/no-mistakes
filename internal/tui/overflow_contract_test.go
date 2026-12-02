@@ -636,11 +636,7 @@ func TestTUIOverflow_SnapshotGateClearsStaleGateState(t *testing.T) {
 		Status: types.StepStatusAwaitingApproval, RoundCount: 1,
 	}}
 	m.stepFindings[types.StepReview] = `{"findings":[{"id":"old","severity":"error","description":"old"}]}`
-	m.findingSelections[types.StepReview] = map[string]bool{"old": true}
 	m.findingCursor[types.StepReview] = 3
-	m.findingInstructions[types.StepReview] = map[string]string{"old": "old note"}
-	m.addedFindings[types.StepReview] = []types.Finding{{ID: "user-old", Description: "old user finding"}}
-	m.editor = &editorState{step: types.StepReview}
 
 	newFindings := `{"findings":[{"id":"new","severity":"warning","description":"new"}]}`
 	m.applySnapshot(&ipc.RunInfo{
@@ -652,21 +648,11 @@ func TestTUIOverflow_SnapshotGateClearsStaleGateState(t *testing.T) {
 		}},
 	})
 
-	if _, ok := m.findingInstructions[types.StepReview]; ok {
-		t.Fatal("snapshot retained stale finding instructions")
-	}
-	if len(m.addedFindings[types.StepReview]) != 0 {
-		t.Fatal("snapshot retained stale user-added findings")
-	}
-	if m.editor != nil {
-		t.Fatal("snapshot retained an editor for the replaced gate")
-	}
 	if m.findingCursor[types.StepReview] != 0 {
 		t.Fatalf("finding cursor = %d, want 0", m.findingCursor[types.StepReview])
 	}
-	selected := m.findingSelections[types.StepReview]
-	if len(selected) != 1 || !selected["new"] || selected["old"] {
-		t.Fatalf("finding selection = %#v, want only new finding", selected)
+	if m.stepFindings[types.StepReview] != newFindings {
+		t.Fatalf("snapshot findings = %q, want the new gate's findings", m.stepFindings[types.StepReview])
 	}
 }
 
@@ -770,7 +756,7 @@ func TestTUIOverflow_FixReviewApprovalWaitsForDiffForManualAndYolo(t *testing.T)
 		t.Fatal("yolo approval was enabled before the fix diff loaded")
 	}
 	view := stripANSI(m.View())
-	if strings.Contains(view, "a approve") || !strings.Contains(view, "loading fix diff") {
+	if strings.Contains(view, "a approve") || !strings.Contains(view, "loading diff") {
 		t.Fatalf("action bar exposed approval before the diff loaded:\n%s", view)
 	}
 
@@ -1015,7 +1001,7 @@ func TestTUIOverflow_FailedReconciliationBlocksStaleAwaitingGate(t *testing.T) {
 	})
 	m = updated.(Model)
 
-	for _, action := range []types.ApprovalAction{types.ActionApprove, types.ActionFix, types.ActionSkip} {
+	for _, action := range []types.ApprovalAction{types.ActionApprove, types.ActionRetry, types.ActionSkip} {
 		if cmd := m.respondCmd(action); cmd != nil {
 			t.Fatalf("%s response was enabled against stale gate state", action)
 		}

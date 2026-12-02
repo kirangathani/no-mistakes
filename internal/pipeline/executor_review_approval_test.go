@@ -38,7 +38,7 @@ func TestExecutor_FullRereviewReplacesApprovalWithoutAuthorizingParkedRound(t *t
 		if calls == 1 {
 			return &StepOutcome{
 				NeedsApproval:         true,
-				Findings:              `{"findings":[{"id":"r1","severity":"error","file":"main.go","description":"fix me","action":"auto-fix"}]}`,
+				Findings:              `{"findings":[{"id":"question-q1","severity":"warning","description":"Review question awaiting an answer: intended?","action":"ask-user","category":"review-question"}]}`,
 				ReviewApprovedHeadSHA: firstReviewedHead,
 			}, nil
 		}
@@ -58,7 +58,7 @@ func TestExecutor_FullRereviewReplacesApprovalWithoutAuthorizingParkedRound(t *t
 	if parked.ReviewApprovedHeadSHA != nil {
 		t.Fatalf("parked review gained approval authority: %#v", parked.ReviewApprovedHeadSHA)
 	}
-	if err := exec.Respond(types.StepReview, types.ActionFix, []string{"r1"}); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -102,7 +102,7 @@ func TestExecutor_ParkedOrFailedReviewDoesNotAdvanceExistingApproval(t *testing.
 		if got.ReviewApprovedHeadSHA == nil || *got.ReviewApprovedHeadSHA != existingHead {
 			t.Fatalf("parked review advanced approval: %#v", got.ReviewApprovedHeadSHA)
 		}
-		if err := exec.Respond(types.StepReview, types.ActionAbort, nil); err != nil {
+		if err := exec.Respond(types.StepReview, types.ActionAbort); err != nil {
 			t.Fatal(err)
 		}
 		<-done

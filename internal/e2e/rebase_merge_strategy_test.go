@@ -243,56 +243,6 @@ func TestRebaseMergeStrategyUnparseableTrustedValueFailsRunClosedJourney(t *test
 	}
 }
 
-// mergeConflictScenario is the clean default scenario plus one conflict-
-// resolution action. resolution names how the agent ends the conflict, which is
-// the whole variable the merge-shape guard judges.
-func mergeConflictScenario(t *testing.T, resolution []string, stage bool) string {
-	t.Helper()
-	action := `actions:
-  - match: "Resolve git merge conflicts"
-    text: "resolved the conflict"
-    edits:
-      - path: "shared.txt"
-        new: "base\nfeature change\nmain change\n"
-`
-	if stage {
-		action += "    stage: [\"shared.txt\"]\n"
-	}
-	if len(resolution) > 0 {
-		action += "    git:\n"
-		for _, cmd := range resolution {
-			action += "      - [" + cmd + "]\n"
-		}
-	}
-	action += `    structured:
-      summary: "kept both sides"
-  - text: "no issues found"
-    structured:
-      findings: []
-      summary: "no issues found"
-      risk_level: low
-      risk_rationale: "no remaining risk"
-      risk_scope: source-or-external
-      tested: ["fakeagent: focused verification"]
-      testing_summary: "simulated tests passed"
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      artifacts: []
-      title: "feat: merge strategy conflict"
-      body: "merge strategy conflict journey"
-`
-	path := filepath.Join(t.TempDir(), "merge-conflict-scenario.yaml")
-	if err := os.WriteFile(path, []byte(action), 0o644); err != nil {
-		t.Fatalf("write merge conflict scenario: %v", err)
-	}
-	return path
-}
-
 // setupMergeConflict puts the same file on a collision course between the
 // branch and the moved base, and returns the submitted head.
 func setupMergeConflict(t *testing.T, h *Harness, branch string) string {
@@ -328,15 +278,13 @@ func waitForRebaseConflictGate(t *testing.T, h *Harness, branch string) *ipc.Run
 	return run
 }
 
-// TestRebaseMergeStrategyAgentResolvedConflictPublishesAMergeJourney is the
-// conflict path of the opt-in: the agent resolves the markers additively and
-// concludes with a commit, and the published head is the two-parent commit the
-// resolution can be audited against afterwards.
-func TestRebaseMergeStrategyAgentResolvedConflictPublishesAMergeJourney(t *testing.T) {
-	h := NewHarness(t, SetupOpts{
-		Agent:    "claude",
-		Scenario: mergeConflictScenario(t, []string{`"commit", "--no-edit"`}, true),
-	})
+// TestRebaseMergeStrategyConflictParksForTheCodingAgentJourney is the conflict
+// path of the opt-in. The pipeline runs no conflict resolver: the rebase step
+// parks with a finding that describes the merge, the coding agent merges the
+// moved base itself and re-submits, and the new run supersedes the parked one
+// and publishes the two-parent commit the resolution can be audited against.
+func TestRebaseMergeStrategyConflictParksForTheCodingAgentJourney(t *testing.T) {
+	h := NewHarness(t, SetupOpts{Agent: "claude"})
 	commitTrustedRepoConfig(t, h, "rebase:\n  strategy: merge\n")
 	initFromOwnWorktree(t, h, "init-merge-conflict")
 
@@ -344,12 +292,23 @@ func TestRebaseMergeStrategyAgentResolvedConflictPublishesAMergeJourney(t *testi
 	submitted := setupMergeConflict(t, h, branch)
 	h.PushToGate(branch)
 
-	run := waitForRebaseConflictGate(t, h, branch)
-	h.Respond(run.ID, types.StepRebase, types.ActionFix)
+	parked := waitForRebaseConflictGate(t, h, branch)
 
+	// The coding agent resolves the conflict additively in its own worktree.
+	if out, err := h.runGit(context.Background(), h.WorkDir, "merge", "--no-ff", "origin/main"); err == nil {
+		t.Fatalf("merge of the moved base did not conflict:\n%s", out)
+	}
+	if err := os.WriteFile(filepath.Join(h.WorkDir, "shared.txt"), []byte("base\nfeature change\nmain change\n"), 0o644); err != nil {
+		t.Fatalf("resolve conflict: %v", err)
+	}
+	gitIn(t, h, h.WorkDir, "add", "shared.txt")
+	gitIn(t, h, h.WorkDir, "commit", "--no-edit")
+	h.PushToGate(branch)
+
+	waitForRunIDStatus(t, h, parked.ID, types.RunCancelled, 60*time.Second)
 	completed := h.WaitForRun(branch, 120*time.Second)
-	if completed.Status != types.RunCompleted {
-		t.Fatalf("resolved-conflict run did not complete: status=%s error=%v", completed.Status, deref(completed.Error))
+	if completed.ID == parked.ID || completed.Status != types.RunCompleted {
+		t.Fatalf("re-submitted run did not complete: id=%s status=%s error=%v", completed.ID, completed.Status, deref(completed.Error))
 	}
 
 	published := h.UpstreamBranchSHA(branch)
@@ -368,98 +327,6 @@ func TestRebaseMergeStrategyAgentResolvedConflictPublishesAMergeJourney(t *testi
 		if !strings.Contains(resolved, want) {
 			t.Errorf("resolution dropped %q:\n%s", want, resolved)
 		}
-	}
-}
-
-// TestRebaseMergeStrategyRejectsAResolutionThatDidNotMergeJourney is the
-// adversarial one. The agent ends the conflict without merging - it abandons
-// the merge and resets the branch onto the moved base, which leaves a head that
-// contains the target and passes a naive ancestry check but has dropped the
-// reviewed head. The run must fail rather than carry that head forward, and the
-// worktree must be left back on the reviewed head rather than on the rejected
-// one.
-func TestRebaseMergeStrategyRejectsAResolutionThatDidNotMergeJourney(t *testing.T) {
-	h := NewHarness(t, SetupOpts{
-		Agent:    "claude",
-		Scenario: mergeConflictScenario(t, []string{`"merge", "--abort"`, `"reset", "--hard", "origin/main"`}, false),
-	})
-	commitTrustedRepoConfig(t, h, "rebase:\n  strategy: merge\n")
-	initFromOwnWorktree(t, h, "init-merge-rejected")
-
-	const branch = "feature/merge-rejected"
-	submitted := setupMergeConflict(t, h, branch)
-	h.PushToGate(branch)
-
-	run := waitForRebaseConflictGate(t, h, branch)
-	h.Respond(run.ID, types.StepRebase, types.ActionFix)
-
-	failed := h.WaitForRun(branch, 120*time.Second)
-	if failed.Status != types.RunFailed {
-		t.Fatalf("run status = %s (error=%v), want failed for a resolution that did not merge", failed.Status, deref(failed.Error))
-	}
-	if failed.Error == nil || !strings.Contains(*failed.Error, "did not merge origin/main into the branch") {
-		t.Fatalf("run error = %v, want it to name the unproven merge", deref(failed.Error))
-	}
-	if _, err := h.runGit(context.Background(), h.UpstreamDir, "rev-parse", "--verify", "refs/heads/"+branch); err == nil {
-		t.Fatalf("a rejected resolution was still published to the remote")
-	}
-
-	if failed.HeadSHA != submitted {
-		t.Fatalf("run recorded head %s, want the reviewed head %s", failed.HeadSHA, submitted)
-	}
-
-	// The operator-facing consequence of restoring the reviewed head before
-	// returning the rejection: custody comes back at the head they submitted.
-	// Left on the rejected head, the same commands report the branch as
-	// pipeline-owned at a head no step ever validated, and demand a recovery.
-	operator := h.AddWorktree(branch)
-	statusOut, err := h.RunInDir(operator, "axi", "status")
-	if err != nil {
-		t.Fatalf("axi status after the rejection: %v\n%s", err, statusOut)
-	}
-	checkOut, _ := h.RunInDir(operator, "axi", "sync", "--check")
-	t.Logf("axi status after the rejection:\n%s\naxi sync --check:\n%s", statusOut, checkOut)
-	for _, want := range []string{"state: user_owned", "safety: user_owned", submitted} {
-		if !strings.Contains(statusOut, want) {
-			t.Errorf("axi status does not report %q after the rejection:\n%s", want, statusOut)
-		}
-	}
-	if strings.Contains(statusOut, "pipeline_owned") {
-		t.Errorf("axi status leaves the branch pipeline-owned after a rejected merge:\n%s", statusOut)
-	}
-}
-
-// TestRebaseMergeStrategyRejectsAnUnconcludedMergeJourney covers the other way
-// an agent can leave the conflict: it resolves and stages the files but never
-// commits, so the merge is still in progress. Left unguarded the run would
-// carry the reviewed head forward as if the base had never moved.
-func TestRebaseMergeStrategyRejectsAnUnconcludedMergeJourney(t *testing.T) {
-	h := NewHarness(t, SetupOpts{
-		Agent:    "claude",
-		Scenario: mergeConflictScenario(t, nil, true),
-	})
-	commitTrustedRepoConfig(t, h, "rebase:\n  strategy: merge\n")
-	initFromOwnWorktree(t, h, "init-merge-unconcluded")
-
-	const branch = "feature/merge-unconcluded"
-	submitted := setupMergeConflict(t, h, branch)
-	h.PushToGate(branch)
-
-	run := waitForRebaseConflictGate(t, h, branch)
-	h.Respond(run.ID, types.StepRebase, types.ActionFix)
-
-	failed := h.WaitForRun(branch, 120*time.Second)
-	if failed.Status != types.RunFailed {
-		t.Fatalf("run status = %s (error=%v), want failed for an unconcluded merge", failed.Status, deref(failed.Error))
-	}
-	if failed.Error == nil || !strings.Contains(*failed.Error, "did not complete the merge") {
-		t.Fatalf("run error = %v, want it to name the unconcluded merge", deref(failed.Error))
-	}
-	if _, err := h.runGit(context.Background(), h.UpstreamDir, "rev-parse", "--verify", "refs/heads/"+branch); err == nil {
-		t.Fatalf("an unconcluded merge was still published to the remote")
-	}
-	if failed.HeadSHA != submitted {
-		t.Fatalf("run recorded head %s, want the reviewed head %s", failed.HeadSHA, submitted)
 	}
 }
 

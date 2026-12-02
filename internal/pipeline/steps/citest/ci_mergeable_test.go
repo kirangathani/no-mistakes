@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps/internal/stepstest"
@@ -41,7 +38,7 @@ func TestCIStep_TimeoutWithOpenPRNeedsApprovalAndDoesNotSleepPastDeadline(t *tes
 		now = now.Add(interval)
 		return nil
 	})
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +86,7 @@ func TestCIStep_UnknownMergeableStateDoesNotExitCleanly(t *testing.T) {
 		return ctx.Err()
 	})
 
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	_, err := step.Execute(sctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected polling to continue until canceled, got %v", err)
 	}
@@ -127,7 +124,7 @@ func TestCIStep_MergeableLookupErrorDoesNotReportReadyWhenChecksPass(t *testing.
 		return ctx.Err()
 	})
 
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	_, err := step.Execute(sctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected polling to continue after passing checks, got %v", err)
 	}
@@ -172,7 +169,7 @@ func TestCIStep_PRStateLookupErrorDoesNotReportReadyWhenChecksPass(t *testing.T)
 		return ctx.Err()
 	})
 
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	_, err := step.Execute(sctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected polling to continue after passing checks, got %v", err)
 	}
@@ -214,7 +211,7 @@ func TestCIStep_TimeoutWithUnknownMergeableState_NeedsApproval(t *testing.T) {
 		return nil
 	})
 
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +249,6 @@ func TestCIStep_TimeoutWithKnownFailureAndPendingCheck_NeedsApproval(t *testing.
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 2 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 
 	started := time.Unix(1700000000, 0)
 	now := started
@@ -263,7 +259,7 @@ func TestCIStep_TimeoutWithKnownFailureAndPendingCheck_NeedsApproval(t *testing.
 		return nil
 	})
 
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +310,7 @@ func TestCIStep_TimeoutWithMergeConflictAndCheckLookupError_NeedsApproval(t *tes
 		return nil
 	})
 
-	outcome, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
+	outcome, err := step.Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,60 +335,24 @@ func TestCIStep_TimeoutWithMergeConflictAndCheckLookupError_NeedsApproval(t *tes
 	}
 }
 
-func TestCIStep_WaitsForPendingChecksBeforeFixing(t *testing.T) {
+func TestCIStep_WaitsForPendingChecksBeforeParking(t *testing.T) {
 	t.Parallel()
-	upstream := t.TempDir()
-	stepstest.GitCmd(t, upstream, "init", "--bare")
+	dir, baseSHA, headSHA := stepstest.SetupGitRepo(t)
 
-	dir := t.TempDir()
-	stepstest.GitCmd(t, dir, "init")
-	stepstest.GitCmd(t, dir, "config", "user.name", "test")
-	stepstest.GitCmd(t, dir, "config", "user.email", "test@test.com")
-	stepstest.GitCmd(t, dir, "checkout", "-b", "main")
-	os.WriteFile(filepath.Join(dir, "init.txt"), []byte("init"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "initial")
-	baseSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "remote", "add", "origin", upstream)
-	stepstest.GitCmd(t, dir, "push", "origin", "main")
-
-	stepstest.GitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("feature"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "feature")
-	headSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "push", "origin", "feature")
-
-	// Poll 1: build failing, test still pending -> should NOT fix yet
-	// Poll 2: build failing, test also failing -> should fix now
+	// Poll 1: build failing, test still pending -> should NOT park yet
+	// Poll 2: build failing, test also failing -> settled, parks now
 	checksSequence := []string{
 		`[{"name":"build","bucket":"fail"},{"name":"test","bucket":"pending"}]`,
 		`[{"name":"build","bucket":"fail"},{"name":"test","bucket":"fail"}]`,
 	}
 	env := stepstest.FakeCIGHSequenceMergeable(t, "OPEN", checksSequence, "MERGEABLE")
 
-	agentCalled := false
-	ag := &stepstest.MockAgent{
-		AgentName: "test",
-		RunFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			agentCalled = true
-			os.WriteFile(filepath.Join(opts.CWD, "fix.txt"), []byte("fixed"), 0o644)
-			return &agent.Result{}, nil
-		},
-	}
-
+	ag := &stepstest.MockAgent{AgentName: "test"}
 	prURL := "https://github.com/test/repo/pull/42"
 	sctx := stepstest.NewTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Config.CITimeout = 30 * time.Second
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sctx.Ctx = ctx
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -400,20 +360,27 @@ func TestCIStep_WaitsForPendingChecksBeforeFixing(t *testing.T) {
 	pollCount := 0
 	step := (&steps.CIStep{}).SetWaitForNextPoll(func(ctx context.Context, interval time.Duration) error {
 		pollCount++
-		if pollCount >= 3 {
-			cancel()
-			return ctx.Err()
+		if pollCount >= 2 {
+			return errors.New("CI monitor polled again instead of parking on the settled observation")
 		}
 		return nil
 	})
-	_, err := stepstest.ExecuteWithAutoFix(t, step, sctx, 0)
-	if err != nil && !errors.Is(err, context.Canceled) {
+	pinCIMonitorClock(step)
+	outcome, err := step.Execute(sctx)
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
-	// Agent should have been called on poll 2 (after pending resolved), not poll 1
-	if !agentCalled {
-		t.Fatal("expected agent to be called after all checks completed")
+	if !outcome.NeedsApproval {
+		t.Fatal("expected the settled failures to park")
+	}
+	if pollCount != 1 {
+		t.Fatalf("expected one wait for the pending check before parking, got %d", pollCount)
+	}
+	if len(ag.Calls) != 0 {
+		t.Fatalf("CI monitor called an agent: %+v", ag.Calls)
+	}
+	if !strings.Contains(outcome.Findings, "build") || !strings.Contains(outcome.Findings, "test") {
+		t.Fatalf("findings = %s, want both failing checks named", outcome.Findings)
 	}
 
 	// Should have logged about waiting for pending checks

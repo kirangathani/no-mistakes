@@ -80,10 +80,10 @@ func TestVerificationPlanLaunchAndReattach(t *testing.T) {
 					t.Fatalf("status lost %q:\n%s", field, status)
 				}
 			}
-			h.RespondWithFindings(run.ID, types.StepReview, types.ActionFix, []string{"routing-check"})
+			h.Respond(run.ID, types.StepReview, types.ActionApprove)
 			completed := h.WaitForRun(branch, 120*time.Second)
 			if completed.Status != types.RunCompleted || completed.VerificationPlan == nil || *completed.VerificationPlan != *plan {
-				t.Fatalf("snapshot lost after fix: %+v", completed)
+				t.Fatalf("snapshot lost after approval: %+v", completed)
 			}
 			snapshot, err := os.ReadFile(plan.Path)
 			if err != nil || !bytes.Equal(snapshot, original) {
@@ -108,7 +108,7 @@ func TestVerificationPlanLaunchAndReattach(t *testing.T) {
 			if !review || !test {
 				t.Fatalf("missing consumer: review=%t test=%t", review, test)
 			}
-			t.Logf("run=%s sha256=%s exact intent and snapshot preserved through source edit, deletion, reattach and fix; Review/Test received original bytes", run.ID, plan.SHA256)
+			t.Logf("run=%s sha256=%s exact intent and snapshot preserved through source edit, deletion, reattach and approval; Review/Test received original bytes", run.ID, plan.SHA256)
 		})
 	}
 }

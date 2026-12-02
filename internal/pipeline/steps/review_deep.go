@@ -9,7 +9,6 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 // The deep first review (review.deep) replaces the single review turn of a
@@ -72,7 +71,7 @@ func deepReviewApplies(sctx *pipeline.StepContext, reviewable []string, workload
 	// The review conversation stays on the single-review path: its question
 	// files are appended by the reviewer itself and its finalize turn resumes
 	// one reviewer session, neither of which parallel reviewers can share.
-	if !deep.Enabled || !sctx.FirstReviewRound || sctx.Fixing || sctx.FinalizingAnswers || convDir != "" {
+	if !deep.Enabled || !sctx.FirstReviewRound || sctx.FinalizingAnswers || convDir != "" {
 		return false
 	}
 	if len(reviewable) >= deep.MinFiles {
@@ -241,19 +240,17 @@ func deepReportsSection(results []deepAssignmentResult, unreviewed []string) str
 			fmt.Fprintf(&b, "  - %s\n", coveragePathLine(p))
 		}
 	}
-	b.WriteString("- Return the complete review JSON under the rules above: the final findings, each self-contained as if from one review; the merged doc_report and lint_report; the risk assessment of the whole change; and reviewed_paths = the changed files YOU read and judged in this turn. The pipeline adds the reviewers' own coverage records to yours.\n")
+	b.WriteString("- Return the complete review JSON under the rules above: the final findings, each self-contained as if from one review; the risk assessment of the whole change; and reviewed_paths = the changed files YOU read and judged in this turn. The pipeline adds the reviewers' own coverage records to yours.\n")
 	return b.String()
 }
 
 // deepReportJSON bounds and sanitizes one reviewer's report for the lead.
 func deepReportJSON(f Findings) string {
 	report := struct {
-		Findings      []Finding           `json:"findings"`
-		Omitted       int                 `json:"omitted_findings,omitempty"`
-		DocReport     []types.HandoffNote `json:"doc_report,omitempty"`
-		LintReport    []types.HandoffNote `json:"lint_report,omitempty"`
-		ReviewedPaths []string            `json:"reviewed_paths"`
-		RiskLevel     string              `json:"risk_level"`
+		Findings      []Finding `json:"findings"`
+		Omitted       int       `json:"omitted_findings,omitempty"`
+		ReviewedPaths []string  `json:"reviewed_paths"`
+		RiskLevel     string    `json:"risk_level"`
 	}{RiskLevel: sanitizePromptText(f.RiskLevel), ReviewedPaths: sanitizePromptList(f.ReviewedPaths)}
 	for i, item := range f.Items {
 		if i == deepReportMaxFindings {
@@ -266,18 +263,8 @@ func deepReportJSON(f Findings) string {
 		item.Source, item.UserInstructions, item.Category, item.Check = "", "", "", ""
 		report.Findings = append(report.Findings, item)
 	}
-	report.DocReport = sanitizeNotes(f.DocReport)
-	report.LintReport = sanitizeNotes(f.LintReport)
 	encoded, _ := json.Marshal(report)
 	return string(encoded)
-}
-
-func sanitizeNotes(notes []types.HandoffNote) []types.HandoffNote {
-	var out []types.HandoffNote
-	for _, n := range notes {
-		out = append(out, types.HandoffNote{ID: sanitizePromptText(n.ID), File: sanitizePromptText(n.File), Line: n.Line, Problem: sanitizePromptMultilineText(n.Problem), RightLooksLike: sanitizePromptMultilineText(n.RightLooksLike)})
-	}
-	return out
 }
 
 type deepReviewInput struct {

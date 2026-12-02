@@ -41,15 +41,3 @@ the author to remove or semantically refine a same-pattern test encountered
 directly within the accepted change's scope, but do not turn an ordinary change
 into an unrelated repository-wide cleanup.
 `
-
-// LateRepairPrompt prepends Rule only to centrally classified late-repair
-// phases that may need to change tests. The caller supplies the phase's own
-// prompt so repair roles retain their focused task instructions.
-func LateRepairPrompt(phase, prompt string) string {
-	switch phase {
-	case "ci", "rebase":
-		return Rule + "\n" + prompt
-	default:
-		return prompt
-	}
-}

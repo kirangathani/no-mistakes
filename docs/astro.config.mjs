@@ -29,14 +29,9 @@ export default defineConfig({
           items: [
             { label: "The Gate Model", slug: "concepts/gate-model" },
             { label: "Pipeline", slug: "concepts/pipeline" },
-            { label: "Auto-Fix Loop", slug: "concepts/auto-fix" },
             {
               label: "The Review Conversation",
               slug: "concepts/review-conversation",
-            },
-            {
-              label: "Review Handoff Reports",
-              slug: "concepts/review-handoff-reports",
             },
             { label: "Daemon & Worktrees", slug: "concepts/daemon" },
           ],

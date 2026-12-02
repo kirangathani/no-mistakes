@@ -47,7 +47,8 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		}
 	}
 
-	// Commit any uncommitted changes from pipeline agents or the formatter. Test
+	// Commit the formatter's output (no agent outside Document may leave changes;
+	// see pipeline.noWriteAgent). Test
 	// evidence is deliberately not among them: it is collected outside the
 	// worktree and published to the orphan evidence branch (internal/evidence),
 	// so no artifact ever enters the pushed branch or the default branch's history.
@@ -60,7 +61,7 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		if err := stagePipelineChanges(sctx); err != nil {
 			return nil, fmt.Errorf("stage agent changes: %w", err)
 		}
-		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: apply agent fixes", sctx.Log); err != nil {
+		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: commit formatter output", sctx.Log); err != nil {
 			return nil, fmt.Errorf("commit agent changes: %w", err)
 		}
 		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)

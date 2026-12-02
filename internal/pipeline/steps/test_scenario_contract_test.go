@@ -183,8 +183,8 @@ func TestTestStep_FailingBaselineStillRunsEvidenceTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !outcome.NeedsApproval || !outcome.AutoFixable || outcome.ExitCode != 7 {
-		t.Fatalf("outcome = %+v, want blocking auto-fixable baseline failure", outcome)
+	if !outcome.NeedsApproval || outcome.ExitCode != 7 {
+		t.Fatalf("outcome = %+v, want blocking baseline failure", outcome)
 	}
 	if findings.Verdict != types.TestVerdictGo || len(findings.Scenarios) != 1 {
 		t.Fatalf("evidence contract was not retained: %+v", findings)
@@ -512,8 +512,10 @@ func TestTestStep_NoLiveSurfaceCIWorkflowAsksUser(t *testing.T) {
 	if !strings.Contains(matched.Description, "CI workflow YAML has no running product no-mistakes can drive") {
 		t.Fatalf("finding omitted the scenario reason: %q", matched.Description)
 	}
-	if len(types.AutoFixableFindings(findings).Items) != 0 {
-		t.Fatalf("no-surface must not be auto-fixable, got %s", outcome.Findings)
+	for _, item := range findings.Items {
+		if item.ActionOrDefault() == types.ActionAutoFix {
+			t.Fatalf("no-surface must not be auto-fixable, got %s", outcome.Findings)
+		}
 	}
 }
 

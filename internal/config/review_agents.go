@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -10,23 +11,24 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// Review-loop role keys. The base roles serve every round. The *_after_round
-// roles are opt-in later-round overlays: unset, every round keeps running on
+// Review-loop role keys. The base role serves every round. The *_after_round
+// role is an opt-in later-round overlay: unset, every round keeps running on
 // the base role exactly as before.
 const (
 	RoleReviewer           = "reviewer"
-	RoleFixer              = "fixer"
 	RoleReviewerAfterRound = "reviewer_after_round"
-	RoleFixerAfterRound    = "fixer_after_round"
 )
 
 // ReviewAgentRoles lists every valid review_agents key in a stable order.
-var ReviewAgentRoles = []string{RoleReviewer, RoleFixer, RoleReviewerAfterRound, RoleFixerAfterRound}
+var ReviewAgentRoles = []string{RoleReviewer, RoleReviewerAfterRound}
+
+// retiredReviewAgentRoles are the fixer roles. No Mistakes runs no fixer, so an
+// existing entry still parses and is ignored with a warning. Do not repurpose.
+var retiredReviewAgentRoles = []string{"fixer", "fixer_after_round"}
 
 // baseRoleFor names the role an *_after_round entry takes over from.
 var baseRoleFor = map[string]string{
 	RoleReviewerAfterRound: RoleReviewer,
-	RoleFixerAfterRound:    RoleFixer,
 }
 
 // ReviewAgent pins one review-loop role to an explicit harness. Empty model or
@@ -55,6 +57,10 @@ func (e ReviewAgent) TakesOverFromRound() int {
 
 func validateReviewAgents(roles map[string]ReviewAgent) error {
 	for role, entry := range roles {
+		if slices.Contains(retiredReviewAgentRoles, role) {
+			slog.Warn("review_agents." + role + " is retired: no-mistakes runs no fixer agent and this setting has no effect")
+			continue
+		}
 		if !slices.Contains(ReviewAgentRoles, role) {
 			return fmt.Errorf("invalid review_agents role %q (valid: %s)", role, strings.Join(ReviewAgentRoles, ", "))
 		}

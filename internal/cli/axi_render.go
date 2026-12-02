@@ -81,8 +81,9 @@ type logRow struct {
 	Line string `toon:"line"`
 }
 
-// fixRow is one fix the pipeline applied: the step it ran under and the
-// agent's one-line summary of the change.
+// fixRow is one commit the pipeline made on top of the change (only the
+// Document step commits now; older runs also carry fix rounds): the step it
+// ran under and the agent's one-line summary.
 type fixRow struct {
 	Step    string `toon:"step"`
 	Summary string `toon:"summary"`
@@ -105,7 +106,6 @@ type stepView struct {
 	AgentPID         *int
 	RoundCount       int
 	FixRoundCount    int
-	AutoFixLimit     int
 	PendingFixSource string
 	QuietWarning     time.Duration
 	SkipReason       string
@@ -164,7 +164,6 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 			AgentPID:         s.AgentPID,
 			RoundCount:       s.RoundCount,
 			FixRoundCount:    s.FixRoundCount,
-			AutoFixLimit:     s.AutoFixLimit,
 			PendingFixSource: s.PendingFixSource,
 			WorkScope:        s.WorkScope,
 			SkipReason:       s.SkipReason,
@@ -205,9 +204,6 @@ func runViewFromDB(r *db.Run, steps []*db.StepResult, database *db.DB) runView {
 			RoundStartedAt: s.RoundStartedAt,
 			LastActivityAt: s.LastActivityAt,
 			AgentPID:       s.AgentPID,
-		}
-		if s.AutoFixLimit != nil {
-			sv.AutoFixLimit = *s.AutoFixLimit
 		}
 		if s.SkipReason != nil {
 			sv.SkipReason = *s.SkipReason
@@ -315,86 +311,6 @@ func (rv runView) liveEvidenceSource() string {
 		return parsed.EvidenceSource
 	}
 	return ""
-}
-
-// handoffNoteRow is one note the reviewer recorded instead of reporting it as
-// a finding, as rendered under the review step.
-type handoffNoteRow struct {
-	ID      string `toon:"id"`
-	File    string `toon:"file"`
-	Problem string `toon:"problem"`
-	Right   string `toon:"right_looks_like"`
-	Outcome string `toon:"outcome"`
-}
-
-// handoffReportRows renders the review step's doc and lint reports: what left
-// the findings list, and what the owning step did with each note.
-//
-// It reads the same step findings payloads `axi` already carries, so there is
-// no second channel that could disagree with the durable record. Empty for a
-// run whose reviewer recorded nothing, and for every run recorded before the
-// reports existed.
-func (rv runView) handoffReportRows() (doc, lint []handoffNoteRow) {
-	var docNotes, lintNotes []types.HandoffNote
-	var outcomes []types.HandoffOutcome
-	for _, s := range rv.Steps {
-		if s.FindingsJSON == "" {
-			continue
-		}
-		parsed, err := types.ParseFindingsJSON(s.FindingsJSON)
-		if err != nil {
-			continue
-		}
-		switch s.Name {
-		case string(types.StepReview):
-			docNotes, lintNotes = parsed.DocReport, parsed.LintReport
-		case string(types.StepDocument), string(types.StepLint):
-			outcomes = append(outcomes, parsed.AppliedNotes...)
-		}
-	}
-	return handoffRows(docNotes, outcomes), handoffRows(lintNotes, outcomes)
-}
-
-func handoffRows(notes []types.HandoffNote, outcomes []types.HandoffOutcome) []handoffNoteRow {
-	if len(notes) == 0 {
-		return nil
-	}
-	rows := make([]handoffNoteRow, 0, len(notes))
-	for _, note := range notes {
-		where := note.File
-		if where != "" && note.Line > 0 {
-			where = fmt.Sprintf("%s:%d", where, note.Line)
-		}
-		rows = append(rows, handoffNoteRow{
-			ID:      note.ID,
-			File:    where,
-			Problem: note.Problem,
-			Right:   note.RightLooksLike,
-			Outcome: handoffOutcomeLabel(outcomes, note.ID),
-		})
-	}
-	return rows
-}
-
-// handoffOutcomeLabel reports what the owning step did with one note. A note
-// whose step has not run yet reads as pending rather than dropped.
-func handoffOutcomeLabel(outcomes []types.HandoffOutcome, id string) string {
-	for _, o := range outcomes {
-		if !strings.EqualFold(strings.TrimSpace(o.ID), strings.TrimSpace(id)) {
-			continue
-		}
-		if o.Applied {
-			if note := strings.TrimSpace(o.Note); note != "" {
-				return "applied: " + note
-			}
-			return "applied"
-		}
-		if note := strings.TrimSpace(o.Note); note != "" {
-			return "not applied: " + note
-		}
-		return "not applied"
-	}
-	return "pending the owning step"
 }
 
 // findingsTally summarizes a run's findings across all steps by action, so an
@@ -521,9 +437,6 @@ func (s stepView) roundSummary() string {
 			attempt++
 		}
 		if s.PendingFixSource == db.RoundSelectionSourceAutoFix {
-			if s.AutoFixLimit > 0 {
-				return fmt.Sprintf("auto-fix %d/%d", attempt, s.AutoFixLimit)
-			}
 			return fmt.Sprintf("auto-fix %d", attempt)
 		}
 		if attempt > 0 {
@@ -626,16 +539,6 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 		}
 	}
 	fields = append(fields, toon.Field{Key: "steps", Value: rows})
-	// The review step's handoff reports: wording and lint-catchable notes it
-	// recorded instead of parking the run, with what the owning step did.
-	if docNotes, lintNotes := rv.handoffReportRows(); len(docNotes) > 0 || len(lintNotes) > 0 {
-		if len(docNotes) > 0 {
-			fields = append(fields, toon.Field{Key: "doc_report", Value: docNotes})
-		}
-		if len(lintNotes) > 0 {
-			fields = append(fields, toon.Field{Key: "lint_report", Value: lintNotes})
-		}
-	}
 	if skips := rv.automaticSkips(); len(skips) > 0 {
 		fields = append(fields, toon.Field{Key: "automatic_skips", Value: skips})
 	}
@@ -664,7 +567,7 @@ func (rv runView) automaticSkips() []automaticSkipRow {
 func gateFields(gate stepView) []toon.Field {
 	help := []string{
 		"Run `no-mistakes axi respond --action approve` to accept this step and continue",
-		"Run `no-mistakes axi respond --action fix --findings <ids>` to have the pipeline fix the selected findings (do not edit files yourself)",
+		"To address findings, fix them yourself in your worktree, commit, and run `no-mistakes axi run --intent \"...\"`: the new run validates the new head. No Mistakes has no fixer and never fixes your code",
 	}
 	// A review parked in waiting-on-answers is not asking for a verdict: its
 	// reviewer asked questions and cannot finish without them. Approving or
@@ -676,20 +579,20 @@ func gateFields(gate stepView) []toon.Field {
 	if pipeline.HasUnansweredReviewQuestion(gate.FindingsJSON) {
 		help = append([]string{
 			"This review is waiting on answers to the question(s) its reviewer asked; each is a `question-<id>` finding below. Answer each with `no-mistakes axi answer --question <id> --answer \"<one of its options>\"` and the same reviewer resumes and finishes its pass",
-			"Do not approve or fix to get past a review question: that throws away the paused review pass instead of answering it",
+			"Do not approve or re-attach to get past a review question: that throws away the paused review pass instead of answering it",
 		}, help...)
 	}
 	if pipeline.HasProtectedPathRefusal(gate.FindingsJSON) {
 		help = []string{
 			"Protected-path refusals require an explicit operator response; Approve is rejected.",
-			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `no-mistakes axi respond --action fix` to retry the refused step, including its commit and publication.",
+			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `no-mistakes axi respond --action retry` to re-run the refused step, including its commit and publication.",
 		}
 	}
 	skip := "Run `no-mistakes axi respond --action skip` to skip this step"
 	if pipeline.HasUnvalidatedWorkRefusal(gate.FindingsJSON) {
 		help = []string{
 			"Approve is rejected: the run worktree holds work a timed-out Test agent left that no Test turn validated, and approval would publish it. The findings name that work and how to inspect it.",
-			"Run `no-mistakes axi respond --action fix --findings <ids>` to validate that work (do not edit files yourself), or `no-mistakes axi abort` to stop the run",
+			"Run `no-mistakes axi respond --action retry` to re-run Test over that work (do not edit files in the run worktree), or `no-mistakes axi abort` to stop the run",
 		}
 		skip = "Do not skip this step: the steps after Test would commit and publish the unvalidated work, so skipping needs the operator's explicit decision"
 	}
@@ -697,7 +600,7 @@ func gateFields(gate stepView) []toon.Field {
 		skip,
 		fmt.Sprintf("Run `%s` to read the complete step summary and log", axiLogsFullCommand(gate.Name, "")),
 		"A long-running call is working, not stalled - background it if your harness needs to, but the run never advances past a gate on its own. Read every return; on a `gate:`, respond; loop until an `outcome:`.",
-		preserveGateFixCommitsGuidance,
+		preservePipelineCommitsGuidance,
 	))
 }
 
@@ -719,12 +622,6 @@ func gateFieldsWithHelp(gate stepView, help []string) []toon.Field {
 	}
 	if parsed.RiskLevel != "" {
 		gfields = append(gfields, toon.Field{Key: "risk", Value: parsed.RiskLevel})
-	}
-	// Point-of-use reminder at the review gate: review auto-fix defaults to
-	// disabled, so agents should expect blocking and ask-user findings to park
-	// unless config explicitly opts back in.
-	if gate.Name == string(types.StepReview) {
-		gfields = append(gfields, toon.Field{Key: "note", Value: "Review auto-fix is disabled by default (`auto_fix.review: 0`; a repo or global `auto_fix.review > 0` override re-enables it), so blocking and ask-user review findings park for your decision rather than being silently self-fixed."})
 	}
 	gfields = append(gfields, toon.Field{Key: "findings", Value: findingRows(parsed.Items)})
 

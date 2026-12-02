@@ -25,7 +25,7 @@ import (
 
 // --- RunManager integration tests ---
 
-func TestValidateRecoveredSessionProviders_RejectsUnavailableFixerProvider(t *testing.T) {
+func TestValidateRecoveredSessionProviders_IgnoresARetiredFixerSession(t *testing.T) {
 	database, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func TestValidateRecoveredSessionProviders_RejectsUnavailableFixerProvider(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.UpsertRunAgentSession(run.ID, string(pipeline.SessionRoleFixer), "codex", "fixer-session"); err != nil {
+	if err := database.UpsertRunAgentSession(run.ID, "review-fixer", "codex", "fixer-session"); err != nil {
 		t.Fatal(err)
 	}
 	claude, err := agent.New(types.AgentClaude, "claude", nil)
@@ -47,8 +47,16 @@ func TestValidateRecoveredSessionProviders_RejectsUnavailableFixerProvider(t *te
 		t.Fatal(err)
 	}
 	defer claude.Close()
-	if err := validateRecoveredSessionProviders(database, run.ID, claude); err == nil || !strings.Contains(err.Error(), `session provider "codex" is no longer configured`) {
-		t.Fatalf("validate recovered fixer provider error = %v", err)
+	// An older daemon's fixer session is never resumed, so an unconfigured
+	// provider on it must not fail recovery.
+	if err := validateRecoveredSessionProviders(database, run.ID, claude); err != nil {
+		t.Fatalf("a retired fixer session failed recovery: %v", err)
+	}
+	if err := database.UpsertRunAgentSession(run.ID, "unknown-role", "claude", "other-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRecoveredSessionProviders(database, run.ID, claude); err == nil || !strings.Contains(err.Error(), `unknown session role "unknown-role"`) {
+		t.Fatalf("validate recovered unknown role error = %v", err)
 	}
 }
 

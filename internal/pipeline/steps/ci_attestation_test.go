@@ -3,7 +3,6 @@ package steps
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -232,7 +231,7 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 	t.Run("existing_attestation_is_rebound", func(t *testing.T) {
 		t.Parallel()
 		host := &attestationTestHost{title: "fix: ci", body: compliantPipelineBody(t, originalHead)}
-		if err := restampPRAttestation(context.Background(), host, pr, repairHead, nil); err != nil {
+		if err := restampPRAttestationWithSteps(context.Background(), host, pr, repairHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 1 {
@@ -246,7 +245,7 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 		}
 
 		secondHead := strings.Repeat("ef", 20)
-		if err := restampPRAttestation(context.Background(), host, pr, secondHead, nil); err != nil {
+		if err := restampPRAttestationWithSteps(context.Background(), host, pr, secondHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 2 {
@@ -267,7 +266,7 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 		t.Parallel()
 		const foreign = "a regular pull request with no pipeline section"
 		host := &attestationTestHost{title: "feat: hand rolled", body: foreign}
-		if err := restampPRAttestation(context.Background(), host, pr, repairHead, nil); err != nil {
+		if err := restampPRAttestationWithSteps(context.Background(), host, pr, repairHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 0 {
@@ -294,7 +293,7 @@ func TestRestampPRAttestation_PreservesContentEditedWhilePreparingRewrite(t *tes
 		bodyAfterFirstRead: concurrentBody,
 	}
 
-	if err := restampPRAttestation(context.Background(), host, &scm.PR{Number: "42"}, repairHead, nil); err != nil {
+	if err := restampPRAttestationWithSteps(context.Background(), host, &scm.PR{Number: "42"}, repairHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	if host.reads < 4 {
@@ -328,7 +327,7 @@ func TestRestampPRAttestation_RetriesAndRequiresSettlement(t *testing.T) {
 			body:        compliantPipelineBody(t, testPipelineHeadSHA),
 			failUpdates: 2,
 		}
-		if err := restampPRAttestation(context.Background(), host, pr, repairHead, nil); err != nil {
+		if err := restampPRAttestationWithSteps(context.Background(), host, pr, repairHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 3 {
@@ -345,7 +344,7 @@ func TestRestampPRAttestation_RetriesAndRequiresSettlement(t *testing.T) {
 			body:        compliantPipelineBody(t, testPipelineHeadSHA),
 			failUpdates: 3,
 		}
-		err := restampPRAttestation(context.Background(), host, pr, repairHead, nil)
+		err := restampPRAttestationWithSteps(context.Background(), host, pr, repairHead, nil, nil, pipelineAttestationPolicy{})
 		if err == nil || !strings.Contains(err.Error(), "failed after 3 attempts") {
 			t.Fatalf("restamp error = %v, want exhausted settlement error", err)
 		}
@@ -364,182 +363,14 @@ func TestRestampPRAttestation_MissingReaderIsSkipped(t *testing.T) {
 	t.Parallel()
 	pr := &scm.PR{Number: "42", URL: "https://bitbucket.org/test/repo/pull-requests/42"}
 	var logs []string
-	err := restampPRAttestation(context.Background(), &readerlessHost{}, pr, strings.Repeat("ab", 20), func(s string) {
+	err := restampPRAttestationWithSteps(context.Background(), &readerlessHost{}, pr, strings.Repeat("ab", 20), nil, func(s string) {
 		logs = append(logs, s)
-	})
+	}, pipelineAttestationPolicy{})
 	if err != nil {
 		t.Fatalf("missing reader must skip, not fail: %v", err)
 	}
 	if len(logs) != 1 || !strings.Contains(logs[0], "cannot read PR content") {
 		t.Fatalf("skip warning = %q, want a missing-reader warning", logs)
-	}
-}
-
-func TestCIStep_PublishRepairRebindsAttestationAcrossRepairPushes(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	original := compliantPipelineBody(t, f.headSHA)
-	bodyFile := filepath.Join(t.TempDir(), "pr-body.md")
-	if err := os.WriteFile(bodyFile, []byte(original), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	logFile := filepath.Join(t.TempDir(), "gh.log")
-	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
-	env := fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`)
-	f.sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
-		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
-		"FAKE_CLI_PR_TITLE=fix: ci",
-		"FAKE_CLI_LOG="+logFile,
-	)
-	f.sctx.Ctx = context.Background()
-	writeCIFix(f.dir)
-
-	repair, err := (&CIStep{}).commitRepair(f.sctx, "repair the failing check")
-	if err != nil {
-		t.Fatalf("commitRepair: %v\nlog:\n%s", err, f.log())
-	}
-	if !repair.HeadAdvanced || repair.Revalidate {
-		t.Fatalf("repair = %+v, want a published head advance", repair)
-	}
-	newHead := f.localHead(t)
-	if newHead == f.headSHA {
-		t.Fatal("expected a new repair commit")
-	}
-
-	updated := readFakeGHBodyArg(t, logFile)
-	if parsePipelineAttestationForTest(t, updated).HeadSHA != newHead {
-		t.Fatalf("published attestation head = %q, want the repair commit %q", parsePipelineAttestationForTest(t, updated).HeadSHA, newHead)
-	}
-	if got, out := runVerifyPy(t, updated, newHead); got != "success" {
-		t.Fatalf("attestation after a repair push must stay valid, got %s\n%s", got, out)
-	}
-	if got, out := runVerifyPy(t, original, newHead); got != "failure" {
-		t.Fatalf("the pre-repair attestation must fail at the new head, got %s\n%s", got, out)
-	}
-}
-
-func TestCIStep_UnsettledRepairPushParksImmediately(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	bodyFile := filepath.Join(t.TempDir(), "pr-body.md")
-	if err := os.WriteFile(bodyFile, []byte(compliantPipelineBody(t, f.headSHA)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
-	f.sctx.Env = append(f.sctx.Env,
-		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
-		"FAKE_CLI_PR_TITLE=fix: ci",
-		"FAKE_CLI_PR_EDIT_ERR=provider unavailable",
-	)
-
-	outcome, err := f.run(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome == nil || !outcome.NeedsApproval {
-		t.Fatalf("outcome = %#v, want unsettled push approval gate", outcome)
-	}
-	var findings Findings
-	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(findings.Summary, "attestation is unsettled") {
-		t.Fatalf("findings summary = %q, want settlement failure", findings.Summary)
-	}
-	if !strings.Contains(f.log(), "CI repair push is not settled") {
-		t.Fatalf("log did not report unsettled push:\n%s", f.log())
-	}
-}
-
-func TestCIStep_PublishRepairFailsWhenAttestationCannotSettle(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	bodyFile := filepath.Join(t.TempDir(), "pr-body.md")
-	if err := os.WriteFile(bodyFile, []byte(compliantPipelineBody(t, f.headSHA)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
-	f.sctx.Env = append(fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`),
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
-		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
-		"FAKE_CLI_PR_TITLE=fix: ci",
-		"FAKE_CLI_PR_EDIT_ERR=provider unavailable",
-	)
-	f.sctx.Ctx = context.Background()
-	writeCIFix(f.dir)
-
-	repair, err := (&CIStep{}).commitRepair(f.sctx, "repair the failing check")
-	if err == nil || !strings.Contains(err.Error(), "failed after 3 attempts") {
-		t.Fatalf("commitRepair error = %v, want unsettled attestation failure", err)
-	}
-	if repair.HeadAdvanced {
-		t.Fatalf("repair = %+v, must not report a successfully settled repair", repair)
-	}
-	newHead := f.localHead(t)
-	if newHead == f.headSHA {
-		t.Fatal("expected the repair push to advance before settlement failed")
-	}
-	body, err := os.ReadFile(bodyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := runVerifyPy(t, string(body), newHead); got != "failure" {
-		t.Fatal("failed PR edit unexpectedly settled the attestation")
-	}
-}
-
-// This fixture has no available GitLab host, so publication skips attestation
-// interaction. GitLab with an available host supports raw reads and restamping;
-// provider identity alone no longer causes the skip.
-func TestCIStep_PublishRepairSkipsAttestationForNonGitHubProvider(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	gitlabPR := "https://gitlab.com/test/repo/-/merge_requests/42"
-	f.sctx.Repo.UpstreamURL = "https://gitlab.com/test/repo.git"
-	f.sctx.Run.PRURL = &gitlabPR
-	writeCIFix(f.dir)
-
-	repair, err := (&CIStep{}).commitRepair(f.sctx, "repair the failing check")
-	if err != nil {
-		t.Fatalf("commitRepair: %v\nlog:\n%s", err, f.log())
-	}
-	if !repair.HeadAdvanced || repair.Revalidate {
-		t.Fatalf("repair = %+v, want a published head advance without attestation", repair)
-	}
-	if strings.Contains(f.log(), "pipeline attestation") || strings.Contains(f.log(), "attestation rebind") {
-		t.Fatalf("expected no attestation interaction at all for a non-GitHub provider:\n%s", f.log())
-	}
-}
-
-func TestCIStep_PublishRepairDoesNotMintAttestation(t *testing.T) {
-	f := newCIRepairFixture(t, false, writeCIFix)
-	const foreign = "a regular pull request with no pipeline section"
-	bodyFile := filepath.Join(t.TempDir(), "pr-body.md")
-	if err := os.WriteFile(bodyFile, []byte(foreign), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	logFile := filepath.Join(t.TempDir(), "gh.log")
-	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
-	env := fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`)
-	f.sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
-		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
-		"FAKE_CLI_PR_TITLE=feat: hand rolled",
-		"FAKE_CLI_LOG="+logFile,
-	)
-	f.sctx.Ctx = context.Background()
-	writeCIFix(f.dir)
-
-	repair, err := (&CIStep{}).commitRepair(f.sctx, "repair the failing check")
-	if err != nil {
-		t.Fatalf("commitRepair: %v\nlog:\n%s", err, f.log())
-	}
-	if !repair.HeadAdvanced {
-		t.Fatal("expected the repair to publish")
-	}
-	if logData, err := os.ReadFile(logFile); err == nil && strings.Contains(string(logData), "stdin --body ") {
-		t.Fatalf("must not write a PR body when no attestation was present:\n%s", logData)
-	}
-	newHead := f.localHead(t)
-	if got, out := runVerifyPy(t, foreign, newHead); got != "failure" {
-		t.Fatalf("a PR not raised through no-mistakes must still fail after a push, got %s\n%s", got, out)
 	}
 }
 

@@ -17,9 +17,8 @@ import (
 //
 // A review parks on the questions its reviewer asked; a park lasts tens of
 // minutes to hours, so a restart inside that window is exactly what Resume
-// exists for. Resume's ActionAnswer branch sets `answering` and deliberately
-// leaves `fixing` false, because no code changed - so a trigger derived from
-// Fixing alone labelled the finalize round "initial" and left step_rounds
+// exists for. Resume's ActionAnswer branch sets `answering`, and a trigger
+// derived from anything else labelled the finalize round "initial" and left step_rounds
 // claiming the run had two initial review rounds. That is a durable wrong
 // label, rendered back into round-history prompt sections and the PR pipeline
 // summary, and nothing errors.
@@ -64,9 +63,6 @@ func TestExecutor_RecoveredAnswerRoundIsTriggeredAsAnAnswer(t *testing.T) {
 	step := &adaptiveCallStep{
 		name: types.StepReview,
 		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			if sctx.Fixing {
-				return nil, fmt.Errorf("an answer is not a fix round; Fixing must stay false")
-			}
 			if !sctx.FinalizingAnswers {
 				return nil, fmt.Errorf("recovered answer round did not reach the step as a finalize turn")
 			}
@@ -74,14 +70,14 @@ func TestExecutor_RecoveredAnswerRoundIsTriggeredAsAnAnswer(t *testing.T) {
 			return &StepOutcome{}, nil
 		},
 	}
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{Review: 2}}, newFakeSessionAgent(), []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), []Step{step}, nil)
 
 	done := make(chan error, 1)
 	go func() { done <- exec.Resume(context.Background(), run, repo, t.TempDir()) }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err == nil {
+		if err := exec.Respond(types.StepReview, types.ActionAnswer); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -124,8 +120,8 @@ func TestExecutor_RecoveredAnswerRoundIsTriggeredAsAnAnswer(t *testing.T) {
 //
 // Only the review step owns a question channel, so any other step receiving
 // this action would re-execute with review semantics it does not implement -
-// SkipFixExecution, FinalizingAnswers and an "answer" round on a step that has
-// no reviewer to resume. It therefore fails closed.
+// FinalizingAnswers and an "answer" round on a step that has no reviewer to
+// resume. It therefore fails closed.
 //
 // This replaces a test that asserted only that types.ActionAnswer differs from
 // the two verdict constants, which could not fail for any change to the
@@ -140,7 +136,7 @@ func TestExecutor_AnswerActionIsRefusedForAnyStepButReview(t *testing.T) {
 	go func() { done <- exec.Execute(context.Background(), run, repo, t.TempDir()) }()
 	waitForStepStatus(t, database, run.ID, types.StepDocument, types.StepStatusAwaitingApproval)
 
-	if err := exec.Respond(types.StepDocument, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepDocument, types.ActionAnswer); err != nil {
 		t.Fatalf("Respond() error = %v", err)
 	}
 
@@ -166,26 +162,13 @@ func TestExecutor_AnswerActionIsRefusedForAnyStepButReview(t *testing.T) {
 	}
 }
 
-// TestExecutor_RecoveredAnswerRoundInheritsAFixReviewGatesContext drives the
-// case the sibling test above cannot: a gate that parked as fix_review, not
-// awaiting_approval.
-//
-// A question can be asked by a rereview INSIDE a fix round, so the gate parks as
-// fix_review carrying the question finding. The live answer path leaves
-// sctx.Fixing set and adds SkipFixExecution, so the finalize turn re-parks as
-// fix_review. Resume's branch built its state with fixing false and no skip
-// flag, so the identical state re-parked as awaiting_approval - and that label
-// is exactly what the automatic resolvers branch on: they approve a fix_review
-// gate but send FIX for an awaiting_approval one, so after a restart --yes and
-// yolo spent an extra pipeline-authored fix round on a gate that had already
-// converged.
-//
-// Two things must hold together, which is why one test covers both: the
-// inherited context must NOT re-run the fixer over already-fixed code, and the
-// round must still be labelled an answer rather than an auto_fix - the trigger
-// switch tested sctx.Fixing first, so inheriting the context without reordering
-// it would persist a human's answer as a pipeline fix round.
-func TestExecutor_RecoveredAnswerRoundInheritsAFixReviewGatesContext(t *testing.T) {
+// TestExecutor_RecoveredLegacyFixReviewGateAnswerIsAnAnswerRound drives the
+// case the sibling test above cannot: a gate an older daemon parked as
+// fix_review, not awaiting_approval, after a fix round whose rereview asked a
+// question. Nothing writes that status any more, but such a gate can still be
+// on disk across an upgrade and must still be recoverable: the answer re-enters
+// the review as a finalize turn, labelled an answer, never a fix round.
+func TestExecutor_RecoveredLegacyFixReviewGateAnswerIsAnAnswerRound(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	if err := database.UpdateRunStatus(run.ID, types.RunRunning); err != nil {
 		t.Fatal(err)
@@ -228,27 +211,24 @@ func TestExecutor_RecoveredAnswerRoundInheritsAFixReviewGatesContext(t *testing.
 	}
 
 	finalized := make(chan struct{})
-	var sawFixing, sawSkipFix bool
 	step := &adaptiveCallStep{
 		name: types.StepReview,
 		fn: func(sctx *StepContext) (*StepOutcome, error) {
 			if !sctx.FinalizingAnswers {
 				return nil, fmt.Errorf("recovered answer round did not reach the step as a finalize turn")
 			}
-			sawFixing = sctx.Fixing
-			sawSkipFix = sctx.SkipFixExecution
 			close(finalized)
 			return &StepOutcome{}, nil
 		},
 	}
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{Review: 2}}, newFakeSessionAgent(), []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), []Step{step}, nil)
 
 	done := make(chan error, 1)
 	go func() { done <- exec.Resume(context.Background(), run, repo, t.TempDir()) }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err == nil {
+		if err := exec.Respond(types.StepReview, types.ActionAnswer); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -270,22 +250,13 @@ func TestExecutor_RecoveredAnswerRoundInheritsAFixReviewGatesContext(t *testing.
 		t.Fatal("recovered executor timed out")
 	}
 
-	// The context the live path would have handed in.
-	if !sawFixing {
-		t.Fatal("the recovered answer round dropped the fix_review gate's fixing context, so it would re-park as awaiting_approval")
-	}
-	// ...and the half that stops it re-running the fixer on already-fixed code.
-	if !sawSkipFix {
-		t.Fatal("the recovered answer round inherited fixing without SkipFixExecution, so the fixer would re-run over already-fixed code")
-	}
-
 	rounds, err := database.GetRoundsByStep(stepResult.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := rounds[len(rounds)-1]
 	if last.Trigger != "answer" {
-		t.Fatalf("recovered finalize round trigger = %q, want \"answer\"; the inherited fix context must not relabel a human's answer", last.Trigger)
+		t.Fatalf("recovered finalize round trigger = %q, want \"answer\"; a legacy fix_review gate must not relabel a human's answer", last.Trigger)
 	}
 	if last.IsFixRound() {
 		t.Fatal("the recovered answer round reads as a fix round")
@@ -358,14 +329,14 @@ func TestExecutor_RecoveredAnswerRoundKeepsTheOutstandingFindings(t *testing.T) 
 			return &StepOutcome{}, nil
 		},
 	}
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{Review: 0}}, newFakeSessionAgent(), []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), []Step{step}, nil)
 
 	done := make(chan error, 1)
 	go func() { done <- exec.Resume(context.Background(), run, repo, t.TempDir()) }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err == nil {
+		if err := exec.Respond(types.StepReview, types.ActionAnswer); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -380,8 +351,9 @@ func TestExecutor_RecoveredAnswerRoundKeepsTheOutstandingFindings(t *testing.T) 
 	}
 
 	// The step must NOT complete: f-1 was selected for a fix and never
-	// positively verified, so it is still outstanding and still parks.
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
+	// positively verified, so it is still outstanding and still parks - as an
+	// ordinary gate, since nothing writes fix_review any more.
+	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
 	got, err := database.GetStepsByRun(run.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +362,7 @@ func TestExecutor_RecoveredAnswerRoundKeepsTheOutstandingFindings(t *testing.T) 
 		t.Fatalf("the recovered answer round dropped the outstanding findings: %+v", got)
 	}
 
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionApprove); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	select {

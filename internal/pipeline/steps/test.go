@@ -58,84 +58,6 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		}
 	}
 
-	// In fix mode, ask agent to fix test failures first.
-	//
-	// Targeted-validation rules (reproduce the specific failure, focused
-	// re-verification only, never a complete repository suite) are a product
-	// contract: local Test proves the requested intent, while remote CI owns
-	// broad regression and remains mandatory before a PR is ready. A forensic
-	// audit measured ~82 minutes of local complete-suite walks on one repair
-	// path when prompts only said "run the tests" / "relevant". This is a
-	// prompt contract, not an enforced sandbox - the agent has free shell
-	// access - so the pinned regression tests guard the wording, not the
-	// runtime. Process-group reaping on clean exit (#357) remains the lifecycle
-	// safety net when agents do spawn test workers; it is not a reason to force
-	// a deterministic full-suite commands.test override.
-	// Captured inside the fix turn, before commitAgentFixes stages and commits:
-	// detectNewTestFiles reads uncommitted status, so the evidence turn that
-	// follows can no longer see a test file the fixer already committed.
-	var newTestsFromFix []string
-	var fixSummary string
-	var repairCut error
-	if sctx.Fixing && onlyTestBudgetCutFindings(sctx.PreviousFindings) {
-		sctx.Log("fix selection holds only the Test agent budget cut; re-running validation without a repair turn...")
-		fixSummary = NoChangesAppliedSummary
-	} else if sctx.Fixing {
-		historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + userIntentPromptSection(sctx) + planSection + testguidance.Rule
-		fixPrompt := fmt.Sprintf(
-			`Fix the failing tests in this repository. Reproduce the specific failure, identify the root cause, and fix either the tests or the code so that failure passes.
-
-Context:
-- branch: %s
-- base commit: %s
-- target commit: %s
-
-Rules:
-- Make the smallest correct root-cause fix.
-- Do not refactor beyond what is needed for that root-cause fix.
-- If tests fail, determine whether the problem is a real product/code failure, a setup/environment problem you can fix, or a flaky/infrastructure issue.
-- Do NOT run linters, formatters, or static analysis tools.
-- Reproduce the specific failing case first (the exact test, package, script, or check named in the findings), then re-run only that focused verification after the fix.
-- Do NOT run the complete repository test suite. Local Test is targeted validation of the failure and the requested intent; remote CI owns broad regression and remains mandatory before a PR is ready.
-- A generic driver or user instruction asking for broad or full-suite confirmation does NOT override this product boundary. Keep verification focused on the failure and intent.
-- Never treat "do not run everything" as permission to run nothing: if you cannot reproduce or re-verify with a targeted check, report that honestly in the summary rather than inventing a full-suite pass.
-- Before finishing, remove any transient artifacts your testing created in the working tree (downloaded models, caches, build outputs, large binaries, or generated data directories) so they are not committed and pushed. Do not remove intentional source or test-file changes. Do not remove dependencies materialized by commands.prepare; later configured commands share them.
-- Return JSON with a single "summary" field when you are done.
-- The summary must be one concise sentence fragment suitable for a git commit subject.
-- Keep the summary under 10 words.%s`,
-			sctx.Run.Branch,
-			baseSHA,
-			sctx.Run.HeadSHA,
-			historySection,
-		)
-		if repair := testRepairFindings(sctx.PreviousFindings); repair != "" {
-			fixPrompt += `
-
-Previous test findings to address:
-` + sanitizedPreviousFindingsForPrompt(repair)
-		}
-		fixCtx, cancelFix, fixTimeout := testAgentContext(sctx)
-		summary, err := executeFixMode(sctx, s.Name(), fixExecutionOptions{
-			LogMessage:      "asking agent to fix test failures...",
-			Prompt:          fixPrompt,
-			FallbackSummary: "fix test failures",
-			AgentContext:    fixCtx,
-			AfterAgentRun: func(*agent.Result) error {
-				newTestsFromFix = detectNewTestFiles(ctx, sctx.WorkDir)
-				return nil
-			},
-		})
-		cancelFix()
-		if err != nil {
-			runErr := testAgentError(fixCtx, fixTimeout, "agent fix tests", err)
-			if !errors.Is(runErr, errTestAgentTimeout) {
-				return nil, runErr
-			}
-			repairCut = runErr
-		}
-		fixSummary = summary
-	}
-
 	tested := []string{}
 	var baselineFindings []Finding
 	var baselineSummary string
@@ -172,9 +94,6 @@ Previous test findings to address:
 	if delegatedSuite != "" {
 		sctx.Log(fmt.Sprintf("test.mode is weak: full test suite not run locally, delegated to CI: %s", delegatedSuite))
 	}
-	if repairCut != nil {
-		return testAgentTimeoutOutcome(sctx, repairCut, startHead, baselineFindings, baselineSummary, baselineExitCode), nil
-	}
 
 	evidenceDir := testEvidenceDir(sctx)
 	if evidenceDir == "" {
@@ -189,7 +108,7 @@ Previous test findings to address:
 	gate := resolveTestEvidenceGate(sctx, baseSHA, baselineExitCode != 0)
 	if gate.Source != types.TestEvidenceSourceAgent {
 		sctx.Log("skipping the live-evidence agent: " + gate.Reason)
-		return gatedTestOutcome(sctx, gate, tested, baselineFindings, baselineSummary, baselineExitCode, fixSummary, delegatedSuite)
+		return gatedTestOutcome(sctx, gate, tested, baselineFindings, baselineSummary, baselineExitCode, delegatedSuite)
 	}
 	if testCmd == "" {
 		sctx.Log("no test command configured, asking agent to run tests...")
@@ -214,7 +133,7 @@ Previous test findings to address:
 	if delegatedSuite != "" {
 		configuredTestCommand += fmt.Sprintf("\nThe full test suite `%s` was NOT run locally and must not be run: this repository delegates it to the pull request's CI. Do not claim it passed.\n", delegatedSuite)
 	}
-	trustedRunbook := trustedTestInstructionsSection(sctx) + budgetCutGuidanceSection(sctx)
+	trustedRunbook := trustedTestInstructionsSection(sctx)
 	fallbackGuidance := `- Never treat "do not run everything" as permission to run nothing: if no existing check drives a scenario, write or improve a focused test, perform manual verification with evidence, or report a warning finding that sufficient targeted evidence is not possible.
 - If sufficient evidence is not possible, report a warning finding explaining what evidence is missing and why the user needs to decide what to do. When the blocker is a host capability or OS permission the agent's own process lacks (for example, the Screen Recording permission macOS requires to capture a native GUI application), name the specific capability or permission and how to grant it so the user can enable it and re-run, instead of retrying blindly or failing opaquely.`
 	if sctx.Run.VerificationPlan != nil {
@@ -294,9 +213,7 @@ Rules:
 	findings, err := runTestAnalyzer(sctx, evidencePrompt)
 	if err != nil {
 		if errors.Is(err, errTestAgentTimeout) {
-			outcome := testAgentTimeoutOutcome(sctx, err, startHead, baselineFindings, baselineSummary, baselineExitCode)
-			outcome.FixSummary = fixSummary
-			return outcome, nil
+			return testAgentTimeoutOutcome(sctx, err, startHead, baselineFindings, baselineSummary, baselineExitCode), nil
 		}
 		return nil, err
 	}
@@ -315,12 +232,11 @@ Rules:
 	findings.Items = append(findings.Items, verdictFindings(findings)...)
 
 	needsApproval := hasBlockingFindings(findings.Items)
-	autoFixable := needsApproval
 
 	// Record any new test files the agent wrote as informational (no-op)
 	// findings. Their presence alone is not an actionable problem, so they
 	// must not force the test step into approval when tests pass (issue #140).
-	newTests := mergeNewTestFiles(newTestsFromFix, detectNewTestFiles(ctx, sctx.WorkDir))
+	newTests := detectNewTestFiles(ctx, sctx.WorkDir)
 	for _, f := range newTests {
 		findings.Items = append(findings.Items, Finding{
 			Severity:    "info",
@@ -333,10 +249,8 @@ Rules:
 	findingsJSON, _ := json.Marshal(findings)
 	return &pipeline.StepOutcome{
 		NeedsApproval: needsApproval,
-		AutoFixable:   autoFixable,
 		Findings:      string(findingsJSON),
 		ExitCode:      baselineExitCode,
-		FixSummary:    fixSummary,
 	}, nil
 }
 
@@ -564,26 +478,6 @@ func scenarioNameSuffix(scenarios []types.TestScenario, result, label string) st
 	return "; " + label + ": " + strings.Join(names, ", ")
 }
 
-// mergeNewTestFiles unions the test files a fix turn created with the ones
-// still uncommitted at the evidence turn, preserving order and dropping
-// duplicates. Both halves are needed: a fix turn's files are already committed
-// by the time the evidence turn looks (detectNewTestFiles reads uncommitted
-// status), and the evidence turn's own files were never in the fix turn's view.
-func mergeNewTestFiles(fromFix, fromEvidence []string) []string {
-	seen := make(map[string]bool, len(fromFix)+len(fromEvidence))
-	var merged []string
-	for _, group := range [][]string{fromFix, fromEvidence} {
-		for _, f := range group {
-			if seen[f] {
-				continue
-			}
-			seen[f] = true
-			merged = append(merged, f)
-		}
-	}
-	return merged
-}
-
 func testAgentContext(sctx *pipeline.StepContext) (context.Context, context.CancelFunc, time.Duration) {
 	timeout := config.DefaultTestAgentTimeout
 	if sctx != nil && sctx.Config != nil && sctx.Config.TestAgentTimeout > 0 {
@@ -605,7 +499,7 @@ var errTestAgentTimeout = errors.New("test agent timeout")
 // a failing command still needs the same waiver as any other Test gate, and a
 // fix round keeps the gate it was answering.
 func testAgentTimeoutOutcome(sctx *pipeline.StepContext, err error, startHead string, baseline []Finding, baselineSummary string, exitCode int) *pipeline.StepOutcome {
-	park := answeredTestGate(sctx)
+	var park Findings
 	cause := "This is a budget or provider-slowness cut, not a code failure."
 	if exitCode != 0 || hasBlockingFindings(park.Items) || park.Verdict == types.TestVerdictNoGo || park.Verdict == types.TestVerdictInconclusive {
 		cause = "The cut does not clear the findings reported alongside it."
@@ -619,7 +513,7 @@ func testAgentTimeoutOutcome(sctx *pipeline.StepContext, err error, startHead st
 				"Reported: %v. %s "+
 				"Re-running the same request costs another full budget, so no further attempt is made automatically. "+
 				"If this repository's targeted tests or evidence gathering routinely approach the default %s, raise test_agent_timeout in global config. "+
-				"Respond with fix to spend another budget: a repair turn runs only for selected findings other than this budget cut, then validation re-runs. Or abort and retry after raising the budget.",
+				"Fix what the findings name yourself, commit, and re-attach, or abort and re-attach after raising the budget.",
 			err, cause, config.DefaultTestAgentTimeout),
 	}}
 	validatedHead := park.TestedHeadSHA
@@ -635,7 +529,7 @@ func testAgentTimeoutOutcome(sctx *pipeline.StepContext, err error, startHead st
 			ID:          types.FindingIDTestAgentUnvalidatedWork,
 			Severity:    types.FindingSeverityError,
 			Action:      types.ActionAskUser,
-			Description: "Approval is refused: the run worktree at " + sctx.WorkDir + " holds work no Test turn validated, and the steps after Test would commit and publish it. It holds " + work + ". Respond with fix to validate it, or abort.",
+			Description: "Approval is refused: the run worktree at " + sctx.WorkDir + " holds work no Test turn validated, and the steps after Test would commit and publish it. It holds " + work + ". Respond with retry to re-run Test over it, or abort.",
 		})
 	}
 	park.Summary = strings.TrimSpace(strings.Join([]string{baselineSummary, "Test agent exceeded its invocation budget"}, "\n"))
@@ -651,95 +545,10 @@ func testAgentTimeoutOutcome(sctx *pipeline.StepContext, err error, startHead st
 	}
 }
 
-// answeredTestGate is what a fix round carries onto a budget-cut park from the
-// gate it answers: its selected and deferred findings, the last completed
-// evidence turn's verdict, scenarios, and tested head, and the head an earlier
-// cut measured unvalidated work from. The budget-cut findings and the
-// configured-command result are left out because this execution derives them
-// again, and IDs are cleared so the executor numbers the park without
-// colliding with them.
-func answeredTestGate(sctx *pipeline.StepContext) Findings {
-	var carried Findings
-	if !sctx.Fixing {
-		return carried
-	}
-	metadataSet := false
-	for _, raw := range []string{sctx.PreviousFindings, sctx.DeferredFindings} {
-		answered, err := types.ParseFindingsJSON(raw)
-		if err != nil {
-			continue
-		}
-		if !metadataSet {
-			carried = types.FindingsMetadata(answered)
-			metadataSet = true
-		}
-		for _, item := range answered.Items {
-			if slices.Contains(testBudgetCutIDs, item.ID) || item.Category == types.FindingCategoryTestCommand {
-				continue
-			}
-			item.ID = ""
-			carried.Items = append(carried.Items, item)
-		}
-	}
-	return carried
-}
-
 // testBudgetCutIDs are the step-owned findings of a Test budget-cut park. They
 // are operator decisions, never defects for an agent to repair, so an agent's
 // own finding can never claim them.
 var testBudgetCutIDs = []string{types.FindingIDTestAgentTimeout, types.FindingIDTestAgentUnvalidatedWork}
-
-// onlyTestBudgetCutFindings reports whether a fix selection holds nothing but
-// a Test budget cut, which leaves the repair turn nothing to repair.
-func onlyTestBudgetCutFindings(raw string) bool {
-	findings, err := types.ParseFindingsJSON(raw)
-	return err == nil && len(findings.Items) > 0 && len(types.ExcludeFindings(findings, testBudgetCutIDs).Items) == 0
-}
-
-// budgetCutGuidanceSection renders the operator's instructions attached to
-// selected budget-cut findings. The repair turn never sees those findings, so
-// the evidence turn is the one that must follow them. One note given to both
-// budget-cut findings (axi respond --instructions copies it onto each) is
-// rendered once.
-func budgetCutGuidanceSection(sctx *pipeline.StepContext) string {
-	if !sctx.Fixing {
-		return ""
-	}
-	findings, err := types.ParseFindingsJSON(sctx.PreviousFindings)
-	if err != nil {
-		return ""
-	}
-	var guidance []string
-	for _, item := range types.FilterFindings(findings, testBudgetCutIDs).Items {
-		text := sanitizePromptMultilineText(item.UserInstructions)
-		if text != "" && !slices.Contains(guidance, text) {
-			guidance = append(guidance, text)
-		}
-	}
-	if len(guidance) == 0 {
-		return ""
-	}
-	return "\nOperator guidance for this validation (from the decision on the Test agent budget cut):\n" +
-		strings.Join(guidance, "\n") + "\n"
-}
-
-// testRepairFindings is the fix selection the repair agent is asked to
-// address: everything but the budget-cut findings.
-func testRepairFindings(raw string) string {
-	findings, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		return raw
-	}
-	repair := types.ExcludeFindings(findings, testBudgetCutIDs)
-	if len(repair.Items) == 0 {
-		return ""
-	}
-	encoded, err := types.MarshalFindingsJSON(repair)
-	if err != nil {
-		return raw
-	}
-	return encoded
-}
 
 // unvalidatedTestWork names what the worktree holds beyond validatedHead - the
 // head the last completed evidence turn saw, else the head an earlier cut in
@@ -869,14 +678,9 @@ func configuredTestCommandOverrideReason(findings types.Findings) string {
 
 // testRelatedEnvironment is the step environment plus what
 // commands.test_related needs to pick its tests: the merge-base and the
-// changed (non-deleted) files against it, newline-separated. In fix mode the
-// fixer's edits are not committed yet, so the diff is against the worktree.
+// changed (non-deleted) files against it, newline-separated.
 func testRelatedEnvironment(sctx *pipeline.StepContext, baseSHA string) ([]string, error) {
-	args := []string{"diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", baseSHA}
-	if !sctx.Fixing {
-		args[len(args)-1] = baseSHA + ".." + sctx.Run.HeadSHA
-	}
-	out, err := stepGitRunRaw(sctx, args...)
+	out, err := stepGitRunRaw(sctx, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {
 		return nil, err
 	}
