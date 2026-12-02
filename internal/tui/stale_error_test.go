@@ -67,7 +67,7 @@ func TestStaleShowDiff_FindingsVisibleAfterStepTransition(t *testing.T) {
 	m.steps[0].Status = types.StepStatusCompleted
 	m.steps[1].Status = types.StepStatusAwaitingApproval
 	m.stepFindings[types.StepTest] = `{"summary":"Test issues","items":[{"id":"t1","severity":"error","file":"test.go","line":10,"description":"missing assertion"}]}`
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 	m.showDiff = true // stale from previous step
 
 	// Apply the event that should reset showDiff.
@@ -111,31 +111,6 @@ func TestStaleShowDiff_DiffResetAlsoResetsOffset(t *testing.T) {
 	}
 }
 
-func TestApplyEvent_NewApprovalPayloadClearsPreviousOverrides(t *testing.T) {
-	run := testRun()
-	m := NewModel("", nil, run)
-	m.stepFindings[types.StepReview] = `{"findings":[{"id":"review-1","severity":"error","description":"old","action":"auto-fix"}],"summary":"1"}`
-	m.findingInstructions[types.StepReview] = map[string]string{"review-1": "old note"}
-	m.addedFindings[types.StepReview] = []types.Finding{{ID: "user-1", Severity: "info", Description: "old added", Source: types.FindingSourceUser, Action: types.ActionAutoFix}}
-	m.findingSelections[types.StepReview] = map[string]bool{"review-1": true, "user-1": true}
-
-	findingsJSON := `{"findings":[{"id":"review-2","severity":"warning","description":"new","action":"auto-fix"}],"summary":"1"}`
-	status := string(types.StepStatusAwaitingApproval)
-	stepName := types.StepReview
-	m.applyEvent(ipc.Event{Type: ipc.EventStepCompleted, StepName: &stepName, Status: &status, Findings: &findingsJSON})
-
-	if _, ok := m.findingInstructions[types.StepReview]; ok {
-		t.Fatal("expected stale finding instructions to be cleared")
-	}
-	if len(m.addedFindings[types.StepReview]) != 0 {
-		t.Fatalf("expected stale user-added findings to be cleared, got %d", len(m.addedFindings[types.StepReview]))
-	}
-	selected := m.findingSelections[types.StepReview]
-	if len(selected) != 1 || !selected["review-2"] {
-		t.Fatalf("expected selection reset to only new finding, got %#v", selected)
-	}
-}
-
 func TestActionBar_ShowsDiffWhenDiffDataExists(t *testing.T) {
 	// The action bar SHOULD show 'd diff' when diff data exists for the current step.
 	configureTUIColors()
@@ -146,7 +121,7 @@ func TestActionBar_ShowsDiffWhenDiffDataExists(t *testing.T) {
 	m.height = 50
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	if !strings.Contains(view, "d diff") {
@@ -163,7 +138,7 @@ func TestModel_HelpAutoDismiss_NavigationKey(t *testing.T) {
 	m.height = 40
 	m.showHelp = true
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"},{"id":"f2","severity":"warning","file":"bar.go","line":5,"description":"ugly"}]}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	// Press j (navigation) while help is open - should dismiss help.
 	result, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -186,7 +161,7 @@ func TestModel_HelpAutoDismiss_ActionKey(t *testing.T) {
 	m.height = 40
 	m.showHelp = true
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	// Press d (toggle diff/findings) while help is open - should dismiss help.
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
@@ -206,7 +181,7 @@ func TestModel_HelpAutoDismiss_SelectionKey(t *testing.T) {
 	m.height = 40
 	m.showHelp = true
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	// Press space (toggle selection) while help is open - should dismiss help.
 	result, _ := m.Update(tea.KeyMsg{Type: tea.KeySpace})

@@ -30,7 +30,7 @@ func renderLocalBranchStatus(state *branchsync.State, refreshing bool, width int
 			} else if state.NextAction != nil && state.NextAction.Code == "recover_custody" {
 				message = "Run ended without a recoverable preserved head. Keep the current local head and return custody with `no-mistakes axi sync --recover --keep-local`."
 			} else {
-				message = "Local branch unchanged; the pipeline fix is not pushed yet. Do not make follow-up commits."
+				message = "Local branch unchanged; the pipeline's commits are not pushed yet. Do not make follow-up commits."
 			}
 		case branchsync.StatePushInProgress:
 			message = "Publishing the pipeline head; synchronization is unavailable."

@@ -2,7 +2,6 @@ package types
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -81,14 +80,6 @@ const (
 	FindingsRiskScopePipelineOwnedDelivery = "pipeline-owned-delivery"
 )
 
-// Finding category constants for the combined document+lint housekeeping
-// pass. An empty Category on a housekeeping finding is treated as
-// documentation (the stricter gate).
-const (
-	FindingCategoryDocumentation = "documentation"
-	FindingCategoryLint          = "lint"
-)
-
 // Finding category constants for the CI step's check findings. The CI step
 // turns each settled issue on the pull request into one finding and the fix
 // half routes by this category: a check finding names its provider check in
@@ -112,49 +103,25 @@ const (
 const FindingCategoryReviewQuestion = "review-question"
 
 // FindingCategoryTestCommand marks the deterministic finding produced when a
-// configured commands.test exits non-zero. The Test step's
+// configured test command (commands.test, commands.test_related, or
+// commands.test_browser) exits non-zero. The Test step's
 // ApprovalOverrideVerifier keys on it so an approval over that failure is
 // recorded as an override rather than a silent green completion.
 const FindingCategoryTestCommand = "test-command"
 
-// FindingIDTestAgentTimeout is the Test-step park when an evidence or repair
-// invocation burned its wall-clock budget. It is a budget/provider-slowness
-// cut, not a product defect; TestOverrideReason treats an approval of this
-// finding as a Test exception rather than a silent green pass.
-const FindingIDTestAgentTimeout = "test-agent-timeout"
-
-// FindingIDTestAgentUnvalidatedWork accompanies FindingIDTestAgentTimeout
-// when the run worktree holds commits or changes no Test turn validated. The
-// executor refuses Approve on that gate: the steps after Test would commit and
-// publish the work.
-const FindingIDTestAgentUnvalidatedWork = "test-agent-unvalidated-work"
-
-// Test scenario result constants: the vocabulary the test step's evidence
-// prompt instructs the agent to use for each derived scenario.
-//
-// ScenarioResultUntested is the honest answer for a scenario this machine
-// could not drive against the real product - either the change has no live
-// product surface, or a required tool, credential, permission, or authority
-// is unavailable. It is reported on the pull request and never blocks by
-// itself; the run's verdict determines whether that scenario coverage parks
-// the step.
+// Test scenario results. The Test step records one scenario per configured
+// command it ran and the Screenshots step one per judged screenshot, each pass
+// or fail. ScenarioResultUntested is only ever read from a payload an older
+// daemon wrote, when an agent drove scenarios.
 const (
 	ScenarioResultPass     = "pass"
 	ScenarioResultFail     = "fail"
 	ScenarioResultUntested = "untested"
 )
 
-// Test verdict constants: the test step's own conclusion about whether the
-// change is safe to ship, independent of individual findings.
-//
-// TestVerdictNoSurface is the honest answer when the change itself has no
-// runtime product no-mistakes can drive live - a CI-workflow-only change, a
-// docs-only change, a pure non-runtime refactor, or anything else with no
-// live-exercisable scenario. It is not a silent skip: the Test step parks
-// for a human to decide whether proceeding without live validation is
-// acceptable. A change that has a live surface and was not driven still
-// uses pass/fail/untested plus go/no-go/inconclusive; claiming no-surface
-// while any scenario is live or pass/fail is a contract violation.
+// Test verdicts: go when every command (or screenshot) passed, no-go when any
+// failed. TestVerdictInconclusive and TestVerdictNoSurface are only ever read
+// from a payload an older daemon's Test agent wrote.
 const (
 	TestVerdictGo           = "go"
 	TestVerdictNoGo         = "no-go"
@@ -162,54 +129,12 @@ const (
 	TestVerdictNoSurface    = "no-surface"
 )
 
-// Test evidence-source constants: which path the Test step's diff-class gate
-// took for this run's live-evidence turn.
-//
-// The live-evidence agent is the most expensive thing the pipeline does (a
-// measured ~21 minutes and ~19M tokens per run, 38% of all pipeline tokens),
-// and a decision-only re-run used to re-buy the same evidence. So the step
-// records WHY it has the evidence it has, not only what the evidence says:
-//
-//   - TestEvidenceSourceAgent: the agent drove scenarios in this run.
-//   - TestEvidenceSourceNoProductChange: the run's diff touched no product
-//     file, so there was nothing to drive. The verdict is no-surface and,
-//     because the gate rather than a human reached that conclusion, it does
-//     NOT park (see the steps package's verdictFindings).
-//   - TestEvidenceSourceReused: an earlier run on the same branch recorded a
-//     go verdict and no product file has changed since, so that verdict and
-//     its scenarios stand.
-//
-// An empty value is every payload written before the gate existed, and reads
-// as "the agent ran", which is what those runs did.
-const (
-	TestEvidenceSourceAgent           = "agent"
-	TestEvidenceSourceNoProductChange = "no-product-change"
-	TestEvidenceSourceReused          = "reused"
-)
-
-var (
-	knownScenarioResults = []string{ScenarioResultPass, ScenarioResultFail, ScenarioResultUntested}
-	knownTestVerdicts    = []string{TestVerdictGo, TestVerdictNoGo, TestVerdictInconclusive, TestVerdictNoSurface}
-)
-
-// IsKnownScenarioResult reports whether result is part of the scenario result
-// vocabulary.
-func IsKnownScenarioResult(result string) bool {
-	return slices.Contains(knownScenarioResults, result)
-}
+var knownTestVerdicts = []string{TestVerdictGo, TestVerdictNoGo, TestVerdictInconclusive, TestVerdictNoSurface}
 
 // IsKnownTestVerdict reports whether verdict is part of the verdict vocabulary.
 func IsKnownTestVerdict(verdict string) bool {
 	return slices.Contains(knownTestVerdicts, verdict)
 }
-
-// KnownScenarioResults returns the scenario result vocabulary, for error
-// messages that have to name what they accept.
-func KnownScenarioResults() []string { return slices.Clone(knownScenarioResults) }
-
-// KnownTestVerdicts returns the verdict vocabulary, for error messages that
-// have to name what they accept.
-func KnownTestVerdicts() []string { return slices.Clone(knownTestVerdicts) }
 
 // Finding represents a single review, test, lint, or PR comment finding.
 type Finding struct {
@@ -234,15 +159,10 @@ type Finding struct {
 	CheckID string `json:"check_id,omitempty"`
 }
 
-// TestScenario is one named end-to-end scenario the test step derived from the
-// user intent and the change, and the result of driving it.
-//
-// Live is the whole point of the record: it is true ONLY when the scenario was
-// driven against the real product in this run. A unit test, a stub, a recorded
-// fixture, or reading the code is not live, and a scenario that could not be
-// driven here is reported with Result ScenarioResultUntested plus a Reason
-// explaining the unavailable capability or absence of a live product surface,
-// rather than being guessed at.
+// TestScenario is one checked thing and its result: a configured test command
+// the Test step ran, or a screenshot the Screenshots step judged. Live is true
+// when the check drove the real running product (the browser command and the
+// screenshots it saved); a unit-test command is not live.
 type TestScenario struct {
 	Name     string `json:"name"`
 	Result   string `json:"result"`
@@ -261,23 +181,6 @@ func LiveScenarioCounts(scenarios []TestScenario) (live, total int) {
 		}
 	}
 	return live, total
-}
-
-// NoLiveExercisableScenarios reports whether every scenario is untested and
-// none were driven live. That is the only shape the Test step will accept as
-// "this change has no live-validatable surface": a pass or fail, or any live
-// mark, means there was something to exercise and no-surface must not cover
-// it.
-func NoLiveExercisableScenarios(scenarios []TestScenario) bool {
-	if len(scenarios) == 0 {
-		return false
-	}
-	for _, s := range scenarios {
-		if s.Live || s.Result != ScenarioResultUntested {
-			return false
-		}
-	}
-	return true
 }
 
 // TestArtifact describes evidence produced by the test step for human review.
@@ -314,10 +217,10 @@ type WithdrawnFinding struct {
 
 // Findings is the structured findings payload exchanged across pipeline, IPC, and TUI.
 //
-// Scenarios and Verdict are the test step's live-validation contract. Both are
-// omitempty and both decode as their zero values from every findings payload
-// written before the contract existed, so an older recorded run still parses
-// and simply renders no scenario table.
+// Scenarios and Verdict are the Test and Screenshots steps' record of what was
+// checked and the result. Both are omitempty and decode as their zero values
+// from every payload written before they existed, so an older recorded run
+// still parses and simply renders no scenario table.
 type Findings struct {
 	Items   []Finding `json:"findings"`
 	Summary string    `json:"summary"`
@@ -340,74 +243,28 @@ type Findings struct {
 	Scenarios         []TestScenario     `json:"scenarios,omitempty"`
 	Verdict           string             `json:"verdict,omitempty"`
 	TestedHeadSHA     string             `json:"tested_head_sha,omitempty"`
-	// UnvalidatedSinceSHA is set only on a Test budget-cut park: the head its
-	// unvalidated-work check measured from, carried so a repeated cut before any
-	// evidence turn completes re-measures from that same head.
-	UnvalidatedSinceSHA string `json:"unvalidated_since_sha,omitempty"`
-	// EvidenceSource and EvidenceReason record which path the Test step's
-	// diff-class gate took (see the TestEvidenceSource* constants) and the
-	// one-line human account of why, including the prior run id and evidence
-	// directory on a reuse. Both are omitempty and absent from every payload
-	// written before the gate existed.
-	EvidenceSource string `json:"evidence_source,omitempty"`
-	EvidenceReason string `json:"evidence_reason,omitempty"`
-	RiskLevel      string `json:"risk_level"`
-	RiskRationale  string `json:"risk_rationale"`
-	RiskScope      string `json:"risk_scope,omitempty"`
-	// DocReport and LintReport are the review step's handoff reports: the
-	// wording and lint-catchable observations it deliberately did NOT report
-	// as findings, because the document and lint steps own those remedies and
-	// their own changes are never re-reviewed. See
-	// docs/src/content/docs/concepts/review-handoff-reports.md.
-	DocReport  []HandoffNote `json:"doc_report,omitempty"`
-	LintReport []HandoffNote `json:"lint_report,omitempty"`
-	// AppliedNotes is what a consuming step (document, lint) did with the
-	// notes it received.
-	AppliedNotes []HandoffOutcome `json:"applied_notes,omitempty"`
-}
-
-// HandoffNote is one observation the reviewer handed to a later step instead
-// of reporting it as a finding.
-type HandoffNote struct {
-	ID             string `json:"id,omitempty"`
-	File           string `json:"file,omitempty"`
-	Line           int    `json:"line,omitempty"`
-	Problem        string `json:"problem"`
-	RightLooksLike string `json:"right_looks_like,omitempty"`
-}
-
-// HandoffOutcome is a consuming step's account of one note: applied, or not
-// applied with a reason. A note the step never mentioned is reported as
-// unaddressed by the renderers, so silence is visible rather than assumed.
-type HandoffOutcome struct {
-	ID      string `json:"id"`
-	Applied bool   `json:"applied"`
-	Note    string `json:"note,omitempty"`
+	RiskLevel         string             `json:"risk_level"`
+	RiskRationale     string             `json:"risk_rationale"`
+	RiskScope         string             `json:"risk_scope,omitempty"`
 }
 
 type findingsWire struct {
-	Items               []Finding          `json:"findings"`
-	Legacy              []Finding          `json:"items"`
-	Summary             string             `json:"summary"`
-	ReviewedPaths       []string           `json:"reviewed_paths"`
-	WithdrawnFindings   []WithdrawnFinding `json:"withdrawn_findings"`
-	Tested              []string           `json:"tested"`
-	TestingSummary      string             `json:"testing_summary"`
-	Artifacts           []TestArtifact     `json:"artifacts"`
-	Scenarios           []TestScenario     `json:"scenarios"`
-	Verdict             string             `json:"verdict"`
-	TestedHeadSHA       string             `json:"tested_head_sha"`
-	UnvalidatedSinceSHA string             `json:"unvalidated_since_sha"`
-	EvidenceSource      string             `json:"evidence_source"`
-	EvidenceReason      string             `json:"evidence_reason"`
-	RiskLevel           string             `json:"risk_level"`
-	RiskRationale       string             `json:"risk_rationale"`
-	RiskScope           string             `json:"risk_scope"`
+	Items             []Finding          `json:"findings"`
+	Legacy            []Finding          `json:"items"`
+	Summary           string             `json:"summary"`
+	ReviewedPaths     []string           `json:"reviewed_paths"`
+	WithdrawnFindings []WithdrawnFinding `json:"withdrawn_findings"`
+	Tested            []string           `json:"tested"`
+	TestingSummary    string             `json:"testing_summary"`
+	Artifacts         []TestArtifact     `json:"artifacts"`
+	Scenarios         []TestScenario     `json:"scenarios"`
+	Verdict           string             `json:"verdict"`
+	TestedHeadSHA     string             `json:"tested_head_sha"`
+	RiskLevel         string             `json:"risk_level"`
+	RiskRationale     string             `json:"risk_rationale"`
+	RiskScope         string             `json:"risk_scope"`
 	// A new field must be added here and copied in ParseFindingsJSON below,
 	// or it is silently dropped on every parse.
-	DocReport    []HandoffNote    `json:"doc_report"`
-	LintReport   []HandoffNote    `json:"lint_report"`
-	AppliedNotes []HandoffOutcome `json:"applied_notes"`
 }
 
 // ParseFindingsJSON decodes findings JSON, accepting current and legacy item
@@ -422,25 +279,19 @@ func ParseFindingsJSON(raw string) (Findings, error) {
 		items = wire.Legacy
 	}
 	return Findings{
-		Items:               items,
-		Summary:             wire.Summary,
-		ReviewedPaths:       wire.ReviewedPaths,
-		WithdrawnFindings:   wire.WithdrawnFindings,
-		Tested:              wire.Tested,
-		TestingSummary:      wire.TestingSummary,
-		Artifacts:           wire.Artifacts,
-		Scenarios:           wire.Scenarios,
-		Verdict:             wire.Verdict,
-		TestedHeadSHA:       wire.TestedHeadSHA,
-		UnvalidatedSinceSHA: wire.UnvalidatedSinceSHA,
-		EvidenceSource:      wire.EvidenceSource,
-		EvidenceReason:      wire.EvidenceReason,
-		RiskLevel:           wire.RiskLevel,
-		RiskRationale:       wire.RiskRationale,
-		RiskScope:           wire.RiskScope,
-		DocReport:           wire.DocReport,
-		LintReport:          wire.LintReport,
-		AppliedNotes:        wire.AppliedNotes,
+		Items:             items,
+		Summary:           wire.Summary,
+		ReviewedPaths:     wire.ReviewedPaths,
+		WithdrawnFindings: wire.WithdrawnFindings,
+		Tested:            wire.Tested,
+		TestingSummary:    wire.TestingSummary,
+		Artifacts:         wire.Artifacts,
+		Scenarios:         wire.Scenarios,
+		Verdict:           wire.Verdict,
+		TestedHeadSHA:     wire.TestedHeadSHA,
+		RiskLevel:         wire.RiskLevel,
+		RiskRationale:     wire.RiskRationale,
+		RiskScope:         wire.RiskScope,
 	}, nil
 }
 
@@ -468,100 +319,6 @@ func NormalizeFindings(findings Findings, prefix string) Findings {
 		findings.Items[i].ID = prefix + "-" + itoa(i+1)
 	}
 	return findings
-}
-
-// FilterFindings keeps only findings whose IDs are included in ids.
-func FilterFindings(findings Findings, ids []string) Findings {
-	if len(ids) == 0 {
-		return findings
-	}
-	selected := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		selected[id] = true
-	}
-	filtered := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if selected[item.ID] {
-			filtered.Items = append(filtered.Items, item)
-		}
-	}
-	if len(filtered.Items) != len(findings.Items) {
-		filtered.Summary = summarizeSelectedFindings(len(filtered.Items))
-	}
-	return filtered
-}
-
-// ExcludeFindings keeps only findings whose IDs are NOT in the excluded set.
-func ExcludeFindings(findings Findings, ids []string) Findings {
-	if len(ids) == 0 {
-		return findings
-	}
-	excluded := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		excluded[id] = true
-	}
-	result := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if !excluded[item.ID] {
-			result.Items = append(result.Items, item)
-		}
-	}
-	return result
-}
-
-// AutoFixableFindings returns a new Findings containing only items where
-// Action is "auto-fix". These are safe for automatic fixing without
-// user involvement.
-func AutoFixableFindings(findings Findings) Findings {
-	result := FindingsMetadata(findings)
-	for _, item := range findings.Items {
-		if item.ActionOrDefault() == ActionAutoFix {
-			result.Items = append(result.Items, item)
-		}
-	}
-	return result
-}
-
-// MergeUserOverrides applies per-finding user instructions to existing agent
-// findings and appends user-added findings at the end. Added findings have
-// Source stamped to FindingSourceUser and receive deterministic "user-N" IDs
-// if they do not carry an ID. The original Findings is not mutated.
-func MergeUserOverrides(findings Findings, instructions map[string]string, added []Finding) Findings {
-	result := FindingsMetadata(findings)
-	if len(findings.Items) > 0 {
-		result.Items = make([]Finding, len(findings.Items))
-		copy(result.Items, findings.Items)
-	}
-	for i := range result.Items {
-		if note, ok := instructions[result.Items[i].ID]; ok {
-			result.Items[i].UserInstructions = note
-		}
-	}
-	used := make(map[string]bool, len(result.Items)+len(added))
-	for _, item := range result.Items {
-		if item.ID != "" {
-			used[item.ID] = true
-		}
-	}
-	counter := 0
-	appended := false
-	for _, item := range added {
-		item.Source = FindingSourceUser
-		if item.Action == "" {
-			item.Action = ActionAutoFix
-		}
-		if item.ID == "" || used[item.ID] {
-			item.ID, counter = nextUserFindingID(used, counter)
-		} else {
-			used[item.ID] = true
-		}
-		result.Items = append(result.Items, item)
-		appended = true
-	}
-	if appended && isSelectedFindingsSummary(result.Summary) {
-		result.Summary = summarizeSelectedFindings(len(result.Items))
-	}
-	return result
 }
 
 // HasAskUserFindings returns true if any finding has an effective action of
@@ -611,48 +368,6 @@ func HasReviewQuestion(findings Findings) bool {
 		}
 	}
 	return false
-}
-
-func summarizeSelectedFindings(count int) string {
-	switch count {
-	case 0:
-		return "0 selected findings"
-	case 1:
-		return "1 selected finding"
-	default:
-		return fmt.Sprintf("%d selected findings", count)
-	}
-}
-
-func nextUserFindingID(used map[string]bool, counter int) (string, int) {
-	for {
-		counter++
-		candidate := "user-" + itoa(counter)
-		if used[candidate] {
-			continue
-		}
-		used[candidate] = true
-		return candidate, counter
-	}
-}
-
-func isSelectedFindingsSummary(summary string) bool {
-	if summary == "0 selected findings" || summary == "1 selected finding" {
-		return true
-	}
-	if !strings.HasSuffix(summary, " selected findings") {
-		return false
-	}
-	count := strings.TrimSuffix(summary, " selected findings")
-	if count == "" {
-		return false
-	}
-	for _, r := range count {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // MarshalFindingsJSON encodes findings using the current wire shape.

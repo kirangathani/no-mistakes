@@ -13,16 +13,16 @@ package cli
 // agents guide (docs/.../guides/agents.md) keeps the monitor invariant and links
 // to the CLI reference for restart conditions.
 // TestStaleMonitorGuidance_SyncedAcrossSurfaces guards that contract.
-const staleMonitorGuidance = "If this PR later falls behind the default branch or hits a merge conflict, the CI monitor rebases onto the base, resolves it, revalidates from Review because rebasing cannot prove continuity with the reviewed head, and re-pushes it through Push automatically - run no command and never hand-rebase. Only when that monitor is no longer running (PR closed, run aborted, idle-timeout, or auto-fix exhausted) use `no-mistakes rerun` to validate the selected gate or preserved head; it refuses a known clean caller HEAD mismatch. If heads differ, inspect `no-mistakes axi status` and follow its exact `branch_sync.next_action.command` for custody or synchronization, then submit intended local commits with a fresh `no-mistakes axi run` once custody permits."
+const staleMonitorGuidance = "If this PR later fails a check or hits a merge conflict, the CI monitor parks with a finding and repairs nothing: fix it yourself (for a conflict, merge the default branch into your branch and resolve it), commit, and re-attach with `no-mistakes axi run`. Only when that monitor is no longer running (PR closed, run aborted, or idle-timeout) and you have no new commit, use `no-mistakes rerun` to validate the selected gate or preserved head; it refuses a known clean caller HEAD mismatch. If heads differ, inspect `no-mistakes axi status` and follow its exact `branch_sync.next_action.command` for custody or synchronization, then submit intended local commits with a fresh `no-mistakes axi run` once custody permits."
 
-// preserveGateFixCommitsGuidance is the canonical, point-of-use guidance an
+// preservePipelineCommitsGuidance is the canonical, point-of-use guidance an
 // agent reads when it needs to make another fix after a gate round already
 // produced fix commits: keep those commits on the same branch and start a fresh
 // validation run, instead of aborting, resetting, or switching branches in a way
 // that drops prior pipeline work. This same guidance is mirrored in the skill
 // body and the published agents guide, with CLI-reference coverage in
 // docs/.../reference/cli.md.
-const preserveGateFixCommitsGuidance = "Commit post-pipeline follow-up work on top of the existing branch so every pipeline fix commit remains present. Never abort-and-restart, reset, or replace the branch in a way that drops prior gate-fix commits."
+const preservePipelineCommitsGuidance = "Commit follow-up work on top of the existing branch so every pipeline commit (the Document step's edits) remains present: run `no-mistakes axi sync` first to take them. Never abort-and-restart, reset, or replace the branch in a way that drops them."
 
 // branchSyncAgentGuidance is emitted only when a relevant branch_sync object
 // is present. Keeping it conditional avoids flooding ordinary runs whose local

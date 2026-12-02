@@ -48,7 +48,7 @@ func TestTestApprovalReasonMigrationAndLifecycle(t *testing.T) {
 	defer d.Close()
 	const reason = "Operator's exact reason\nwith a second line"
 	findings := `{"findings":[{"id":"test-1","severity":"error","description":"failed"}],"verdict":"no-go"}`
-	for _, reset := range []string{"revalidate", "fix", "skip"} {
+	for _, reset := range []string{"retry", "skip"} {
 		t.Run(reset, func(t *testing.T) {
 			if err := d.ParkStepForApproval(run.ID, step.ID, types.StepStatusAwaitingApproval, 7, 10, &findings); err != nil {
 				t.Fatal(err)
@@ -69,10 +69,8 @@ func TestTestApprovalReasonMigrationAndLifecycle(t *testing.T) {
 				t.Fatalf("durable completion = %+v, %v", got, err)
 			}
 			switch reset {
-			case "revalidate":
-				err = d.ResetStepsFrom(run.ID, types.StepTest.Order())
-			case "fix":
-				err = d.StartStepFixRound(step.ID, 1)
+			case "retry":
+				err = d.RestartStepRound(step.ID)
 			case "skip":
 				err = d.CompleteStepWithStatus(step.ID, types.StepStatusSkipped, 7, 10, "test.log")
 			}

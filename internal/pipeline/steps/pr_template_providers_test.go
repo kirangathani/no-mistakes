@@ -51,7 +51,7 @@ func TestPRTemplateProviderCompositionUpdateAndRestamp(t *testing.T) {
 				t.Fatalf("author ownership changed: %+v %v", parts, err)
 			}
 			newHead := strings.Repeat("ab", 20)
-			if err := restampPRAttestation(context.Background(), host, &scm.PR{Number: "42"}, newHead, nil); err != nil {
+			if err := restampPRAttestationWithSteps(context.Background(), host, &scm.PR{Number: "42"}, newHead, nil, nil, pipelineAttestationPolicy{}); err != nil {
 				t.Fatal(err)
 			}
 			if got := parsePipelineAttestationForTest(t, host.body).HeadSHA; got != newHead {

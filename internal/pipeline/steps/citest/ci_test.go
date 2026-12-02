@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/cimonitor"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
@@ -172,81 +171,6 @@ func TestCIStep_ContextCancelled(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("expected context.Canceled, got %v", err)
-	}
-}
-
-func TestCIStep_Execute_FixMode_RemoteAlreadyUpdatedDoesNotReturnManualIntervention(t *testing.T) {
-	t.Parallel()
-	upstream := t.TempDir()
-	stepstest.GitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	stepstest.GitCmd(t, dir, "init")
-	stepstest.GitCmd(t, dir, "config", "user.name", "test")
-	stepstest.GitCmd(t, dir, "config", "user.email", "test@test.com")
-	stepstest.GitCmd(t, dir, "checkout", "-b", "main")
-	os.WriteFile(filepath.Join(dir, "init.txt"), []byte("init"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "initial")
-	baseSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "remote", "add", "origin", upstream)
-	stepstest.GitCmd(t, dir, "push", "origin", "main")
-
-	stepstest.GitCmd(t, dir, "checkout", "-b", "feature")
-	os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("feature"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "feature")
-	originalHeadSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "push", "origin", "feature")
-
-	os.WriteFile(filepath.Join(dir, "resolved.txt"), []byte("resolved"), 0o644)
-	stepstest.GitCmd(t, dir, "add", "-A")
-	stepstest.GitCmd(t, dir, "commit", "-m", "resolve conflict")
-	advancedHeadSHA := stepstest.GitCmd(t, dir, "rev-parse", "HEAD")
-	stepstest.GitCmd(t, dir, "push", "--force-with-lease", "origin", "HEAD:refs/heads/feature")
-
-	checksJSON := `[{"name":"build","state":"FAILURE","bucket":"fail"}]`
-	env := stepstest.FakeCIGHMergeable(t, "OPEN", checksJSON, "MERGEABLE")
-
-	ag := &stepstest.MockAgent{
-		AgentName: "test",
-		RunFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			return &agent.Result{}, nil
-		},
-	}
-	sctx := stepstest.NewTestContextWithDBRecords(t, ag, dir, baseSHA, originalHeadSHA, config.Commands{})
-	sctx.Env = env
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Run.Branch = "refs/heads/feature"
-	prURL := "https://github.com/test/repo/pull/42"
-	sctx.Run.PRURL = &prURL
-	sctx.Fixing = true
-	sctx.PreviousFindings = stepstest.CIGateFindingsJSON("build")
-	sctx.Config.CITimeout = 30 * time.Second
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sctx.Ctx = ctx
-
-	// This test pins the ci.revalidate_repairs: true path, where the
-	// repair is held locally until Review re-approves it.
-	sctx.Config.CI.RevalidateRepairs = true
-	step := (&steps.CIStep{}).SetWaitForNextPoll(func(ctx context.Context, interval time.Duration) error {
-		cancel()
-		return ctx.Err()
-	})
-	outcome, err := step.Execute(sctx)
-	assertCIRestartsValidation(t, outcome, err)
-
-	if sctx.Run.HeadSHA != advancedHeadSHA {
-		t.Fatalf("Run.HeadSHA = %s, want %s", sctx.Run.HeadSHA, advancedHeadSHA)
-	}
-	dbRun, err := sctx.DB.GetRun(sctx.Run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dbRun.HeadSHA != advancedHeadSHA {
-		t.Fatalf("DB HeadSHA = %s, want %s", dbRun.HeadSHA, advancedHeadSHA)
 	}
 }
 
@@ -419,7 +343,6 @@ func TestCIStep_FailedHeadWorkflowRunPreventsChecksPassed(t *testing.T) {
 	sctx := stepstest.NewTestContext(t, &stepstest.MockAgent{AgentName: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Config.AutoFix.CI = 0
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -502,7 +425,7 @@ func TestCIStep_PersistentCheckReadFailureParksAtAskUser(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := stepstest.SetupGitRepo(t)
 
-	// The first read observes a pending repair, then every later poll fails to
+	// The first read observes a pending check, then every later poll fails to
 	// read checks. The first few errors are tolerated, but a persistent streak
 	// must park at an ask-user gate instead of spinning to ci_timeout.
 	checksSequence := []string{`[{"name":"build","state":"PENDING","bucket":"pending","provider_id":"github-check-run:42"}]`}
@@ -521,7 +444,6 @@ func TestCIStep_PersistentCheckReadFailureParksAtAskUser(t *testing.T) {
 	// than a race-instrumented test binary, so the streak is cheap. Keep a
 	// generous idle timeout so the park is about the error counter, not the clock.
 	sctx.Config.CITimeout = 60 * time.Second
-	sctx.DeferredFindings = `{"findings":[{"id":"ci-bot","severity":"warning","description":"review bot needs a decision","action":"ask-user","category":"ci-review-bot","check":"Greptile Review"}]}`
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -543,11 +465,11 @@ func TestCIStep_PersistentCheckReadFailureParksAtAskUser(t *testing.T) {
 	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
 		t.Fatalf("unmarshal findings: %v", err)
 	}
-	if len(findings.Items) != 2 {
-		t.Fatalf("findings = %+v, want provider-read and deferred ask-user findings", findings.Items)
+	if len(findings.Items) != 1 {
+		t.Fatalf("findings = %+v, want the provider-read ask-user finding", findings.Items)
 	}
-	if findings.Items[0].Action != types.ActionAskUser || findings.Items[1].ID != "ci-bot" {
-		t.Fatalf("findings = %+v, want the deferred finding preserved", findings.Items)
+	if findings.Items[0].Action != types.ActionAskUser {
+		t.Fatalf("findings = %+v, want an ask-user finding", findings.Items)
 	}
 	if !strings.Contains(findings.Items[0].Description, "pr checks --json") || !strings.Contains(findings.Items[0].Description, "2.50") {
 		t.Fatalf("finding %q must explain the gh version/flag cause", findings.Items[0].Description)
@@ -905,15 +827,13 @@ func TestCIStep_DelayedCheckRegistrationStaysNotReadyUntilGreen(t *testing.T) {
 
 	prURL := "https://github.com/test/repo/pull/607"
 	ag := &stepstest.MockAgent{AgentName: "test"}
-	// auto_fix.ci = 0 so the failure parks rather than auto-fixing; we only
-	// care about readiness transitions across the delayed-registration path.
+	// The failure parks; we only care about readiness transitions across the
+	// delayed-registration path.
 	sctx := stepstest.NewTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 10 * time.Minute
 	sctx.Config.NoCI = false
-	zero := 0
-	sctx.Config.AutoFix.CI = zero
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -1016,8 +936,6 @@ func TestCIStep_DeclaredNoCIWithUnexpectedChecksHonorsThem(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Config.CITimeout = 10 * time.Minute
 	sctx.Config.NoCI = true
-	zero := 0
-	sctx.Config.AutoFix.CI = zero
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -1493,7 +1411,6 @@ func TestCIStep_CancelledCheckIsRerunBeforeEscalating(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1593,7 +1510,6 @@ func TestCIStep_LaggingRerunRollupKeepsWaitingForTheRepublishedCheck(t *testing.
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1664,7 +1580,6 @@ func TestCIStep_CancelledCheckStaysUnresolvedAfterItsBudget(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1723,10 +1638,9 @@ func TestCIStep_CancelledCheckStaysUnresolvedAfterItsBudget(t *testing.T) {
 }
 
 // A cancellation is never a verdict on the code, so a check that stayed
-// cancelled after its rerun must not be handed to the fix agent even with
-// auto_fix.ci at its default: there is nothing to repair, and the round would
-// let an agent edit code the provider never tested.
-func TestCIStep_UnresolvedCancelledCheckNeverEntersTheAutoFixLoop(t *testing.T) {
+// cancelled after its rerun parks as ask-user with no agent involved: there is
+// nothing to repair until someone decides what the cancellation means.
+func TestCIStep_UnresolvedCancelledCheckParksAsAskUser(t *testing.T) {
 	t.Parallel()
 	dir, upstream, baseSHA, headSHA := setupCIRerunRepo(t)
 
@@ -1740,7 +1654,6 @@ func TestCIStep_UnresolvedCancelledCheckNeverEntersTheAutoFixLoop(t *testing.T) 
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1781,7 +1694,6 @@ func TestCIStep_UnresolvedCancelledCheckNeverEntersTheAutoFixLoop(t *testing.T) 
 	if len(findings.Items) != 1 || !strings.Contains(findings.Items[0].Description, "test") {
 		t.Fatalf("findings = %+v, want the cancelled check named", findings.Items)
 	}
-	// ask-user keeps a later fix loop from picking the finding up either.
 	if findings.Items[0].Action != types.ActionAskUser {
 		t.Fatalf("finding action = %q, want %q", findings.Items[0].Action, types.ActionAskUser)
 	}
@@ -1822,7 +1734,6 @@ func TestCIStep_MovedPublishedHeadClearsCIReadiness(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1872,7 +1783,6 @@ func TestCIStep_SameNamedCancelledChecksShareOneRerunBudget(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1903,7 +1813,7 @@ func TestCIStep_SameNamedCancelledChecksShareOneRerunBudget(t *testing.T) {
 	}
 }
 
-// A genuine failure must reach the fix agent on its first failure. A cancelled
+// A genuine failure must escalate on its first failure. A cancelled
 // sibling in the same poll must not buy it another CI cycle, because no rerun
 // can clear the genuine failure.
 func TestCIStep_GenuineCheckFailureEscalatesOnFirstFailure(t *testing.T) {
@@ -1921,7 +1831,6 @@ func TestCIStep_GenuineCheckFailureEscalatesOnFirstFailure(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -1983,7 +1892,6 @@ func TestCIStep_MergeConflictEscalatesWithoutRerunningChecks(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2044,7 +1952,6 @@ func TestCIStep_TimedOutCheckEscalatesWithoutRerunning(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2093,7 +2000,6 @@ func TestCIStep_ZeroRerunBudgetEscalatesCancelledCheckWithoutMakingItReady(t *te
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 0}
 
 	var logs []string
@@ -2176,7 +2082,6 @@ func TestCIStep_CancelledCheckAmongPassingChecksEscalatesInsteadOfPollingForever
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 4 * time.Hour
 	// The shipped defaults, which is what the incident ran with.
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: config.DefaultCIRerunTransient}
 
 	var logs []string
@@ -2267,7 +2172,6 @@ func TestCIStep_GreenChecksAtAdvancedHeadAreRecognizedWhileRunTracksOlderHead(t 
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: config.DefaultCIRerunTransient}
 
 	var logs []string
@@ -2328,7 +2232,6 @@ func TestCIStep_MovedPublishedHeadTerminatesInsteadOfRerunning(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -2409,7 +2312,6 @@ func TestCIStep_RefusedRerunSpendsBudgetAndEscalates(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 30 * time.Minute
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -2475,7 +2377,6 @@ func TestCIStep_ResolvedRerunDoesNotParkALaterGreenHead(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 4 * time.Hour
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -2556,7 +2457,6 @@ func TestCIStep_SameHeadGreenRerunEmitsChecksPassed(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 4 * time.Hour
-	sctx.Config.AutoFix = config.AutoFix{CI: 3}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -2615,7 +2515,6 @@ func TestCIStep_DelayedSameNameCheckRetainsLegacyNameBehavior(t *testing.T) {
 	sctx.Run.PRURL = &prURL
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.CITimeout = 4 * time.Hour
-	sctx.Config.AutoFix = config.AutoFix{CI: 0}
 	sctx.Config.CI = config.CI{RerunTransient: 1}
 
 	var logs []string
@@ -2661,7 +2560,7 @@ func TestCIStep_DelayedSameNameCheckRetainsLegacyNameBehavior(t *testing.T) {
 // A pull request whose workflows GitHub is holding for maintainer approval
 // reports its runs as action_required with no jobs and carries no check runs at
 // all. That hold is a wait on a human, so the monitor must keep waiting and name
-// it - not report failing checks and start an auto-fix round against work that
+// it - not report failing checks and park over work that
 // never executed (issue #1182).
 func TestCIStep_WorkflowHeldForMaintainerApprovalWaitsInsteadOfRepairing(t *testing.T) {
 	t.Parallel()
@@ -2683,7 +2582,6 @@ func TestCIStep_WorkflowHeldForMaintainerApprovalWaitsInsteadOfRepairing(t *test
 	sctx := stepstest.NewTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Config.AutoFix.CI = 3
 	sctx.Config.CITimeout = config.CITimeoutUnlimited
 
 	var logs []string
@@ -2746,7 +2644,6 @@ func TestCIStep_ActionRequiredWorkflowRunWithJobsStillEscalates(t *testing.T) {
 	sctx := stepstest.NewTestContext(t, &stepstest.MockAgent{AgentName: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Config.AutoFix.CI = 0
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }
@@ -2789,7 +2686,6 @@ func TestCIStep_HeldWorkflowDoesNotDeferAGenuineFailureBesideIt(t *testing.T) {
 	sctx := stepstest.NewTestContext(t, &stepstest.MockAgent{AgentName: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.PRURL = &prURL
-	sctx.Config.AutoFix.CI = 0
 
 	var logs []string
 	sctx.Log = func(s string) { logs = append(logs, s) }

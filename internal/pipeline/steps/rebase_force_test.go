@@ -14,8 +14,9 @@ func TestRebaseStep_ForcePushSkipsOriginBranch(t *testing.T) {
 	t.Parallel()
 	// Simulate the scenario that caused the bug: user force-pushes a commit,
 	// but origin/<branch> on the upstream remote has autofix commits from a
-	// prior pipeline run. The rebase step should skip origin/<branch> entirely
-	// and only rebase onto origin/main.
+	// prior pipeline run. The base check must skip origin/<branch> entirely:
+	// the head is strictly behind that tip, so checking containment would
+	// fast-forward the user's force push straight back onto the autofix.
 
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
@@ -68,10 +69,13 @@ func TestRebaseStep_ForcePushSkipsOriginBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if outcome.NeedsApproval {
-		t.Fatal("expected no approval for clean rebase")
+		t.Fatal("expected no approval for a clean base check")
+	}
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != userCommitSHA {
+		t.Fatalf("HEAD = %s, want the force-pushed %s", got, userCommitSHA)
 	}
 
-	// After rebase, HEAD should contain the user's feature.txt content, not autofix
+	// HEAD should contain the user's feature.txt content, not autofix
 	content, err := os.ReadFile(filepath.Join(dir, "feature.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +84,7 @@ func TestRebaseStep_ForcePushSkipsOriginBranch(t *testing.T) {
 		t.Fatalf("feature.txt = %q, want %q; force push was not respected", got, "user-change\n")
 	}
 
-	// Should be rebased onto origin/main
+	// The head already sits on origin/main, so the base check passes it as is.
 	mergeBase := gitCmd(t, dir, "merge-base", "HEAD", "origin/main")
 	originMain := gitCmd(t, dir, "rev-parse", "origin/main")
 	if mergeBase != originMain {
@@ -267,7 +271,7 @@ func TestRebaseStep_ForcePushOnDefaultBranchStopsWhenRemoteAdvanced(t *testing.T
 
 func TestRebaseStep_NormalPushSyncsOriginBranch(t *testing.T) {
 	t.Parallel()
-	// Verify that a normal (non-force) push still syncs with origin/<branch>.
+	// Verify that a normal (non-force) push still checks origin/<branch>.
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
 
@@ -313,8 +317,12 @@ func TestRebaseStep_NormalPushSyncsOriginBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Should have incorporated origin/feature (fast-forward or rebase)
+	// A head strictly behind origin/feature is fast-forwarded to it: the one
+	// move the base check makes.
 	afterSHA := gitCmd(t, dir, "rev-parse", "HEAD")
+	if afterSHA != originFeatureSHA {
+		t.Fatalf("HEAD = %s, want fast-forwarded to origin/feature %s", afterSHA, originFeatureSHA)
+	}
 	// The extra.txt from origin/feature should be present
 	if _, err := os.Stat(filepath.Join(dir, "extra.txt")); os.IsNotExist(err) {
 		t.Fatalf("expected extra.txt from origin/feature to be present after normal push sync (HEAD=%s, origin/feature=%s)", afterSHA, originFeatureSHA)

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -405,49 +404,6 @@ func TestPRStep_SkipsWhenBranchEqualsPerRunBase(t *testing.T) {
 	}
 	if !outcome.Skipped {
 		t.Fatal("expected PR step to skip when branch equals per-run base")
-	}
-}
-
-func TestCIStep_AutoFixStillPrefersExistingPRForgeBase(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "checkout", "-b", "develop")
-	if err := os.WriteFile(filepath.Join(dir, "develop.txt"), []byte("develop\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "develop")
-	developTip := gitCmd(t, dir, "rev-parse", "HEAD")
-	gitCmd(t, dir, "push", "origin", "develop")
-
-	sctx := newTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
-	sctx.Run.Branch = "refs/heads/feature"
-	runBase := "epic/feature"
-	sctx.Run.PRBaseBranch = &runBase
-	sctx.Config.PR.BaseBranch = "main"
-	sctx.Config.AutoFix = config.AutoFix{CI: 1}
-	pr := &scm.PR{Number: "42", URL: "https://github.com/test/repo/pull/42", BaseBranch: "develop"}
-
-	var prompt string
-	sctx.Agent = &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		prompt = opts.Prompt
-		return &agent.Result{}, nil
-	}}
-	sctx.Env = fakeCIGHMergeable(t, "OPEN", `[{"name":"build","state":"SUCCESS","bucket":"pass"}]`, "CONFLICTING")
-	host, skip := buildHost(sctx, scm.ProviderGitHub)
-	if host == nil {
-		t.Fatal(skip)
-	}
-	if _, err := (&CIStep{}).autoFixCI(sctx, host, pr, ciTargetsFor(nil, true)); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(prompt, "base commit: "+developTip) {
-		t.Fatalf("expected existing PR forge base %s to win over per-run override, got:\n%s", developTip, prompt)
 	}
 }
 

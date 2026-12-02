@@ -189,3 +189,47 @@ func TestBuildPipelineSummary_ScenarioTableRendersOnBitbucket(t *testing.T) {
 		t.Errorf("expected the scenario table on bitbucket, got:\n%s", md)
 	}
 }
+
+// The Testing section and the attestation read the Screenshots step alongside
+// the Test step: its table rows and images appear under the commands, and a
+// failed screenshot turns the attested verdict no-go.
+func TestBuildTestingSummary_IncludesScreenshotResults(t *testing.T) {
+	t.Parallel()
+	testJSON := liveValidatedFindingsJSON(t, []types.TestScenario{
+		{Name: "browser tests: npm run e2e", Result: types.ScenarioResultPass, Live: true, Evidence: "exit code 0"},
+	}, types.TestVerdictGo)
+	shotJSON, err := json.Marshal(types.Findings{
+		Items:          []types.Finding{{Severity: "error", Action: types.ActionAutoFix, File: "cart.png", Description: "screenshot does not match"}},
+		TestingSummary: "Screenshot check: 1 of 2 screenshot(s) matched their expectations.",
+		Scenarios: []types.TestScenario{
+			{Name: "the banner is visible", Result: types.ScenarioResultPass, Live: true, Evidence: "home.png: banner shown"},
+			{Name: "the cart total reads $42", Result: types.ScenarioResultFail, Live: true, Evidence: "cart.png: total reads $40"},
+		},
+		Artifacts:     []types.TestArtifact{{Kind: "screenshot", Label: "the cart total reads $42", URL: "https://example.com/cart.png"}},
+		Verdict:       types.TestVerdictNoGo,
+		TestedHeadSHA: testPipelineHeadSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shots := string(shotJSON)
+	steps, rounds := testStepWithFindings(t, testJSON)
+	steps = append(steps, &db.StepResult{ID: "s2", StepName: types.StepScreenshots, Status: types.StepStatusCompleted, FindingsJSON: &shots})
+	rounds["s2"] = []*db.StepRound{{Round: 1, Trigger: "initial", DurationMS: 300, FindingsJSON: &shots}}
+
+	md := BuildTestingSummary(steps, rounds)
+	for _, want := range []string{
+		"Screenshot check: 1 of 2 screenshot(s) matched their expectations.",
+		"| the cart total reads $42 | ❌ fail | live | cart.png: total reads $40 |",
+		"| the banner is visible | ✅ pass | live | home.png: banner shown |",
+		"the cart total reads $42](https://example.com/cart.png)",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("Testing section is missing %q:\n%s", want, md)
+		}
+	}
+	got := newPipelineAttestation(steps, rounds, testPipelineHeadSHA, pipelineAttestationPolicy{}).LiveValidation
+	if got == nil || got.Verdict != types.TestVerdictNoGo || got.Live != 3 || got.Total != 3 {
+		t.Fatalf("live_validation = %+v, want no-go over 3 of 3 live scenarios", got)
+	}
+}

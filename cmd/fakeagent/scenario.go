@@ -51,12 +51,9 @@ type Action struct {
 	Stage []string `yaml:"stage,omitempty"`
 
 	// Git runs git invocations in CWD after edits and staging, each entry the
-	// argument list for one `git` call. File edits alone cannot express HOW an
-	// agent ended an in-progress operation, which is exactly what the rebase
-	// step's merge-shape guard judges: concluding a merge with
-	// `git commit --no-edit`, abandoning it with `git merge --abort`, or
-	// replacing it with a rebase are three different histories from the same
-	// resolved files. A scenario needs to be able to produce each one.
+	// argument list for one `git` call, for scenarios whose agent changes
+	// history rather than only files (an agent that commits, say, which the
+	// Document step refuses).
 	Git [][]string `yaml:"git,omitempty"`
 
 	// DelayMS pauses before responding, for e2e tests that need an observable active run.

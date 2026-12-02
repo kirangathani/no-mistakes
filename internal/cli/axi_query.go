@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -204,7 +203,7 @@ func newAxiLogsCmd() *cobra.Command {
 			return runAxiLogs(cmd, step, runID, full)
 		},
 	}
-	cmd.Flags().StringVar(&step, "step", "", "step name: intent, rebase, review, test, document, lint, push, pr, ci, or a repository gate step name (required)")
+	cmd.Flags().StringVar(&step, "step", "", "step name: intent, rebase, lint, test, review, screenshots, document, push, pr, ci, or a repository gate step name (required)")
 	cmd.Flags().StringVar(&runID, "run", "", "run ID (default: current branch's active or most recent)")
 	cmd.Flags().BoolVar(&full, "full", false, "show the complete summary and the entire log instead of the bounded summary and tail")
 	return cmd
@@ -214,7 +213,7 @@ func newAxiLogsCmd() *cobra.Command {
 // repository gate keeps its own step log, and the truncation marker a failing
 // command gate emits tells the operator to read it with exactly this command,
 // so the gate names have to be accepted here.
-const validLogStepsHelp = "Valid steps: intent, rebase, review, test, document, lint, push, pr, ci, " +
+const validLogStepsHelp = "Valid steps: intent, rebase, lint, test, review, screenshots, document, push, pr, ci, " +
 	"or a repository gate step name as shown in `no-mistakes axi status` (for example gate.test.mutation-budget)"
 
 // runAxiLogs renders a step log. It is a read-only query: it does not emit
@@ -383,18 +382,6 @@ func splitLogLines(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
-}
-
-// parseAddFinding decodes a user-authored finding from a JSON object string.
-func parseAddFinding(raw string) (types.Finding, error) {
-	var f types.Finding
-	if err := json.Unmarshal([]byte(raw), &f); err != nil {
-		return types.Finding{}, err
-	}
-	if strings.TrimSpace(f.Description) == "" {
-		return types.Finding{}, fmt.Errorf("description is required")
-	}
-	return f, nil
 }
 
 // progressPrinter emits step and run status transitions to stderr so a human

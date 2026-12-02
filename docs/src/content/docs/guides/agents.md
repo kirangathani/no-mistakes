@@ -8,21 +8,24 @@ It is not runner-free.
 Every validation run requires a supported native agent binary, the `agent: cursor` or `agent: devin` ACP alias, or an explicit `acp:<target>` through `acpx`.
 The default `agent: auto` setting picks the first supported native agent or ACP alias available on your system.
 
-The coding agent that calls `no-mistakes axi` drives approval gates, but it does not automatically become the pipeline agent that performs review, evidence testing, documentation, combined documentation-and-lint housekeeping, or fixes.
+The coding agent that calls `no-mistakes axi` drives approval gates, but it does not automatically become the pipeline agent that performs review, evidence testing, documentation, or PR drafting.
 Those jobs run in the daemon's disposable worktree through the configured pipeline agent.
-A validation-step agent inspects, fixes, and returns only its assigned phase; delivery requirements in user intent remain acceptance context, but the outer executor alone performs the other validation, push, PR, and CI phases.
+A validation-step agent works on and returns only its assigned phase; delivery requirements in user intent remain acceptance context, but the outer executor alone performs the other validation, push, PR, and CI phases.
 If that step attempts pipeline control, no-mistakes returns `error.code: nested_gate_context`; the agent must return control to the outer executor, while read-only `no-mistakes axi status`, `no-mistakes axi logs`, help, and `no-mistakes doctor` remain available.
 
 The agent is responsible for the parts of the gate that benefit from judgment:
-code review, evidence-oriented test validation, test or lint detection when you
-have not configured explicit commands, auto-fixing, and setup-wizard suggestions
-when you leave prompts blank.
+code review, evidence-oriented test validation, test detection when you have not
+configured `commands.test`, documentation updates, PR drafting, and setup-wizard
+suggestions when you leave prompts blank.
+It never fixes findings: the coding agent that wrote the change does that (see
+[Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings)), and every pipeline agent turn outside the Document step must leave
+the worktree unchanged (see [read-only agent turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns)).
 
 Pipeline agent prompts also include a workspace-boundary preamble and an execution-context section with the exact worktree directory and path contract.
 It tells agents to keep intentional source, project, user-data, and system file writes inside the disposable worktree, use that exact path prefix when tools require absolute paths without guessing or re-resolving paths, avoid mutating system state such as Homebrew packages, `/Applications`, or global tool config, and treat that boundary as prompt steering rather than true enforcement.
 The only intentional out-of-worktree write it allows is test evidence under the run's managed evidence directory when a testing prompt asks for it.
 Incidental temp or cache writes from normal development tools are still allowed.
-The same preamble bounds the read side: agents may read outside the worktree and run read-only commands, but must not run filesystem-wide searches such as `find /` or `mdfind /`, and must not hunt the host filesystem for an installed tool. When a needed tool is not on `PATH` and no repository-local path is supplied, agents report the missing tool and blocked work in their normal result rather than searching the machine; the [Test step](/no-mistakes/reference/pipeline-steps/#test) has its own live-scenario guidance.
+The same preamble bounds the read side: agents may read outside the worktree and run read-only commands, but must not run filesystem-wide searches such as `find /` or `mdfind /`, and must not hunt the host filesystem for an installed tool. When a needed tool is not on `PATH` and no repository-local path is supplied, agents report the missing tool and blocked work in their normal result rather than searching the machine; the [Screenshots step](/no-mistakes/reference/pipeline-steps/#screenshots) only reads the images the browser tests saved.
 Testing prompts also ask agents to remove transient working-tree artifacts they created, such as downloaded models, caches, build outputs, large binaries, or generated data directories, before reporting completion.
 
 ## How to choose quickly
@@ -30,10 +33,10 @@ Testing prompts also ask agents to remove transient working-tree artifacts they 
 - Leave `agent: auto` if one good agent is already installed and you do not need repo-specific behavior.
 - Set a repo-level `agent` override when one codebase clearly works better with a different tool.
 - Use an ordered fallback list when you prefer one agent but want no-mistakes to try another if the first process is unavailable.
-- Set explicit `commands.lint` and a **targeted** `commands.test` if you want deterministic local baseline command execution regardless of agent choice. Test always follows its optional baseline with agent-driven end-user scenarios; remote CI owns broad regression. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the live-validation contract.
+- Set `commands.lint_program` or `commands.lint` to get a lint gate at all: Lint runs only configured commands and is skipped without one. Set `commands.test` or `commands.test_browser` to get a Test gate at all: Test runs only configured commands, never an agent, and is skipped without one. The one agent turn about tests is the [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) check over the screenshots the browser tests save.
 
 That last point matters: explicit repo commands make the baseline predictable, while the agent establishes whether the requested behavior works in the real product.
-That testing invocation is expected to leave only intentional source or test-file changes in the worktree, while preserving requested evidence files under the dedicated evidence directory.
+That testing invocation must leave the worktree exactly as it found it, while preserving requested evidence files under the dedicated evidence directory.
 That directory is always outside the worktree and is reaped by no-mistakes on a bounded retention schedule; GitHub.com/GHEC PRs upload supported screenshots and recordings, and can also publish an orphan evidence branch with `test.evidence.store_in_repo`. See [`test.evidence`](/no-mistakes/reference/global-config/#testevidence) for its location, attachments, and cleanup.
 
 ## Supported agents
@@ -56,19 +59,20 @@ That directory is always outside the worktree and is reaped by no-mistakes on a 
 
 A complete gate never degrades silently when its configured pipeline agent is unavailable.
 The daemon resolves the effective agent before creating pipeline step records, and the run fails immediately with setup guidance if the configured binary cannot run.
-This refusal also applies when deterministic test or lint commands are configured because review and documentation always require agent judgment, while rebase, PR, and CI paths may need an agent to resolve conflicts, generate content, or fix failures.
+This refusal also applies when deterministic test or lint commands are configured because review, the screenshot check, and documentation always require agent judgment, and PR drafting uses the agent to generate content.
 
 | Surface or capability | Works without a runnable pipeline agent? | Behavior |
 | --- | ---: | --- |
 | Install, `init`, daemon lifecycle, `status`, `runs`, and `doctor` | Yes | Local setup and diagnostics remain available. `doctor` reports that gate validation is unavailable. |
 | Start or rerun a validation gate | No | The run fails before any pipeline step starts. |
 | Review | No | Requires agent judgment and structured findings. |
-| Test with `commands.test` | No, as part of a full gate | The command is deterministic, but the gate refuses before steps start rather than presenting command-only validation as a complete pass. |
-| Test, with or without `commands.test` | No | The optional command is only a baseline; the agent must derive and drive end-user scenarios. |
+| Test with `commands.test` or `commands.test_browser` | No, as part of a full gate | The commands are deterministic, but the gate refuses before steps start rather than presenting command-only validation as a complete pass. |
+| Test without either command | n/a | Test is skipped. It runs configured commands only and never invokes an agent. |
+| Screenshots | No | Requires the agent to judge each saved screenshot against its expectation. |
 | Document | No | Requires the agent to discover and update documentation gaps. |
-| Lint with `commands.lint` | No, as part of a full gate | The command is deterministic, but the full gate still requires an agent. |
-| Lint without `commands.lint` and all fix rounds | No | The document step performs the initial combined housekeeping pass, and an agent is still needed for fallback assessment or code changes. |
-| Push, PR, and CI as part of a gate | No | They run only after the required validation steps, and PR or CI paths may invoke the agent themselves. |
+| Lint with `commands.lint_program` or `commands.lint` | No, as part of a full gate | The command is deterministic, but the full gate still requires an agent. |
+| Lint with neither command | n/a | Lint is skipped. It runs configured commands only and never invokes an agent. |
+| Push, PR, and CI as part of a gate | No | They run only after the required validation steps, and PR drafting invokes the agent. |
 
 ### Antigravity and Gemini setups
 
@@ -130,8 +134,8 @@ The [`agent` field reference](/no-mistakes/reference/global-config/#agent) owns 
 Changing agents most directly affects:
 
 - review quality and tone
-- test evidence collection, plus test and lint detection when commands are not configured
-- how good auto-fix attempts are for your stack
+- test evidence collection, plus test detection when `commands.test` is not configured
+- documentation updates and PR descriptions
 - branch name and commit subject suggestions in the setup wizard
 
 It does **not** change the pipeline order or the meaning of a passed gate.
@@ -142,7 +146,7 @@ The primary way to put a change through the gate from inside a coding agent is t
 A skill-aware tool like Claude Code supports two invocation modes.
 Use bare `/no-mistakes` to validate existing committed work.
 Use `/no-mistakes <task>` to have the agent first do the task, commit only that task's changes on a feature branch, then run the pipeline with the task text as `--intent`.
-In both modes, it resolves low-risk findings on its own and stops to relay anything that needs your decision.
+In both modes, it fixes low-risk findings itself, commits, and re-attaches, and stops to relay anything that needs your decision.
 
 Grok Build is a pipeline runner, not a driving-skill target. `no-mistakes init` installs the `/no-mistakes` skill for Claude Code and agents that use the vendor-neutral `.agents` convention; the [`init` reference](/no-mistakes/reference/cli/#no-mistakes-init) owns its locations and supported consumers.
 If your home directory consolidates `.claude` and `.agents` with symlinks, `init` follows the links and keeps the skill reachable from both logical paths.
@@ -152,13 +156,12 @@ The skill drives `no-mistakes axi`, a non-interactive command surface that print
 When CI is ready - either its registered checks are green or the trusted default-branch config declares [`no_ci: true`](/no-mistakes/reference/repo-config/#no_ci) with no registered checks - but the PR is still open, `axi run` and `axi respond` return `outcome: checks-passed` with a help line pointing at the PR instead of waiting for a human merge. An empty check result without that declaration is not ready; see the [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) for the readiness rules.
 That is a successful agent stopping point: report that the PR is ready and ask the user to review and merge it.
 Successful outcomes also instruct the agent to summarize the run for the user.
-When the pipeline applied fixes, successful outcomes include a `fixes` table listing each fix so the agent can acknowledge what it missed and the user can review them.
+When the Document step committed edits on top of the change, successful outcomes include a `pipeline_commits` table so the agent can list them for the user and take them with `no-mistakes axi sync` before any later commit.
 
-If that PR later falls behind the default branch or hits a merge conflict - commonly because another PR merged first - the agent runs no command and must never hand-rebase.
-The CI monitor stays live in the background after checks pass, and when it sees an actual conflict it rebases onto the base, resolves it, revalidates from Review because rebasing cannot prove continuity with the reviewed head, and re-pushes the branch through Push, so no agent or user action is needed.
-A PR that is merely behind but still clean needs nothing either, since the platform merges it.
-The one exception is when that monitor is no longer running - the PR was closed, the run was aborted or superseded, it idle-timed-out, or its auto-fix attempts were exhausted - in which case see [`no-mistakes rerun`](/no-mistakes/reference/cli/#no-mistakes-rerun) for the restart conditions.
-The agent must not use `no-mistakes axi run` to refresh a still-active PR: after `checks-passed` it reattaches to the running monitor with HEAD unchanged and returns the monitor output without rebasing.
+The CI monitor stays live in the background after checks pass. If this PR later fails a check or hits a merge conflict, the CI monitor parks with a finding and repairs nothing: fix it yourself (for a conflict, merge the default branch into your branch and resolve it), commit, and re-attach with `no-mistakes axi run`. Only when that monitor is no longer running (PR closed, run aborted, or idle-timeout) and you have no new commit, use `no-mistakes rerun` to validate the selected gate or preserved head; it refuses a known clean caller HEAD mismatch. If heads differ, inspect `no-mistakes axi status` and follow its exact `branch_sync.next_action.command` for custody or synchronization, then submit intended local commits with a fresh `no-mistakes axi run` once custody permits.
+A PR that is merely behind but still clean needs nothing, since the platform merges it.
+See [`no-mistakes rerun`](/no-mistakes/reference/cli/#no-mistakes-rerun) for the restart conditions.
+The agent must not use `no-mistakes axi run` to refresh a still-active PR with no new commit: after `checks-passed` it reattaches to the running monitor with HEAD unchanged and returns the monitor output.
 
 In task-first mode, if the repo is on the default branch, the skill tells the agent to create a feature branch before committing because the gate validates committed history on a non-default branch.
 The agent should inspect `git status` before changing or committing anything, preserve unrelated pre-existing uncommitted changes, and commit only the changes that belong to the user's task.
@@ -178,6 +181,11 @@ no-mistakes axi abort
 no-mistakes axi abort --run <id>
 ```
 
+No Mistakes runs no fixer.
+At a gate with findings, the driving agent fixes them in its own worktree, commits on the same feature branch, and re-attaches with `no-mistakes axi run --intent "..."`; the new run validates the new head and supersedes the parked one.
+`axi respond` takes `approve`, `retry`, or `skip`; `retry` applies only to a protected-path refusal or leftover Test work, and `--yes` approves only gates with no actionable findings.
+See [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) for the gate actions.
+
 Before any post-pipeline local commit or fresh run, read `branch_sync` and follow its exact `next_action.command`.
 A `sync` action runs `no-mistakes axi sync` first.
 A `recover_custody` action is ordinary `no-mistakes axi sync --recover` to take a still-available preserved head, or `no-mistakes axi sync --recover --keep-local` when that head is unavailable and you are discarding the missing commits, or when a bound archive preserves divergent later work while custody returns at the reported required head; never substitute one action for the other. See [`no-mistakes rerun`](/no-mistakes/reference/cli/#no-mistakes-rerun) for the alternative validation path and its refusal conditions.
@@ -186,9 +194,9 @@ An `adopt_published` action is `no-mistakes axi sync --adopt-published`: it veri
 A `branch_sync.state` of `user_owned` means the run went terminal before changing the submitted head and cancellation released the branch: it is immediately usable and needs no sync action.
 When `next_action.code` is `continue_active_run`, run the reported command and keep driving the active run.
 If synchronization is blocked, process that state instead of improvising reset, stash, merge, rebase, force, or branch replacement.
-Then commit follow-up work on top so every pipeline fix commit remains in the branch.
+Commit follow-up work on top of the existing branch so every pipeline commit (the Document step's edits) remains present: run `no-mistakes axi sync` first to take them. Never abort-and-restart, reset, or replace the branch in a way that drops them.
 
-The full driving protocol - how to read the home view and `gate:` objects, when to respond, fix, approve, or relay `ask-user` findings, and how to interpret `axi status` fields like `awaiting_agent` and `active_steps` - is owned by the skill itself and by the live `axi` output.
+The full driving protocol - how to read the home view and `gate:` objects, when to fix and re-attach, approve, retry, or relay `ask-user` findings, and how to interpret `axi status` fields like `awaiting_agent` and `active_steps` - is owned by the skill itself and by the live `axi` output.
 Each `axi` response carries version-matched `help` lines for its state, and `no-mistakes axi run --help` and `no-mistakes axi respond --help` describe the loop authoritatively for the installed binary, so agents driving a gate never need this page open.
 The [CLI reference](/no-mistakes/reference/cli/) documents each `axi` command and output field for humans.
 
@@ -208,21 +216,20 @@ Six global config fields tune resolution and invocation, and the [Global Config 
 
 ## Review session reuse
 
-With the default `session_reuse: true`, Claude, Codex, Grok, Pi, and Antigravity keep one durable review-fixer session per run when every configured fixer for that run supports resume. A later-round fixer that cannot resume makes all fixer turns cold. Resume failures still fall back to a fresh fixer session instead of skipping the fix turn. Pi stores its native fixer transcript in Pi's session directory; no-mistakes persists only the minimum session identity needed to resume it.
-Review turns always run in fresh, session-free invocations: a rereview certifies fixes that implement the previous review turn's findings, so it must never resume the session that prescribed them.
+Review turns run in fresh, session-free invocations, with one exception: when the run has a [review conversation](/no-mistakes/concepts/review-conversation/) and `session_reuse` is on (the default), the finalize turn that receives the operator's answers resumes the session of the review turn that asked. That session spans one review pass and never a code change. Claude, Codex, Grok, Pi, and Antigravity support resume; a failed resume re-runs the same turn in a fresh session. Pi stores its native transcript in Pi's session directory; no-mistakes persists only the minimum session identity needed to resume it.
 The [`session_reuse` field reference](/no-mistakes/reference/global-config/#session_reuse) owns the exact reuse, fallback, privacy, and restart-recovery semantics.
 
 ## Agent interface
 
 All agents implement the same interface. Each invocation receives:
 
-- **Prompt** - the task description (review this diff, fix these findings, etc.), prefixed during pipeline runs with the workspace-boundary steering and exact execution-context contract described above
+- **Prompt** - the task description (review this diff, gather test evidence, update documentation, etc.), prefixed during pipeline runs with the workspace-boundary steering and exact execution-context contract described above
 - **CWD** - the worktree directory
 - **Environment** - the daemon environment plus non-interactive Git overrides (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0`) so agent-invoked Git commands do not hang on editors or credential prompts
 - **JSONSchema** - optional structured output schema for typed responses
 - **OnChunk** - callback for streaming text output to the TUI
 - **OnLifecycle** - callback for native subprocess start, exit, retry, fallback, and output-liveness activity; control events reach step logs and AXI active-step status, while throttled output liveness updates status without flooding the log
-- **Session** - optional no-mistakes-owned native session identity for review-fixer reuse
+- **Session** - optional no-mistakes-owned native session identity for reviewer session reuse
 - **Purpose** - local performance label for the pipeline duty served
 
 Each invocation returns:
@@ -247,7 +254,7 @@ Transient API and network failures, stochastic prose turn endings, transient too
 When an agent starts a run through `no-mistakes axi run --intent`, no-mistakes uses that supplied intent verbatim as authoritative acceptance criteria and skips transcript-based inference, even if `intent.enabled` is false.
 Review checks the diff against those criteria, and a change that removes required behavior or adds forbidden behavior becomes an `ask-user` finding instead of being resolved automatically.
 Otherwise, when `intent.enabled` is true, no-mistakes reads recent local transcripts from Claude Code, Codex, OpenCode, Rovo Dev, Pi, and the GitHub Copilot CLI during the `intent` pipeline step.
-It matches sessions against non-deleted changed files when present, falls back to all changed files for all-deletion diffs, summarizes the likely author intent with the configured pipeline agent, and includes that summary as an untrusted, low-confidence hint in rebase fixes, review checks and fixes, test detection, evidence validation, and fixes, lint detection and fixes, documentation checks and fixes, CI auto-fixes, and PR prompts. Publication of the generated Intent section is controlled by the repository's trusted [`pr.publish_intent`](/no-mistakes/reference/repo-config/#prpublish_intent), tightened further for individual runs by `axi run --no-publish-intent` or globally by `intent.publish_intent: false` in global config. Every one of these controls is tighten-only, and no caller-side setting can publish intent on a repository whose trusted config disabled it. The full intent always reaches the rebase, review, test, lint, documentation, and CI prompts listed above; under the caller-side omission the PR-drafting prompts receive no intent text at all, so the public PR can carry neither the section nor a paraphrase of it.
+It matches sessions against non-deleted changed files when present, falls back to all changed files for all-deletion diffs, summarizes the likely author intent with the configured pipeline agent, and includes that summary as an untrusted, low-confidence hint in review, test detection and evidence validation, documentation, and PR prompts. Publication of the generated Intent section is controlled by the repository's trusted [`pr.publish_intent`](/no-mistakes/reference/repo-config/#prpublish_intent), tightened further for individual runs by `axi run --no-publish-intent` or globally by `intent.publish_intent: false` in global config. Every one of these controls is tighten-only, and no caller-side setting can publish intent on a repository whose trusted config disabled it. The full intent always reaches the review, test, and documentation prompts listed above; under the caller-side omission the PR-drafting prompts receive no intent text at all, so the public PR can carry neither the section nor a paraphrase of it.
 
 Transcript readers collect user and assistant text messages but exclude tool call output.
 They read Claude Code transcripts from `~/.claude/projects`, Codex metadata from `~/.codex/state_*.sqlite` plus referenced rollout files, OpenCode messages from `$XDG_DATA_HOME/opencode/opencode.db` or `~/.local/share/opencode/opencode.db`, Rovo Dev sessions from `~/.rovodev/sessions`, Pi transcripts from `~/.pi/agent/sessions`, and GitHub Copilot CLI sessions from `~/.copilot/session-state`.
@@ -265,14 +272,14 @@ Use `intent.disabled_readers` to disable specific transcript sources, or set `in
 ## Claude
 
 Spawns a `claude` subprocess for each invocation with `--output-format stream-json`. The print-mode user prompt is sent as text on stdin rather than placed in the process arguments. By default it also adds `--dangerously-skip-permissions`, unless you already set your own Claude permission flag through `agent_args_override`. Reads JSONL events from stdout. Supports native structured output via `--json-schema`.
-For review-fixer reuse, Claude starts a stream-json session and resumes it with `claude -p --resume <id>`.
+For reviewer session reuse, Claude starts a stream-json session and resumes it with `claude -p --resume <id>`.
 
 ## Codex
 
 Spawns a `codex` subprocess for each invocation with `exec --json`. When structured output is requested, no-mistakes also writes a normalized schema file and passes it with `--output-schema`. By default it also adds `--dangerously-bypass-approvals-and-sandbox`, unless you already set your own Codex approval or sandbox flag through `agent_args_override`. Reads JSONL events. Structured output is returned from the final `agent_message` text and uses the common text fallback described above when needed.
 Codex model and reasoning effort belong in global [`agent_config.codex`](/no-mistakes/reference/global-config/#agent_config), which renders them as `-m` and `-c model_reasoning_effort`. Other config overrides, such as `-c service_tier="priority"`, belong in `agent_args_override.codex`.
-For review-fixer reuse, Codex resumes the reported thread with `codex exec resume <id> <prompt>`.
-That resume command has a narrower flag surface than `codex exec`, so a resume that rejects an override falls back to a fresh fixer session rather than skipping the fix turn.
+For reviewer session reuse, Codex resumes the reported thread with `codex exec resume <id> <prompt>`.
+That resume command has a narrower flag surface than `codex exec`, so a resume that rejects an override falls back to a fresh session rather than skipping the turn.
 
 ## Grok Build
 
@@ -283,7 +290,7 @@ Grok is not available to a repository with `disable_project_settings: true`, bec
 ## Antigravity
 
 Spawns an `agy` subprocess for each invocation with `--print <prompt> --output-format stream-json`, plus `--dangerously-skip-permissions` (always present; `agent_args_override` cannot suppress it). By default it also adds `--print-timeout 24h` to prevent premature pipe closure during long-running turns, unless you already set a timeout flag (`-t` or `--print-timeout`) through `agent_args_override`. Reads NDJSON events from stdout, streaming `step_update` text deltas to the TUI. Structured output is requested with a temporary `--json-schema` file and read from the terminal result's `structured_output`. Result precedence is terminal-authoritative: `structured_output` outranks the terminal result's `response`, which outranks the streamed deltas.
-For review-fixer reuse, Antigravity resumes the reported conversation with `--conversation <id>`. A pruned or unknown conversation id starts a fresh conversation instead of failing the turn.
+For reviewer session reuse, Antigravity resumes the reported conversation with `--conversation <id>`. A pruned or unknown conversation id starts a fresh conversation instead of failing the turn.
 Usage accounting includes agy's reported `thinking_tokens` as reasoning tokens.
 `--conversation`, `-c`/`--continue`, the print/output flags, and the permission flag are reserved so global overrides cannot redirect the managed invocation.
 
@@ -297,7 +304,7 @@ Starts a persistent HTTP server (`opencode serve`) on first use and reuses it ac
 
 ## Pi
 
-Spawns a `pi` subprocess for each invocation with `--mode json`. Cold invocations add `--no-session`; with `session_reuse: true`, review-fixer turns create and resume one Pi session per run via `--session <UUID>` when the configured fixer roles support resume. A non-resumable later-round fixer makes those turns cold; see the [later-round role overrides](/no-mistakes/reference/global-config/#later-round-role-overrides) reference.
+Spawns a `pi` subprocess for each invocation with `--mode json`. Cold invocations add `--no-session`; a reviewer turn that reuses a session creates or resumes it via `--session <UUID>`.
 Model and reasoning effort come from [`agent_config.pi`](/no-mistakes/reference/global-config/#agent_config) unless the run has an opt-in [per-run Pi profile](/no-mistakes/reference/global-config/#per-run-pi-profiles). Native mapping is `--model` and `--thinking`.
 Reads JSONL events from stdout and streams incremental text deltas to the TUI.
 When structured output is requested, no-mistakes injects the JSON schema into the prompt and validates the final text response with the common text fallback described above.

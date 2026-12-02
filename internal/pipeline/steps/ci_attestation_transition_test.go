@@ -18,19 +18,16 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// TestPipeline_CIRepairRefreshesPublishedAttestationBeforeReadiness exercises
-// the complete late-repair transition through the step and executor interfaces:
-// publish the initial PR content, commit a CI repair, revalidate it, push the
-// repaired head, republish the PR, then let CI inspect the raw body.
+// TestPipeline_PublishedAttestationIsRefreshedBeforeCI exercises the
+// publication transition through the step and executor interfaces: publish the
+// initial PR content, push the validated head, republish the PR, then let CI
+// inspect the raw body.
 //
-// The initiating transition and the masking condition are deliberately
-// separate. The successful case proves the current repair-publication route.
-// The failed-refresh case reproduces the remaining mask before CI starts:
-// PRStep used to downgrade an UpdatePR error to a warning, so CI ran against
-// the pushed head while the body still carried the prior attestation. The
-// simulated required check then reports the same user-visible head mismatch as
-// the live incident.
-func TestPipeline_CIRepairRefreshesPublishedAttestationBeforeReadiness(t *testing.T) {
+// The failed-refresh case reproduces the mask before CI starts: PRStep used to
+// downgrade an UpdatePR error to a warning, so CI ran against the pushed head
+// while the body still carried the prior attestation. The simulated required
+// check then reports the same user-visible head mismatch as the live incident.
+func TestPipeline_PublishedAttestationIsRefreshedBeforeCI(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		failUpdate bool
@@ -48,7 +45,7 @@ func TestPipeline_CIRepairRefreshesPublishedAttestationBeforeReadiness(t *testin
 			ag := &mockAgent{
 				name: "test",
 				runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-					return &agent.Result{Output: json.RawMessage(`{"title":"fix(pipeline): refresh repaired attestations","body":"## What Changed\n\n- refresh the attestation after CI repair"}`)}, nil
+					return &agent.Result{Output: json.RawMessage(`{"title":"fix(pipeline): refresh published attestations","body":"## What Changed\n\n- refresh the attestation before CI"}`)}, nil
 				},
 			}
 			sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, initialHead, config.Commands{})
@@ -131,15 +128,15 @@ func TestPipeline_CIRepairRefreshesPublishedAttestationBeforeReadiness(t *testin
 				t.Fatalf("Execute() error = %v", err)
 			}
 			if ci.calls != 1 {
-				t.Fatalf("CI executions = %d, want one repair and final readiness observation", ci.calls)
+				t.Fatalf("CI executions = %d, want one readiness observation", ci.calls)
 			}
 			body, err := os.ReadFile(bodyFile)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertFirstAttestationBindsHead(t, string(body), ci.finalHead)
-			if remoteHead := gitCmd(t, fork, "rev-parse", "refs/heads/feature"); remoteHead != ci.finalHead {
-				t.Fatalf("remote head = %s, want repaired head %s", remoteHead, ci.finalHead)
+			assertFirstAttestationBindsHead(t, string(body), initialHead)
+			if remoteHead := gitCmd(t, fork, "rev-parse", "refs/heads/feature"); remoteHead != initialHead {
+				t.Fatalf("remote head = %s, want validated head %s", remoteHead, initialHead)
 			}
 		})
 	}
@@ -161,7 +158,6 @@ type attestationTransitionCI struct {
 	bodyFile    string
 	remote      string
 	initialHead string
-	finalHead   string
 	calls       int
 }
 
@@ -181,32 +177,8 @@ func (s *attestationTransitionCI) Execute(sctx *pipeline.StepContext) (*pipeline
 	if attested != remoteHead {
 		return nil, fmt.Errorf("required check failure: PR body attests %s while the PR head is %s", attested, remoteHead)
 	}
-
 	if attested != s.initialHead {
-		return nil, fmt.Errorf("initial PR body attests %s, want %s", attested, s.initialHead)
-	}
-	if err := os.WriteFile(filepath.Join(sctx.WorkDir, "ci-repair.txt"), []byte("repaired\n"), 0o644); err != nil {
-		return nil, err
-	}
-	repair, err := (&CIStep{}).commitRepair(sctx, "repair required check")
-	if err != nil {
-		return nil, err
-	}
-	if !repair.HeadAdvanced || repair.Revalidate {
-		return nil, fmt.Errorf("CI repair result = %+v, want an immediately published repair", repair)
-	}
-	s.finalHead = sctx.Run.HeadSHA
-	body, err = os.ReadFile(s.bodyFile)
-	if err != nil {
-		return nil, fmt.Errorf("read repaired PR body: %w", err)
-	}
-	attested, err = attestedHead(string(body))
-	if err != nil {
-		return nil, err
-	}
-	remoteHead = gitCmd(s.t, s.remote, "rev-parse", "refs/heads/feature")
-	if attested != remoteHead || remoteHead != s.finalHead {
-		return nil, fmt.Errorf("required check failure after repair: body=%s remote=%s run=%s", attested, remoteHead, s.finalHead)
+		return nil, fmt.Errorf("PR body attests %s, want %s", attested, s.initialHead)
 	}
 	return &pipeline.StepOutcome{}, nil
 }

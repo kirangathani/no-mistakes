@@ -188,9 +188,6 @@ func TestCIUnresolvedCancelledOutcomePreservesPreRunFailureCause(t *testing.T) {
 	if !outcome.NeedsApproval {
 		t.Fatal("pre-run failure after its rerun must require approval")
 	}
-	if outcome.AutoFixable {
-		t.Fatal("a transient check no rerun will replace must never be auto-fixable")
-	}
 
 	var findings Findings
 	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
@@ -250,10 +247,6 @@ func TestCIUnresolvedCancelledOutcomeKeepsSameNamedCausesPositional(t *testing.T
 	}
 	if findings.Items[0].CheckID != "github-check-run:41" || findings.Items[1].CheckID != "github-check-run:42" {
 		t.Fatalf("findings = %+v, want each transient check's provider identity", findings.Items)
-	}
-	targets, err := parseCIFixTargets(outcome.Findings)
-	if err != nil || len(targets.Checks) != 2 || targets.Checks[0].ProviderID == targets.Checks[1].ProviderID {
-		t.Fatalf("targets = %+v, %v, want two exact repair targets", targets.Checks, err)
 	}
 }
 

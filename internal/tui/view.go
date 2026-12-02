@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
 func (m Model) View() string {
@@ -13,7 +14,6 @@ func (m Model) View() string {
 		return ""
 	}
 
-	showSelectionActions, allowFix, selectedCount, totalCount := m.awaitingActionState()
 	hasCI := isCIActive(m.steps)
 	compact := m.height > 0 && m.height < 24
 	sectionGap := "\n\n"
@@ -50,7 +50,8 @@ func (m Model) View() string {
 	stepAwaiting := awaitingStep(m.steps)
 	approvalReady := m.approvalReady(stepAwaiting)
 	retryAvailable := m.reviewRetryAvailable()
-	actionBar := renderActionBar(m.steps, showSelectionActions, allowFix, m.showDiff, selectedCount, totalCount, m.confirmAbort, hasDiff, approvalReady, retryAvailable)
+	retryGate := stepAwaiting != nil && pipeline.RetryAllowed(m.stepFindings[stepAwaiting.StepName])
+	actionBar := renderActionBar(m.steps, m.showDiff, m.confirmAbort, hasDiff, approvalReady, retryAvailable, retryGate)
 	if stepAwaiting != nil && m.stepDiffTruncated[stepAwaiting.StepName] {
 		warning := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ansiYellow)).
 			Render("⚠ Diff truncated at 512 KiB. Approval applies to the full diff.")
@@ -117,41 +118,13 @@ func (m Model) View() string {
 		extraSections = append(extraSections, renderRecoverConfirmation(*m.branchSync, rightWidth))
 	}
 
-	// Modal editor takes priority over findings/logs so it always renders
-	// when active. Bypass the content budget so it never gets dropped on
-	// cramped terminals; the editor is user-driven and must stay visible.
-	if m.editorActive() {
-		boxWidth := rightWidth
-		if boxWidth < 40 {
-			boxWidth = 80
-		}
-		var section string
-		switch m.editor.kind {
-		case editorInstruction:
-			section = m.renderInstructionEditor(boxWidth)
-		case editorAddFinding:
-			section = m.renderAddFindingEditor(boxWidth)
-		}
-		if section != "" {
-			extraSections = append(extraSections, section)
-			if contentBudget > 0 {
-				contentBudget -= lipgloss.Height(section)
-				if contentBudget < 0 {
-					contentBudget = 0
-				}
-			}
-		}
-	}
-
 	// CI-specific view when CI step is active.
-	if !m.showHelp && !m.editorActive() && hasCI {
+	if !m.showHelp && hasCI {
 		findings := ""
 		cursor := 0
-		var selected map[string]bool
 		if step := awaitingStep(m.steps); step != nil {
 			findings = m.stepFindings[step.StepName]
 			cursor = m.findingCursor[step.StepName]
-			selected = m.findingSelections[step.StepName]
 		}
 		ciHeight := -1
 		if m.height > 0 {
@@ -160,8 +133,8 @@ func (m Model) View() string {
 		if contentBudget >= 0 {
 			ciHeight = contentBudget
 		}
-		appendExtraSection(renderCIViewWithSelection(m.run, m.steps, findings, m.logs, rightWidth, ciHeight, cursor, selected))
-	} else if !m.showHelp && !m.editorActive() {
+		appendExtraSection(renderCIViewWithSelection(m.run, m.steps, findings, m.logs, rightWidth, ciHeight, cursor))
+	} else if !m.showHelp {
 		if step := awaitingStep(m.steps); step != nil {
 			// Generic findings or diff for non-CI steps awaiting approval.
 			label := stepLabel(step.StepName)
@@ -192,14 +165,13 @@ func (m Model) View() string {
 						appendExtraSection(renderDiff(raw, rightWidth, viewHeight, m.diffOffset, label, findingCtx))
 					}
 				}
-			} else if _, ok := m.stepFindings[step.StepName]; ok || len(m.addedFindings[step.StepName]) > 0 {
+			} else if _, ok := m.stepFindings[step.StepName]; ok {
 				cursor := m.findingCursor[step.StepName]
 				boxHeight := m.height
 				if contentBudget >= 0 {
 					boxHeight = contentBudget
 				}
-				raw := m.combinedFindingsJSON(step.StepName)
-				appendExtraSection(renderFindingsBoxForHeight(raw, rightWidth, cursor, m.findingSelections[step.StepName], boxHeight))
+				appendExtraSection(renderFindingsBoxForHeight(m.stepFindings[step.StepName], rightWidth, cursor, boxHeight))
 			}
 		}
 	}
@@ -211,9 +183,6 @@ func (m Model) View() string {
 	// budget so the log box can consume the available terminal height.
 	// Also hidden when CI is active (log context integrated into CI box).
 	logLines := 5
-	if m.editorActive() {
-		logLines = 0
-	}
 	if !m.showHelp && contentBudget > 0 {
 		if useResponsiveLayout {
 			if len(extraSections) == 0 {
@@ -286,7 +255,7 @@ func (m Model) View() string {
 	return setTerminalTitle(m.terminalTitle()) + joinSections(sections, sectionGap)
 }
 
-func renderFindingsBoxForHeight(raw string, width int, cursor int, selected map[string]bool, boxHeight int) string {
+func renderFindingsBoxForHeight(raw string, width int, cursor int, boxHeight int) string {
 	if boxHeight > 0 && boxHeight < 3 {
 		return ""
 	}
@@ -327,9 +296,9 @@ func renderFindingsBoxForHeight(raw string, width int, cursor int, selected map[
 	var rendered string
 	var scrollFooter string
 	if contentHeight > 0 {
-		rendered, scrollFooter = renderParsedFindingsHeight(f, contentWidth, cursor, selected, contentHeight)
+		rendered, scrollFooter = renderParsedFindingsHeight(f, contentWidth, cursor, contentHeight)
 	} else {
-		rendered, scrollFooter = renderParsedFindingsViewport(f, contentWidth, cursor, selected, 0)
+		rendered, scrollFooter = renderParsedFindingsViewport(f, contentWidth, cursor, 0)
 	}
 	if rendered == "" {
 		return ""

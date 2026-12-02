@@ -89,12 +89,10 @@ func (m Model) rerunCmd(requestID uint64) tea.Cmd {
 }
 
 // maybeAutoApproveCmd auto-resolves the current awaiting step when yolo mode is
-// on, returning nil otherwise. Yolo means "agree to fix every finding": a gate
-// whose findings are actionable gets a fix request (all findings selected),
-// while a gate with only non-actionable (no-op) findings - or none at all - is
-// approved as-is. A step is fixed at most once; the fix re-runs the step and
-// re-enters the gate as a fix_review, which yolo then approves so the pipeline
-// runs to completion without looping. Each terminal action fires once so
+// on, returning nil otherwise. There is no fixer to hand findings to, so yolo
+// approves only a gate whose findings are all non-actionable (no-op) - or that
+// has none - and stands aside at every other gate: actionable findings are the
+// coding agent's to fix, commit, and re-attach. Each approval fires once so
 // duplicate events while waiting for the round-trip don't resend it.
 func (m Model) maybeAutoApproveCmd() tea.Cmd {
 	if !m.yoloMode {
@@ -104,35 +102,28 @@ func (m Model) maybeAutoApproveCmd() tea.Cmd {
 	if step == nil || m.yoloApproved[step.StepName] {
 		return nil
 	}
-	if pipeline.HasProtectedPathRefusal(m.stepFindings[step.StepName]) || pipeline.HasUnvalidatedWorkRefusal(m.stepFindings[step.StepName]) {
+	if pipeline.HasProtectedPathRefusal(m.stepFindings[step.StepName]) {
 		return nil
 	}
 	// Only an answer settles an open review question, so yolo has no standing
-	// consent to give - exactly as --yes does not. Without this, the question
-	// is an ask-user finding on the ordinary channel, so
-	// stepHasActionableFindings counts it, resetFindingSelection selects it,
-	// and the FIXER is handed the question text as work; the rereview re-emits
-	// the still-open question and the fix_review gate is then approved as
-	// already-fixed. A human's own approve or fix keypress stays allowed, which
-	// is why the guard is here and not in respondCmd.
+	// consent to give - exactly as --yes does not. A human's own approve
+	// keypress stays allowed, which is why the guard is here and not in
+	// respondCmd.
 	if pipeline.HasUnansweredReviewQuestion(m.stepFindings[step.StepName]) {
 		return nil
 	}
 	// Same standing-consent rule for the gate that parks because the question
 	// history could not be read in full: answers are refused there, so nothing
-	// yolo can send settles it and the fixer would only be handed "decide this
-	// gate yourself". Keyed on the finding ID, which is the one predicate every
-	// automatic path reads.
+	// yolo can send settles it. Keyed on the finding ID, which is the one
+	// predicate every automatic path reads.
 	if pipeline.HasUnreadableReviewQuestionHistory(m.stepFindings[step.StepName]) {
 		return nil
 	}
 	if !m.approvalReady(step) {
 		return nil
 	}
-	if step.Status != types.StepStatusFixReview && !m.yoloFixed[step.StepName] && m.stepHasActionableFindings(step.StepName) {
-		m.yoloFixed[step.StepName] = true
-		m.resetFindingSelection(step.StepName)
-		return m.respondCmd(types.ActionFix)
+	if m.stepHasActionableFindings(step.StepName) {
+		return nil
 	}
 	m.yoloApproved[step.StepName] = true
 	return m.respondCmd(types.ActionApprove)
@@ -146,38 +137,11 @@ func (m Model) respondCmd(action types.ApprovalAction) tea.Cmd {
 	if !m.approvalReady(step) {
 		return nil
 	}
-	if action == types.ActionFix {
-		ids := m.selectedFindingIDs(step.StepName)
-		userAdded := m.selectedUserAddedFindings(step.StepName)
-		if len(ids) == 0 && len(userAdded) == 0 && len(m.findingItems(step.StepName)) > 0 {
-			return nil
-		}
-	}
 	return func() tea.Msg {
 		params := &ipc.RespondParams{
 			RunID:  m.runID,
 			Step:   step.StepName,
 			Action: action,
-		}
-		if action == types.ActionFix {
-			ids := m.selectedFindingIDs(step.StepName)
-			if len(ids) > 0 {
-				params.FindingIDs = ids
-				if byStep := m.findingInstructions[step.StepName]; len(byStep) > 0 {
-					filtered := make(map[string]string, len(byStep))
-					for _, id := range ids {
-						if note, ok := byStep[id]; ok && note != "" {
-							filtered[id] = note
-						}
-					}
-					if len(filtered) > 0 {
-						params.Instructions = filtered
-					}
-				}
-			}
-			if added := m.selectedUserAddedFindings(step.StepName); len(added) > 0 {
-				params.AddedFindings = append([]types.Finding(nil), added...)
-			}
 		}
 		var result ipc.RespondResult
 		err := m.client.Call(ipc.MethodRespond, params, &result)

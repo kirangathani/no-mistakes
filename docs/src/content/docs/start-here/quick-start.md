@@ -112,7 +112,7 @@ Or, if the work is already committed on a feature branch, use bare `/no-mistakes
 
 In task-first mode, the agent inspects scope, preserves unrelated work, commits only the task changes on a feature branch, and passes your task text as `--intent`.
 In validate-only mode, it validates the existing committed work.
-Either way, it applies low-risk fixes itself and stops to relay any finding that needs your judgment.
+Either way, it fixes low-risk findings itself in your working tree, commits, and re-attaches, which starts a new run on the new head, and stops to relay any finding that needs your judgment.
 It drives the same gate as the TUI through `no-mistakes axi`, a non-interactive command surface that uses flags only, prints TOON on stdout, and exposes the same approval gates through `no-mistakes axi respond`.
 
 See [Driving no-mistakes as an agent](/no-mistakes/guides/agents/#driving-no-mistakes-as-an-agent) for the full agent workflow.
@@ -122,13 +122,14 @@ See [Driving no-mistakes as an agent](/no-mistakes/guides/agents/#driving-no-mis
 The pipeline runs these steps in order:
 
 1. **Intent** - use agent-supplied intent when present, otherwise infer author intent from recent local agent transcripts
-2. **Rebase** - onto the latest upstream and pushed-branch target
-3. **Review** - AI code review of your diff
-4. **Test** - baseline tests plus evidence checks when intent is known
-5. **Document** - updates docs and reports unresolved gaps
-6. **Lint** - your linters (configured command or agent-detected)
-7. **Push** - to the configured push target
-8. **PR** - create or update the pull request
-9. **CI** - poll CI, watch PR mergeability, auto-fix failures
+2. **Rebase** - the base check: the branch must merge cleanly with the latest base; nothing is merged in
+3. **Lint** - your configured lint commands (skipped when none is configured)
+4. **Test** - your configured test commands, with no agent (skipped when none is configured)
+5. **Review** - AI code review of your diff
+6. **Screenshots** - an agent judges each screenshot your browser tests saved against its expectation (skipped when there are none)
+7. **Document** - updates docs and comments and notes unresolved gaps
+8. **Push** - re-checks the merge with the latest base, then pushes to the configured push target
+9. **PR** - create or update the pull request
+10. **CI** - poll CI and watch PR mergeability; a failing check or merge conflict parks for you to fix
 
 Steps that find issues pause for your approval. See the [Pipeline concept page](/no-mistakes/concepts/pipeline/) for the overview and [Pipeline Steps](/no-mistakes/reference/pipeline-steps/) for each step's exact behavior.

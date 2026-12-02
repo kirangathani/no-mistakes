@@ -123,8 +123,17 @@ func generateCIWorkflow(dir string, force bool) error {
 		return fmt.Errorf("ci-workflow: commands.test not configured in .no-mistakes.yaml")
 	}
 
-	// Extract lint command (optional; empty means combined document+lint)
-	lint := cfg.Commands.Lint
+	// The lint prongs (optional): the whole-program command, then the per-file
+	// command over the whole tree - CI has no changed-file list, so {files}
+	// becomes ".".
+	var prongs []string
+	if program := strings.TrimSpace(cfg.Commands.LintProgram); program != "" {
+		prongs = append(prongs, program)
+	}
+	if perFile := strings.TrimSpace(cfg.Commands.Lint); perFile != "" {
+		prongs = append(prongs, strings.ReplaceAll(perFile, "{files}", "."))
+	}
+	lint := strings.Join(prongs, " && ")
 
 	// Select template and generate workflow
 	var workflow string
@@ -154,7 +163,7 @@ func generateCIWorkflow(dir string, force bool) error {
 	fmt.Printf("  %s  %s\n", sGreen.Render("✓"), "CI workflow generated")
 	fmt.Printf("  %s  %s\n", sDim.Render("    "), workflowPath)
 	if lint == "" {
-		fmt.Printf("  %s  %s\n", sDim.Render("    "), "(test only; lint uses combined document+lint)")
+		fmt.Printf("  %s  %s\n", sDim.Render("    "), "(test only; no lint command configured)")
 	}
 	fmt.Println()
 	fmt.Printf("  %s\n", sDim.Render("Commit and push this file to enable GitHub checks:"))

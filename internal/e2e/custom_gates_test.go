@@ -69,58 +69,19 @@ gates:
     command: touch contributor-gate-ran.txt
 `
 
-// customGatesScenario answers the package-registry gate's authorized fix turn.
-func customGatesScenario(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "custom-gates-scenario.yaml")
-	content := `actions:
-  - match: 'repository gate "package-registry"'
-    text: "registered the new package"
-    edits:
-      - path: "ARCHITECTURE.md"
-        old: "## Registered packages\n"
-        new: "## Registered packages\n\n- internal/pricing\n"
-    structured:
-      summary: "register internal/pricing in ARCHITECTURE.md"
-  - text: "no issues found"
-    structured:
-      findings: []
-      summary: "no issues found"
-      risk_level: low
-      risk_rationale: "no risks detected in the diff"
-      risk_scope: source-or-external
-      tested:
-        - "fakeagent: simulated test run"
-      testing_summary: "simulated tests passed"
-      artifacts: []
-      scenarios:
-        - name: "fakeagent: simulated end-to-end scenario"
-          result: pass
-          live: true
-          evidence: "fakeagent: simulated test run"
-          reason: ""
-      verdict: go
-      title: "feat: fakeagent change"
-      body: "## Summary\nfakeagent canned PR body"
-`
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write custom gates scenario: %v", err)
-	}
-	return path
-}
-
 // TestCustomGatesJourney is the end-to-end proof of repository-declared gates:
 // a maintainer commits an extra check to the default branch, a contributor
 // pushes a branch that violates it, and the real pipeline runs the gate
-// immediately after its anchor core step, parks for a human decision, honors an
-// authorized fix, and re-checks the repaired worktree before continuing.
+// immediately after its anchor core step and parks for a decision. The coding
+// agent then repairs the branch itself and re-submits, and the new run
+// supersedes the parked one and passes the gate on the repaired head.
 //
 // It also covers the boundary the feature is only safe with: gates come from
 // the TRUSTED default-branch copy regardless of allow_repo_commands, so a
 // contributor can neither delete the maintainer's gates nor author their own.
 func TestCustomGatesJourney(t *testing.T) {
-	t.Run("trusted_gates_run_park_and_are_repaired_on_authorization", func(t *testing.T) {
-		h := NewHarness(t, SetupOpts{Agent: "claude", Scenario: customGatesScenario(t)})
+	t.Run("trusted_gates_run_park_and_pass_after_the_coding_agent_repairs", func(t *testing.T) {
+		h := NewHarness(t, SetupOpts{Agent: "claude"})
 
 		// The maintainer's default branch: the registry, the fitness script that
 		// enforces it, and the gate declarations that make both a pipeline verdict.
@@ -145,9 +106,11 @@ func TestCustomGatesJourney(t *testing.T) {
 		if atRegistry == nil {
 			t.Fatalf("run never parked at %s", gateRegistryStep)
 		}
+		// No test command is configured, so Test finishes as skipped; what
+		// matters is that it finished before its gate ran.
 		testStep, ok := findStep(atRegistry.Steps, types.StepTest)
-		if !ok || testStep.Status != types.StepStatusCompleted {
-			t.Errorf("%s parked before test completed (test status=%v)", gateRegistryStep, testStep.Status)
+		if !ok || (testStep.Status != types.StepStatusCompleted && testStep.Status != types.StepStatusSkipped) {
+			t.Errorf("%s parked before test finished (test status=%v)", gateRegistryStep, testStep.Status)
 		}
 
 		// The gate's own failure output is readable through the step log the
@@ -169,19 +132,24 @@ func TestCustomGatesJourney(t *testing.T) {
 		}
 		t.Logf("EVIDENCE axi logs --step %s --full:\n%s", gateRegistryStep, gateLog)
 
-		// The operator authorizes a repair by selecting the gate's own finding.
-		// The gate runs a fix turn and then re-runs its own command, so the
-		// verdict describes the repaired worktree rather than the failed one.
-		registryFindingID := firstFindingID(t, atRegistry, gateRegistryStep)
-		fixOut, err := h.RunInDir(fw, "axi", "respond", "--action", "fix", "--findings", registryFindingID)
-		if err != nil {
-			t.Fatalf("axi respond --action fix --findings %s: %v\n%s", registryFindingID, err, fixOut)
+		// The coding agent repairs the branch itself, commits, and re-submits;
+		// the new run supersedes the parked one and re-runs the gate's command
+		// against the repaired head.
+		if err := os.WriteFile(filepath.Join(fw, "ARCHITECTURE.md"), []byte(architectureRegistry+"\n- internal/pricing\n"), 0o644); err != nil {
+			t.Fatalf("register the package: %v", err)
 		}
-		t.Logf("EVIDENCE axi respond --action fix (command gate) ->\n%s", fixOut)
+		gitIn(t, h, fw, "add", "ARCHITECTURE.md")
+		gitIn(t, h, fw, "commit", "-m", "register internal/pricing in ARCHITECTURE.md")
+		repairOut, err := h.RunInDir(fw, "axi", "run", "--intent", "register the pricing package")
+		if err != nil {
+			t.Fatalf("axi run after the repair: %v\n%s", err, repairOut)
+		}
+		t.Logf("EVIDENCE axi run after the coding agent's repair ->\n%s", repairOut)
+		waitForRunIDStatus(t, h, atRegistry.ID, types.RunCancelled, 60*time.Second)
 
 		final := h.WaitForRun(branch, 180*time.Second)
-		if final.Status != types.RunCompleted {
-			t.Fatalf("run status = %s, want completed (error=%q)", final.Status, deref(final.Error))
+		if final.ID == atRegistry.ID || final.Status != types.RunCompleted {
+			t.Fatalf("run %s status = %s, want a new completed run (error=%q)", final.ID, final.Status, deref(final.Error))
 		}
 
 		// The core sequence is intact and each gate sits immediately after its
@@ -196,10 +164,6 @@ func TestCustomGatesJourney(t *testing.T) {
 				t.Errorf("%s status = %s, want completed", name, step.Status)
 			}
 		}
-		registryStep, _ := findStep(final.Steps, gateRegistryStep)
-		if registryStep.FixRoundCount != 1 {
-			t.Errorf("%s fix_round_count = %d, want 1", gateRegistryStep, registryStep.FixRoundCount)
-		}
 
 		// The contributor's own gates never became steps.
 		for _, step := range final.Steps {
@@ -208,12 +172,12 @@ func TestCustomGatesJourney(t *testing.T) {
 			}
 		}
 
-		// The published branch carries the gate's repair, and the registry now
-		// satisfies the maintainer's own script.
+		// The published branch carries the coding agent's repair, and the
+		// registry now satisfies the maintainer's own script.
 		assertPushedHead(t, final.HeadSHA, h.UpstreamBranchSHA(branch))
 		log := upstreamLog(t, h, branch)
-		if !strings.Contains(log, "no-mistakes(gate.test.package-registry): register internal/pricing in ARCHITECTURE.md") {
-			t.Errorf("pushed branch is missing the gate's fix commit:\n%s", log)
+		if !strings.Contains(log, "register internal/pricing in ARCHITECTURE.md") {
+			t.Errorf("pushed branch is missing the repair commit:\n%s", log)
 		}
 		registry := upstreamFile(t, h, branch, "ARCHITECTURE.md")
 		if !strings.Contains(registry, "- internal/pricing") {
@@ -258,7 +222,7 @@ gates:
 			t.Fatalf("run status = %s, want failed", run.Status)
 		}
 		gotErr := deref(run.Error)
-		for _, want := range []string{"too-late", "push", "rebase, review, test, document, lint"} {
+		for _, want := range []string{"too-late", "push", "rebase, lint, test, review, document"} {
 			if !strings.Contains(gotErr, want) {
 				t.Errorf("run error %q does not name %q", gotErr, want)
 			}
@@ -294,11 +258,12 @@ func assertGatedPipelineOrder(t *testing.T, steps []ipc.StepResultInfo) {
 	expected := []types.StepName{
 		types.StepIntent,
 		types.StepRebase,
-		types.StepReview,
+		types.StepLint,
 		types.StepTest,
 		gateRegistryStep,
+		types.StepReview,
+		types.StepScreenshots,
 		types.StepDocument,
-		types.StepLint,
 		types.StepPush,
 		types.StepPR,
 		types.StepCI,
@@ -363,22 +328,4 @@ func upstreamFile(t *testing.T, h *Harness, branch, path string) string {
 		t.Fatalf("git show upstream %s:%s: %v\n%s", branch, path, err, out)
 	}
 	return string(out)
-}
-
-// firstFindingID returns the ID of the step's first parked finding, which is
-// what an operator passes to `axi respond --action fix --findings`.
-func firstFindingID(t *testing.T, run *ipc.RunInfo, step types.StepName) string {
-	t.Helper()
-	result, ok := findStep(run.Steps, step)
-	if !ok || result.FindingsJSON == nil {
-		t.Fatalf("%s has no parked findings to select", step)
-	}
-	parsed, err := types.ParseFindingsJSON(*result.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse %s findings: %v", step, err)
-	}
-	if len(parsed.Items) == 0 || parsed.Items[0].ID == "" {
-		t.Fatalf("%s findings carry no selectable ID: %s", step, *result.FindingsJSON)
-	}
-	return parsed.Items[0].ID
 }

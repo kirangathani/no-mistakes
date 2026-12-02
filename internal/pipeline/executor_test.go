@@ -4,12 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/shellenv"
@@ -91,205 +88,7 @@ func TestExecutor_SuccessfulStepsDoNotEmitTelemetry(t *testing.T) {
 	}
 }
 
-func TestExecutor_RestartsValidationFromRequestedStep(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	var order []types.StepName
-	pass := func(name types.StepName) Step {
-		return &adaptiveCallStep{name: name, fn: func(*StepContext) (*StepOutcome, error) {
-			order = append(order, name)
-			return &StepOutcome{}, nil
-		}}
-	}
-	// The CI step behaves like the real one: its first observation reports an
-	// auto-fix finding, the executor's fix round repairs it and asks for
-	// revalidation, and the observation after the restart is green.
-	ciCalls := 0
-	ci := &adaptiveCallStep{name: types.StepCI, fn: func(sctx *StepContext) (*StepOutcome, error) {
-		order = append(order, types.StepCI)
-		ciCalls++
-		switch {
-		case ciCalls == 1:
-			return &StepOutcome{
-				NeedsApproval: true,
-				AutoFixable:   true,
-				Findings:      `{"findings":[{"severity":"error","description":"CI check failing: test","action":"auto-fix","category":"ci-check","check":"test"}],"summary":"1 CI check failing"}`,
-			}, nil
-		case ciCalls == 2:
-			if !sctx.Fixing || sctx.PreviousFindings == "" {
-				t.Errorf("fix round: Fixing=%v PreviousFindings=%q, want the auto-fix findings handed over", sctx.Fixing, sctx.PreviousFindings)
-			}
-			return &StepOutcome{RestartFrom: types.StepReview}, nil
-		default:
-			if sctx.Fixing {
-				t.Error("post-restart observation must not run as a fix round")
-			}
-			return &StepOutcome{}, nil
-		}
-	}}
-	cycle := []types.StepName{types.StepReview, types.StepTest, types.StepDocument, types.StepLint, types.StepPush, types.StepPR}
-	steps := make([]Step, 0, len(cycle)+1)
-	for _, name := range cycle {
-		steps = append(steps, pass(name))
-	}
-	steps = append(steps, ci)
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{CI: 1}}, nil, steps, nil)
-
-	if err := exec.Execute(context.Background(), run, repo, workDir); err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-	if ciCalls != 3 {
-		t.Fatalf("CI executions = %d, want 3 (observation, fix round, post-restart observation)", ciCalls)
-	}
-	want := append(append([]types.StepName{}, cycle...), types.StepCI, types.StepCI)
-	want = append(want, cycle...)
-	want = append(want, types.StepCI)
-	if !slices.Equal(order, want) {
-		t.Fatalf("execution order = %v, want %v", order, want)
-	}
-	results, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatalf("GetStepsByRun() error = %v", err)
-	}
-	for _, result := range results {
-		rounds, err := database.GetRoundsByStep(result.ID)
-		if err != nil {
-			t.Fatalf("GetRoundsByStep(%s) error = %v", result.StepName, err)
-		}
-		if result.StepName == types.StepCI {
-			// The observation, the fix round that restarted validation, and
-			// the post-restart observation: the auto-fix trigger comes from
-			// the executor driving the round, not from a CI special case.
-			if len(rounds) != 3 || rounds[0].Round != 1 || rounds[1].Round != 2 || rounds[2].Round != 3 {
-				t.Errorf("CI rounds = %v, want [1 2 3]", roundNumbers(rounds))
-				continue
-			}
-			if rounds[0].Trigger != "initial" || rounds[1].Trigger != "auto_fix" || rounds[2].Trigger != "initial" {
-				t.Errorf("CI round triggers = [%s %s %s], want [initial auto_fix initial]", rounds[0].Trigger, rounds[1].Trigger, rounds[2].Trigger)
-			}
-			if rounds[0].SelectionSource == nil || *rounds[0].SelectionSource != db.RoundSelectionSourceAutoFix {
-				t.Errorf("observation round selection source = %v, want auto_fix so the attempt survives the restart", rounds[0].SelectionSource)
-			}
-			// The spent attempt is what a restarted or recovered executor
-			// restores: ResetStepsFrom leaves the round history alone.
-			state, err := exec.durableExecutionState(result.ID)
-			if err != nil {
-				t.Fatalf("durableExecutionState() error = %v", err)
-			}
-			if state.autoFixAttempts != 1 {
-				t.Errorf("durable auto-fix attempts after the restart = %d, want 1", state.autoFixAttempts)
-			}
-			continue
-		}
-		if len(rounds) != 2 {
-			t.Errorf("%s rounds = %v, want [1 2]", result.StepName, roundNumbers(rounds))
-			continue
-		}
-		if rounds[0].Round != 1 || rounds[1].Round != 2 {
-			t.Errorf("%s rounds = %v, want [1 2]", result.StepName, roundNumbers(rounds))
-		}
-	}
-}
-
-func TestExecutor_RevalidationClearsReviewCarry(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	reviewCalls := 0
-	review := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
-		reviewCalls++
-		if reviewCalls == 1 {
-			return &StepOutcome{
-				NeedsApproval: true,
-				Findings:      `{"findings":[{"id":"review-1","severity":"warning","description":"review needed","action":"ask-user"}],"summary":"review needed"}`,
-			}, nil
-		}
-		return &StepOutcome{}, nil
-	}}
-	ciCalls := 0
-	ci := &adaptiveCallStep{name: types.StepCI, fn: func(*StepContext) (*StepOutcome, error) {
-		ciCalls++
-		if ciCalls == 1 {
-			return &StepOutcome{RestartFrom: types.StepReview}, nil
-		}
-		return &StepOutcome{}, nil
-	}}
-
-	exec := NewExecutor(database, p, nil, nil, []Step{review, ci}, nil)
-	done, _ := startExecutor(t, exec, run, repo, workDir)
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("approve initial review: %v", err)
-	}
-	waitExecutorDone(t, done)
-
-	if reviewCalls != 2 || ciCalls != 2 {
-		t.Fatalf("calls = review %d, ci %d; want two each", reviewCalls, ciCalls)
-	}
-	completed, err := database.GetRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if completed.Status != types.RunCompleted {
-		t.Fatalf("run status = %s, want %s", completed.Status, types.RunCompleted)
-	}
-}
-
-func TestExecutor_RevalidationGateRemainsRecoverable(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	reviewCalls := 0
-	review := &adaptiveCallStep{name: types.StepReview, fn: func(*StepContext) (*StepOutcome, error) {
-		reviewCalls++
-		if reviewCalls == 2 {
-			return &StepOutcome{
-				NeedsApproval: true,
-				Findings:      `{"findings":[{"id":"review-1","severity":"warning","description":"review needed","action":"ask-user"}],"summary":"review needed"}`,
-			}, nil
-		}
-		return &StepOutcome{}, nil
-	}}
-	ciCalls := 0
-	ci := &adaptiveCallStep{name: types.StepCI, fn: func(*StepContext) (*StepOutcome, error) {
-		ciCalls++
-		if ciCalls == 1 {
-			return &StepOutcome{RestartFrom: types.StepReview}, nil
-		}
-		return &StepOutcome{}, nil
-	}}
-	steps := []Step{review, newPassStep(types.StepTest), newPassStep(types.StepPush), ci}
-	exec := NewExecutor(database, p, nil, nil, steps, nil)
-	exec.SetSkippedSteps([]types.StepName{types.StepPush})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- exec.Execute(ctx, run, repo, workDir) }()
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-
-	parkedRun, err := database.GetRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateRecoveredRun(database, parkedRun, steps); err != nil {
-		t.Errorf("ValidateRecoveredRun() error = %v", err)
-	}
-	results, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if results[2].Status != types.StepStatusSkipped {
-		t.Fatalf("push status = %s, want %s", results[2].Status, types.StepStatusSkipped)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("executor did not stop after cancellation")
-	}
-}
-
-func TestExecutor_RecoveredRevalidationPreservesSkippedStep(t *testing.T) {
+func TestExecutor_RecoveredRemainderPreservesSkippedStep(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	review := newPassStep(types.StepReview)
 	push := newPassStep(types.StepPush)
@@ -309,7 +108,7 @@ func TestExecutor_RecoveredRevalidationPreservesSkippedStep(t *testing.T) {
 	exec := NewExecutor(database, p, nil, nil, steps, nil)
 	exec.initializeRunScopes(run.ID)
 
-	if err := exec.executeRecoveredRemainder(context.Background(), run, repo, t.TempDir(), t.TempDir(), 0, true); err != nil {
+	if err := exec.executeRecoveredRemainder(context.Background(), run, repo, t.TempDir(), t.TempDir(), 0); err != nil {
 		t.Fatalf("executeRecoveredRemainder() error = %v", err)
 	}
 	if got := review.callCount(); got != 1 {
@@ -431,9 +230,9 @@ func TestExecutor_StepError_FailsRun(t *testing.T) {
 	workDir := t.TempDir()
 
 	steps := []Step{
-		newPassStep(types.StepReview),
+		newPassStep(types.StepLint),
 		newFailStep(types.StepTest, fmt.Errorf("tests crashed")),
-		newPassStep(types.StepLint), // should not run
+		newPassStep(types.StepReview), // should not run
 	}
 
 	exec := NewExecutor(database, p, nil, nil, steps, nil)
@@ -455,7 +254,7 @@ func TestExecutor_StepError_FailsRun(t *testing.T) {
 		t.Errorf("step test: expected %q, got %q", types.StepStatusFailed, dbSteps[1].Status)
 	}
 	if dbSteps[2].Status != types.StepStatusPending {
-		t.Errorf("step lint: expected %q, got %q", types.StepStatusPending, dbSteps[2].Status)
+		t.Errorf("step review: expected %q, got %q", types.StepStatusPending, dbSteps[2].Status)
 	}
 }
 

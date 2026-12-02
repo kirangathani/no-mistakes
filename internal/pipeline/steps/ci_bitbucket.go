@@ -19,18 +19,3 @@ func resolveBitbucketRepoRef(upstreamURL string, prURL *string) (bitbucket.RepoR
 	}
 	return bitbucket.RepoRef{}, fmt.Errorf("resolve Bitbucket repository from upstream %q", safeurl.Redact(upstreamURL))
 }
-
-// trimLogOutput truncates log output to the last maxBytes bytes, respecting
-// UTF-8 boundaries at the truncation point.
-func trimLogOutput(logOutput string, maxBytes int) string {
-	if len(logOutput) <= maxBytes {
-		return logOutput
-	}
-	logOutput = logOutput[len(logOutput)-maxBytes:]
-	for i := 0; i < len(logOutput) && i < 4; i++ {
-		if logOutput[i]&0xC0 != 0x80 {
-			return logOutput[i:]
-		}
-	}
-	return logOutput
-}

@@ -10,7 +10,6 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/cimonitor"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/safeurl"
 	"github.com/kunchenguid/no-mistakes/internal/scm"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -32,29 +31,16 @@ const (
 )
 
 // CIStep monitors an open PR until it is merged, closed, or its configured idle
-// timeout elapses, and repairs CI failures through the executor's shared
-// findings machinery.
-//
-// Execute has the same shape as the review step's: when the executor
-// re-executes it as a fix round (sctx.Fixing), it first repairs the findings
-// selected for that round (sctx.PreviousFindings), then it monitors. Each
-// settled observation - every check finished, every authorized transient
-// rerun spent, at least one issue present - returns one finding per issue
-// carrying its action (ciObservationFindings), and the executor decides what
-// happens next: auto-fix findings enter the auto_fix.ci loop as fix rounds,
-// ask-user findings park for a decision. The step never counts or limits fix
-// rounds itself; the executor does, durably, from the round history.
+// timeout elapses. It repairs nothing: each settled observation - every check
+// finished, every authorized transient rerun spent, at least one issue present
+// - returns one finding per issue (ciObservationFindings) and parks, and the
+// coding agent fixes, commits, and re-attaches, which starts a new run.
 //
 // Empty check lists are never treated as green unless the resolved config
 // carries the trusted default-branch `no_ci: true` declaration (config.Config.NoCI).
 // A feature branch cannot self-declare that value. When checks exist, their
 // actual states are always processed normally - even on a declared no-CI repo.
 type CIStep struct {
-	lastFixedChecks      string                    // encoded targets of the last published repair, so a poll that still shows them is not re-escalated
-	lastFixedCompletedAt map[string]checkFreshness // terminally failed check freshness at the observation the last repair targeted
-	observedCompletedAt  map[string]checkFreshness // terminally failed check freshness at the observation whose findings a fix round may repair
-	pendingFixSummary    string                    // one-line summary of the repair this execution published, attached to the outcome it ends with
-	pendingRepairPublish bool
 	transientReruns      checkRerunBudget // per-check rerun budget spent on provider-reported transient failures
 	pollIntervalOverride time.Duration    // if set, overrides computed poll interval (for testing)
 	waitForNextPoll      func(context.Context, time.Duration) error
@@ -244,50 +230,7 @@ func verifyMergedProof(ctx context.Context, host scm.Host, pr *scm.PR, expectedH
 	return nil
 }
 
-func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutcome, err error) {
-	refusalFindings := ""
-	if sctx.StepResultID != "" {
-		stepResult, err := sctx.DB.GetStepResult(sctx.StepResultID)
-		if err != nil {
-			return nil, fmt.Errorf("restore CI protected-path refusal: %w", err)
-		}
-		if stepResult != nil && stepResult.FindingsJSON != nil {
-			refusalFindings = *stepResult.FindingsJSON
-		}
-	}
-	retryRefusal := sctx.Fixing && pipeline.HasProtectedPathRefusal(refusalFindings)
-	// A fix round repairs the findings the executor selected for it, unless
-	// this re-entry is the retry of a retained repair a protected-path refusal
-	// interrupted: that repair is finished first and nothing new is requested.
-	repairRequested := sctx.Fixing && !retryRefusal
-	defer func() {
-		if outcome != nil {
-			if s.pendingFixSummary != "" {
-				outcome.FixSummary = s.pendingFixSummary
-			}
-			outcome.RepairPublished = s.pendingRepairPublish
-		}
-		s.pendingFixSummary = ""
-		s.pendingRepairPublish = false
-	}()
-	defer func() {
-		if !retryRefusal {
-			return
-		}
-		if refusal := pipeline.ProtectedPathOutcome(err); refusal != nil {
-			outcome, err = refusal, nil
-			return
-		}
-		findings, _ := types.ParseFindingsJSON(refusalFindings)
-		findings.Summary = "Retained CI repair could not finish; resolve the failure and retry with fix"
-		if err != nil {
-			findings.Summary += ": " + safeurl.RedactText(err.Error())
-		} else if outcome != nil && outcome.SkipReason != "" {
-			findings.Summary += ": " + safeurl.RedactText(outcome.SkipReason)
-		}
-		encoded, _ := types.MarshalFindingsJSON(findings)
-		outcome, err = &pipeline.StepOutcome{NeedsApproval: true, Findings: encoded}, nil
-	}()
+func (s *CIStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
 	}
@@ -333,19 +276,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 		return nil, fmt.Errorf("extract PR number: %w", err)
 	}
 	pr := &scm.PR{Number: prNumber, URL: prURL}
-	if retryRefusal {
-		if err := setCIMonitorReadiness(sctx, false, false); err != nil {
-			return nil, err
-		}
-		repair, err := s.retryProtectedPathRepair(sctx)
-		if err != nil {
-			return nil, err
-		}
-		retryRefusal = false
-		if repair.Revalidate {
-			return &pipeline.StepOutcome{RestartFrom: types.StepReview}, nil
-		}
-	}
 	baseBranch := effectivePRBaseBranch(sctx)
 	// A resumed run may have a different trusted configuration than the run
 	// that created this PR. Re-read the forge record without a base filter so
@@ -357,15 +287,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 	}
 	if strings.TrimSpace(pr.BaseBranch) != "" {
 		baseBranch = strings.TrimSpace(pr.BaseBranch)
-	}
-	if repairRequested {
-		repairOutcome, err := s.repairFromFindings(sctx, host, pr)
-		if err != nil {
-			return nil, err
-		}
-		if repairOutcome != nil {
-			return repairOutcome, nil
-		}
 	}
 
 	// CITimeout semantics: <0 (or "unlimited" in config) means never
@@ -382,11 +303,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 	} else {
 		sctx.Log(fmt.Sprintf("monitoring CI for PR #%s (timeout: %s)...", prNumber, timeout))
 	}
-	// State the repair policy once, at entry, rather than at every poll: which
-	// of the two very differently priced paths a repair will take is the single
-	// most useful thing to know when reading a CI step log after the fact, and
-	// it cannot be inferred from the repair line alone until a repair happens.
-	sctx.Log(fmt.Sprintf("CI repair policy: %s (ci.revalidate_repairs: %t)", ciRepairPolicyDescription(sctx), ciRevalidatesRepairs(sctx)))
 	now := s.now
 	if now == nil {
 		now = time.Now
@@ -418,7 +334,7 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 		} else {
 			outcome = ciMonitoringTimeoutOutcome()
 		}
-		return ciTerminalRepairOutcome(outcome, Findings{}, sctx.DeferredFindings), nil
+		return outcome, nil
 	}
 	waitForPoll := func() error {
 		interval := s.pollIntervalOverride
@@ -544,7 +460,7 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 			// already for merged/closed, so reaching here means the PR is open.
 			if consecutiveCheckErrs >= consecutiveCheckErrorLimit {
 				sctx.Log(fmt.Sprintf("CI checks could not be read %d consecutive times, parking for a decision", consecutiveCheckErrs))
-				return ciTerminalRepairOutcome(ciCheckReadFailureOutcome(err), Findings{}, sctx.DeferredFindings), nil
+				return ciCheckReadFailureOutcome(err), nil
 			}
 		} else {
 			consecutiveCheckErrs = 0
@@ -575,16 +491,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 			// provider already replaced.
 			if _, err := s.retireResolvedReruns(sctx, checks); err != nil {
 				sctx.Log(fmt.Sprintf("warning: could not persist the retired rerun state: %v", err))
-			}
-
-			// If a terminally failed check completed after our last fix push,
-			// CI has already re-run since we pushed (possibly too fast to
-			// observe as pending between polls). Treat this as a new iteration
-			// so the retry path can fire rather than looping on "fix already
-			// attempted" until timeout.
-			if terminalFailureCompletedAfter(checks, s.lastFixedCompletedAt) {
-				s.lastFixedChecks = ""
-				s.lastFixedCompletedAt = nil
 			}
 
 			// Before any failure reaches the fix agent, re-run the checks the
@@ -662,51 +568,29 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 				// their own. A cancelled check whose rerun budget is exhausted must
 				// reach the approval gate instead of waiting forever.
 				lastMonitorLog = ""
-				if pendingCheckMatchesLastFixed(checks, s.lastFixedChecks) {
-					s.lastFixedChecks = ""
-					s.lastFixedCompletedAt = nil
-				}
 				sctx.Log("issues detected but checks still pending, waiting for all checks to complete...")
 			} else if hasIssues {
 				lastMonitorLog = ""
-				if s.lastRepairStillUnverified(checks, mergeConflict) {
-					// The provider has not re-run the checks the last
-					// published repair targeted: the failures on screen are
-					// the ones that repair was for, not a verdict on it.
-					// Escalating them again would spend a fix round on stale
-					// evidence, so the monitor keeps waiting for the re-run.
-					sctx.Log("fix already attempted for these issues, waiting for CI re-run...")
-				} else {
-					// Every check has finished and every authorized rerun is
-					// spent: this poll is a settled observation. Each issue
-					// becomes one finding carrying its action, and the
-					// executor's shared findings machinery decides what
-					// happens next - auto-fix findings enter the auto_fix.ci
-					// loop as fix rounds, ask-user findings park for a
-					// decision, and a poll with only ask-user findings (a
-					// transient check no rerun will replace, a review bot's
-					// comments) never starts a round.
-					s.lastFixedChecks = ""
-					s.lastFixedCompletedAt = nil
-					sctx.DeferredFindings = ""
-					s.observedCompletedAt = terminalFailureCompletionTimes(checks)
-					findings := ciObservationFindings(ciIssues{
-						checks:              checks,
-						failing:             failing,
-						unresolvedCancelled: unresolvedCancelled,
-						mergeConflict:       mergeConflict,
-						reruns:              s.transientReruns.used,
-						botComments:         reviewBotComments(sctx, host, pr, checks),
-					})
-					if hasAwaitingApprovalChecks(checks) {
-						sctx.Log(ciChecksAwaitingApprovalMsg)
-					}
-					sctx.Log(fmt.Sprintf("issues detected: %s", findings.Summary))
-					return ciObservationOutcome(findings), nil
+				// Every check has finished and every authorized rerun is spent:
+				// this poll is a settled observation. Each issue becomes one
+				// finding and the step parks for the coding agent, which fixes,
+				// commits, and re-attaches; a poll with only ask-user findings (a
+				// transient check no rerun will replace, a review bot's comments)
+				// parks the same way for a decision.
+				findings := ciObservationFindings(ciIssues{
+					checks:              checks,
+					failing:             failing,
+					unresolvedCancelled: unresolvedCancelled,
+					mergeConflict:       mergeConflict,
+					reruns:              s.transientReruns.used,
+					botComments:         reviewBotComments(sctx, host, pr, checks),
+				})
+				if hasAwaitingApprovalChecks(checks) {
+					sctx.Log(ciChecksAwaitingApprovalMsg)
 				}
+				sctx.Log(fmt.Sprintf("issues detected: %s", findings.Summary))
+				return ciObservationOutcome(findings), nil
 			} else {
-				s.lastFixedChecks = ""
-				s.lastFixedCompletedAt = nil
 				switch {
 				case !prStateKnown || !mergeabilityKnown:
 					clearCIMonitorReady(sctx)
@@ -727,7 +611,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 					// is common and must never look green. Elapsed time is not
 					// evidence; there is no grace-period promotion path.
 					if sctx.Config != nil && sctx.Config.NoCI {
-						sctx.DeferredFindings = ""
 						lastMonitorLog = logCIMonitorStatus(sctx, ciNoChecksPassedMsg, lastMonitorLog)
 					} else {
 						clearCIMonitorReady(sctx)
@@ -735,7 +618,6 @@ func (s *CIStep) Execute(sctx *pipeline.StepContext) (outcome *pipeline.StepOutc
 						sctx.Log("no CI checks reported yet, waiting for checks to register...")
 					}
 				case allChecksPassed(checks):
-					sctx.DeferredFindings = ""
 					lastMonitorLog = logCIMonitorStatus(sctx, ciChecksPassedMsg, lastMonitorLog)
 				default:
 					clearCIMonitorReady(sctx)

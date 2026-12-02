@@ -309,27 +309,25 @@ func TestReviewStep_WallClockTimeoutPreservesTheAgentReport(t *testing.T) {
 }
 
 // TestReviewStep_EachAgentInvocationGetsItsOwnBudget pins the
-// review_agent_timeout ownership contract across two complete auto-fix cycles.
-// Each successful fixer consumes 29 of its 30 fake minutes; both independent
-// rereviewers must still start with a fresh full 30-minute allowance.
+// review_agent_timeout ownership contract inside one review round: the review
+// turn consumes 29 of its 30 fake minutes and omits a file from its coverage
+// record, and the focused coverage pass that follows must still start with a
+// fresh full 30-minute allowance.
 func TestReviewStep_EachAgentInvocationGetsItsOwnBudget(t *testing.T) {
 	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	const (
 		timeout    = 30 * time.Minute
-		fixerWork  = 29 * time.Minute
-		reviewWork = time.Minute
+		reviewWork = 29 * time.Minute
 	)
 	fakeNow := time.Now().Add(24 * time.Hour)
 	type call struct {
-		fixTurn  bool
+		purpose  string
 		deadline time.Time
 		started  time.Time
 	}
 	var calls []call
 
-	findings := `{"findings":[{"file":"feature.txt","line":1,"severity":"warning","action":"auto-fix","description":"tidy"}],"risk_level":"low","risk_rationale":"tidy finding","risk_scope":"source-or-external"}`
 	ag := &mockAgent{
 		name: "budget-probe",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
@@ -337,131 +335,36 @@ func TestReviewStep_EachAgentInvocationGetsItsOwnBudget(t *testing.T) {
 			if !ok {
 				t.Errorf("agent call %d ran with no deadline", len(calls)+1)
 			}
-			isFix := strings.Contains(opts.Prompt, "Investigate previous review findings")
-			calls = append(calls, call{fixTurn: isFix, deadline: dl, started: fakeNow})
-			if isFix {
-				fakeNow = fakeNow.Add(fixerWork)
-				return &agent.Result{Output: json.RawMessage(`{"summary":"fixed it"}`)}, nil
-			}
+			calls = append(calls, call{purpose: opts.Purpose, deadline: dl, started: fakeNow})
 			fakeNow = fakeNow.Add(reviewWork)
-			// Initial review and the first rereview each request another fix;
-			// the second independent rereview certifies the result.
-			if len(calls) == 1 || len(calls) == 3 {
-				return &agent.Result{Output: json.RawMessage(findings)}, nil
+			if len(calls) == 1 {
+				// No coverage record: the step runs its focused pass.
+				return &agent.Result{Output: json.RawMessage(`{"findings":[],"reviewed_paths":[],"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}`)}, nil
 			}
-			// The final rereview must report reviewed_paths covering the
-			// finding's file to positively clear it under the append-only
-			// carry-forward contract (see resolveVerifiedFindingsJSON):
-			// without a coverage record, a clean round leaves a selected
-			// finding outstanding and the step never completes.
 			return &agent.Result{Output: json.RawMessage(`{"findings":[],"reviewed_paths":["feature.txt"],"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external"}`)}, nil
 		},
 	}
 
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Config.ReviewAgentTimeout = timeout
-	sctx.Config.AutoFix.Review = 2
 
-	step := &ReviewStep{now: func() time.Time { return fakeNow }}
-	exec := pipeline.NewExecutor(sctx.DB, paths.WithRoot(t.TempDir()), sctx.Config, ag, []pipeline.Step{step}, nil)
-	if err := exec.Execute(context.Background(), sctx.Run, sctx.Repo, dir); err != nil {
+	outcome, err := (&ReviewStep{now: func() time.Time { return fakeNow }}).Execute(sctx)
+	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-
-	// round 1: review; rounds 2 and 3: fixer + independent rereviewer.
-	if len(calls) != 5 {
-		t.Fatalf("agent calls = %d, want 5 (review, fix, rereview, fix, rereview); got %+v", len(calls), calls)
+	if outcome.NeedsApproval {
+		t.Fatalf("outcome = %+v, want the focused pass to complete coverage", outcome)
 	}
-	wantFix := []bool{false, true, false, true, false}
+	if len(calls) != 2 || calls[0].purpose != "review" || calls[1].purpose != "review-coverage" {
+		t.Fatalf("agent calls = %+v, want review then review-coverage", calls)
+	}
 	for i := range calls {
-		if calls[i].fixTurn != wantFix[i] {
-			t.Fatalf("turn order = %+v, want review, fix, rereview, fix, rereview", calls)
-		}
-		remaining := calls[i].deadline.Sub(calls[i].started)
-		if remaining != timeout {
+		if remaining := calls[i].deadline.Sub(calls[i].started); remaining != timeout {
 			t.Errorf("call %d started with %v, want exactly %v", i+1, remaining, timeout)
 		}
 	}
-	if extension := calls[2].deadline.Sub(calls[1].deadline); extension != fixerWork {
-		t.Errorf("long fixer extended rereviewer deadline by %v, want %v; fixer consumed rereviewer budget", extension, fixerWork)
-	}
-	if extension := calls[4].deadline.Sub(calls[3].deadline); extension != fixerWork {
-		t.Errorf("second long fixer extended rereviewer deadline by %v, want %v; fixer consumed rereviewer budget", extension, fixerWork)
-	}
-	for i := 1; i < len(calls); i++ {
-		if !calls[i].deadline.After(calls[i-1].deadline) {
-			t.Errorf("call %d deadline %v did not refresh after call %d deadline %v", i+1, calls[i].deadline, i, calls[i-1].deadline)
-		}
-	}
-}
-
-func TestReviewFix_PostAgentCommitUsesStepParentContext(t *testing.T) {
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	fakeNow := time.Now().Add(time.Hour)
-	var invocationDeadline time.Time
-	ag := &mockAgent{
-		name: "near-deadline-fixer",
-		runFn: func(ctx context.Context, _ agent.RunOpts) (*agent.Result, error) {
-			deadline, ok := ctx.Deadline()
-			if !ok {
-				t.Fatal("fixer context has no deadline")
-			}
-			invocationDeadline = deadline
-			if err := os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			fakeNow = deadline.Add(-time.Second)
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fix timeout ownership"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.Config.ReviewAgentTimeout = 30 * time.Minute
-	prepared := false
-	originalLog := sctx.Log
-	sctx.Log = func(message string) {
-		if message == "preparing fixer" {
-			prepared = true
-		}
-		originalLog(message)
-	}
-	step := &ReviewStep{now: func() time.Time {
-		if !prepared {
-			t.Fatal("fixer deadline started before synchronous preparation")
-		}
-		return fakeNow
-	}}
-
-	summary, err := step.executeReviewFixWithTimeout(sctx, types.StepReview, fixExecutionOptions{
-		LogMessage:      "preparing fixer",
-		ErrorPrefix:     "agent fix failed",
-		FallbackSummary: "fix review findings",
-		AfterAgentRun: func(*agent.Result) error {
-			if remaining := invocationDeadline.Sub(fakeNow); remaining != time.Second {
-				t.Fatalf("post-agent work began with %v of the invocation budget, want 1s", remaining)
-			}
-			if _, ok := sctx.Ctx.Deadline(); ok {
-				t.Fatal("post-agent work inherited the invocation deadline")
-			}
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("post-agent commit inherited invocation context: %v", err)
-	}
-	if summary != changesAppliedSummary {
-		t.Fatalf("summary = %q", summary)
-	}
-	if invocationDeadline.IsZero() {
-		t.Fatal("fixer did not receive an invocation deadline")
-	}
-	if err := sctx.Ctx.Err(); err != nil {
-		t.Fatalf("step parent context was cancelled: %v", err)
-	}
-	if got := strings.TrimSpace(gitCmd(t, dir, "show", "--format=%s", "--no-patch", "HEAD")); !strings.Contains(got, "fix timeout ownership") {
-		t.Fatalf("post-agent commit missing from HEAD: %q", got)
+	if extension := calls[1].deadline.Sub(calls[0].deadline); extension != reviewWork {
+		t.Errorf("long review turn extended the focused pass deadline by %v, want %v; the review turn consumed its budget", extension, reviewWork)
 	}
 }
 
@@ -504,7 +407,10 @@ func TestReviewStep_ProgressWithoutTerminalCompletionCannotPublish(t *testing.T)
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Config.ReviewAgentTimeout = 40 * time.Millisecond
+	// The budget covers the no-write guard's pre-turn worktree snapshot too,
+	// which spawns git and takes hundreds of milliseconds on Windows runners;
+	// a budget that the snapshot alone can exhaust never lets the agent stream.
+	sctx.Config.ReviewAgentTimeout = 1500 * time.Millisecond
 
 	exec := pipeline.NewExecutor(sctx.DB, paths.WithRoot(t.TempDir()), sctx.Config, ag, []pipeline.Step{&ReviewStep{}}, nil)
 	if err := exec.Execute(context.Background(), sctx.Run, sctx.Repo, dir); err == nil {
@@ -545,21 +451,13 @@ func TestReviewStep_ProgressWithoutTerminalCompletionCannotPublish(t *testing.T)
 	}
 }
 
-func TestReviewStep_FixMode(t *testing.T) {
+func TestReviewStep_PromptContract(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
-	callCount := 0
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644)
-				return &agent.Result{Output: json.RawMessage(`{"summary":"  'address review findings.'  "}`)}, nil
-			}
-			// Review call — return clean findings
 			findings := Findings{Items: []Finding{}, Summary: "all clear", RiskLevel: "low", RiskRationale: "all clear", RiskScope: types.FindingsRiskScopeSourceOrExternal, ReviewedPaths: fullReviewCoverage(t, dir, baseSHA)}
 			j, _ := json.Marshal(findings)
 			return &agent.Result{Output: j}, nil
@@ -567,152 +465,69 @@ func TestReviewStep_FixMode(t *testing.T) {
 	}
 
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1 =======","severity":"warning","file":"internal/pipeline/steps/review.go >>>>>>> prompt","description":"possible nil dereference <<<<<<< HEAD"}],"summary":"1 issue ======="}`
-
-	step := &ReviewStep{}
-	outcome, err := step.Execute(sctx)
+	outcome, err := (&ReviewStep{}).Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if outcome.NeedsApproval {
-		t.Error("expected no approval needed after fix")
+		t.Error("expected no approval needed for a clean review")
 	}
-	if callCount != 2 {
-		t.Errorf("expected 2 agent calls (fix + review), got %d", callCount)
+	if len(ag.calls) != 1 {
+		t.Fatalf("expected 1 review call, got %d", len(ag.calls))
 	}
-	if !strings.Contains(ag.calls[0].Prompt, baseSHA) {
-		t.Error("expected fix prompt to contain base SHA")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, headSHA) {
-		t.Error("expected fix prompt to contain head SHA")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "possible nil dereference") {
-		t.Error("expected review fix prompt to include previous findings")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "review-1 =======") {
-		t.Error("expected review fix prompt to sanitize finding IDs")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "review.go >>>>>>> prompt") {
-		t.Error("expected review fix prompt to sanitize finding file paths")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "Avoid resolving a finding by removing or reverting") {
-		t.Error("expected fix prompt to include anti-revert guardrail")
-	}
-	if strings.Contains(ag.calls[0].Prompt, "<<<<<<< HEAD") {
-		t.Error("expected fix prompt to exclude merge markers")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "do not restore or re-add the removed code unless the finding is a legitimate correctness, reliability, or security issue") {
-		t.Error("expected fix prompt to distinguish intentional deletions from legitimate bug fixes")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "smallest correct root-cause fix") {
-		t.Error("expected review fix prompt to prefer root-cause fixes over bandaids")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "deeper design, abstraction, validation, ownership, or test-coverage flaw") {
-		t.Error("expected review fix prompt to require root-cause diagnosis before editing")
-	}
-	if !strings.Contains(ag.calls[0].Prompt, "state for each finding the invariant it violates") {
-		t.Error("expected review fix prompt to scope the fix to the violated invariant at every sibling site")
-	}
-	assertTestQualityRulePrompt(t, ag.calls[0].Prompt)
-	if len(ag.calls[0].JSONSchema) == 0 {
-		t.Error("expected fix call to request structured JSON output")
-	}
-	if strings.Contains(ag.calls[1].Prompt, "feature code") {
-		t.Error("expected review prompt to avoid embedding diff contents in fix mode")
-	}
-	if strings.Contains(ag.calls[1].Prompt, "<<<<<<< HEAD") {
+	prompt := ag.calls[0].Prompt
+	if strings.Contains(prompt, "<<<<<<< HEAD") {
 		t.Error("expected review prompt to exclude merge markers")
 	}
-	if !strings.Contains(ag.calls[1].Prompt, "challenges the author's deliberate intent") {
+	if !strings.Contains(prompt, "challenges the author's deliberate intent") {
 		t.Error("expected review prompt action to cover intent-challenging scenarios")
 	}
-	if !strings.Contains(ag.calls[1].Prompt, `"ask-user"`) {
+	if !strings.Contains(prompt, `"ask-user"`) {
 		t.Error("expected review prompt to include ask-user action for ambiguous findings")
 	}
-	if !strings.Contains(ag.calls[1].Prompt, "inspect surrounding code, call sites, shared helpers, tests, and invariants") {
+	if !strings.Contains(prompt, "inspect surrounding code, call sites, shared helpers, tests, and invariants") {
 		t.Error("expected review prompt to allow surrounding-code inspection for root cause")
 	}
-	assertTestQualityRulePrompt(t, ag.calls[1].Prompt)
-	assertTestQualityReviewerAction(t, ag.calls[1].Prompt)
-	if status := gitStatusPorcelain(t, dir); status != "" {
-		t.Fatalf("expected clean worktree after fix commit, got %q", status)
-	}
-	if got := lastCommitMessage(t, dir); got != "no-mistakes(review): address review findings" {
-		t.Fatalf("last commit message = %q", got)
-	}
-	if branchSHA := gitCmd(t, dir, "rev-parse", "refs/heads/feature"); branchSHA != sctx.Run.HeadSHA {
-		t.Fatalf("branch SHA = %s, want %s", branchSHA, sctx.Run.HeadSHA)
-	}
-	if outcome.ReviewApprovedHeadSHA != sctx.Run.HeadSHA {
-		t.Fatalf("rereview captured approved head %s, want %s", outcome.ReviewApprovedHeadSHA, sctx.Run.HeadSHA)
+	assertTestQualityRulePrompt(t, prompt)
+	assertTestQualityReviewerAction(t, prompt)
+	if outcome.ReviewApprovedHeadSHA != headSHA {
+		t.Fatalf("review captured approved head %s, want %s", outcome.ReviewApprovedHeadSHA, headSHA)
 	}
 }
 
-// A deterministic fake finding exercises the ordinary review gate, repair,
-// and rereview flow without claiming that the fake agent can judge tests.
-func TestReviewStep_SourceContentFindingFollowsNormalFixFlow(t *testing.T) {
+// A deterministic fake finding exercises the ordinary review gate without
+// claiming that the fake agent can judge tests: a source-content-only test is
+// a finding that parks for the author like any other.
+func TestReviewStep_SourceContentFindingParksAtTheGate(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
-	calls := 0
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			calls++
-			switch calls {
-			case 1:
-				assertTestQualityRulePrompt(t, opts.Prompt)
-				assertTestQualityReviewerAction(t, opts.Prompt)
-				output, _ := json.Marshal(Findings{Items: []Finding{{
-					ID:          "source-content-only-test",
-					Severity:    "warning",
-					Action:      types.ActionAutoFix,
-					File:        "app_test.go",
-					Description: "new test only greps implementation source for a required token",
-				}}, RiskLevel: "low", RiskRationale: "source finding", RiskScope: types.FindingsRiskScopeSourceOrExternal})
-				return &agent.Result{Output: output}, nil
-			case 2:
-				assertTestQualityRulePrompt(t, opts.Prompt)
-				if err := os.WriteFile(filepath.Join(dir, "semantic_test.go"), []byte("package app\n"), 0o644); err != nil {
-					return nil, err
-				}
-				return &agent.Result{Output: json.RawMessage(`{"summary":"replace source test"}`)}, nil
-			case 3:
-				assertTestQualityRulePrompt(t, opts.Prompt)
-				assertTestQualityReviewerAction(t, opts.Prompt)
-				rereview := cleanReviewFindings()
-				rereview.ReviewedPaths = fullReviewCoverage(t, dir, baseSHA)
-				output, _ := json.Marshal(rereview)
-				return &agent.Result{Output: output}, nil
-			default:
-				return nil, fmt.Errorf("unexpected agent call %d", calls)
-			}
+			assertTestQualityRulePrompt(t, opts.Prompt)
+			assertTestQualityReviewerAction(t, opts.Prompt)
+			output, _ := json.Marshal(Findings{Items: []Finding{{
+				ID:          "source-content-only-test",
+				Severity:    "warning",
+				Action:      types.ActionAutoFix,
+				File:        "app_test.go",
+				Description: "new test only greps implementation source for a required token",
+			}}, RiskLevel: "low", RiskRationale: "source finding", RiskScope: types.FindingsRiskScopeSourceOrExternal})
+			return &agent.Result{Output: output}, nil
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	step := &ReviewStep{}
 
-	initial, err := step.Execute(sctx)
+	initial, err := (&ReviewStep{}).Execute(sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !initial.NeedsApproval || !initial.AutoFixable {
-		t.Fatalf("initial source-content finding should use the normal repair gate, got %+v", initial)
+	if !initial.NeedsApproval || !strings.Contains(initial.Findings, "source-content-only-test") {
+		t.Fatalf("source-content finding should park at the ordinary review gate, got %+v", initial)
 	}
-
-	sctx.Fixing = true
-	sctx.PreviousFindings = initial.Findings
-	fixed, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fixed.NeedsApproval {
-		t.Fatalf("clean rereview after repair should not remain gated, got %+v", fixed)
-	}
-	if calls != 3 {
-		t.Fatalf("agent calls = %d, want review, fix, rereview", calls)
+	if len(ag.calls) != 1 {
+		t.Fatalf("agent calls = %d, want the one review turn", len(ag.calls))
 	}
 }
 
@@ -741,66 +556,6 @@ func TestReviewStep_ConcurrentHeadResetCannotGainApproval(t *testing.T) {
 	}
 	if outcome.ReviewApprovedHeadSHA != reviewedHead {
 		t.Fatalf("approved head = %s, want review target %s", outcome.ReviewApprovedHeadSHA, reviewedHead)
-	}
-}
-
-// The review fixer must apply every fix first, then run one focused
-// verification of the changed area, and must NOT re-run the whole repository
-// test/lint suite in the fix round. A forensic audit measured the old
-// open-ended "verify the issues are resolved" instruction driving the fixer to
-// re-run the full test+lint suite ~5x per round (~784s of a 2419s review step);
-// the dedicated Test and Lint steps that run after review are the authoritative
-// gates, though their coverage may be focused when commands are unconfigured.
-// This pins the exact contract wording so a revert is caught.
-func TestReviewStep_FixMode_FocusedVerificationContract(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	callCount := 0
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644)
-				return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-			}
-			// Review call — full coverage of both changed files (the fixer
-			// added review-fix.txt), so the rereview completes in one turn.
-			findings := Findings{Items: []Finding{}, Summary: "all clear", RiskLevel: "low", RiskRationale: "all clear", RiskScope: types.FindingsRiskScopeSourceOrExternal, ReviewedPaths: fullReviewCoverage(t, dir, baseSHA)}
-			j, _ := json.Marshal(findings)
-			return &agent.Result{Output: j}, nil
-		},
-	}
-
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"possible nil deref"}],"summary":"1 issue"}`
-
-	step := &ReviewStep{}
-	if _, err := step.Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) == 0 {
-		t.Fatal("expected the fixer to be invoked")
-	}
-	fixPrompt := ag.calls[0].Prompt
-
-	for _, want := range []string{
-		"Apply all the fixes you intend to make first; do not run any verification in between individual fixes.",
-		"After all fixes are applied, run one focused verification limited to the changed area (the specific package, file, or test you touched) at the end of the fix round to confirm the fixes hold.",
-		"Do NOT run the complete repository test suite or lint suite during this fix round. The pipeline has dedicated test and lint steps after review that are the authoritative test and lint gates; their coverage may itself be focused on the changed area when the repository has no configured test or lint commands.",
-	} {
-		if !strings.Contains(fixPrompt, want) {
-			t.Errorf("expected fixer prompt to contain %q, got:\n%s", want, fixPrompt)
-		}
-	}
-
-	// The open-ended instruction that invited repeated full-suite verification
-	// must be gone.
-	if strings.Contains(fixPrompt, "Verify that the issues are resolved before finishing") {
-		t.Errorf("fixer prompt still carries the open-ended full-suite verification instruction:\n%s", fixPrompt)
 	}
 }
 
@@ -1051,97 +806,12 @@ func TestReviewStep_AuthorizationPrivacyTracingContract(t *testing.T) {
 	}
 }
 
-// The rereview that certifies a fix round examines code the pipeline itself
-// authored, moments earlier, to the previous review turn's prescription. The
-// prompt must reframe that code as unreviewed new work under the same
-// adversarial standard as the author's changes - prior findings and fix
-// summaries are claims, and a same-round test is part of the claim, not
-// independent proof. This pins the contract wording; the initial review must
-// stay unchanged. Class regression for a pipeline-authored defect (code plus
-// blessing test written by one fix round) certified with zero findings.
-func TestReviewStep_RereviewTreatsFixRoundsAsPipelineAuthoredCode(t *testing.T) {
-	t.Parallel()
-	provenanceContract := []string{
-		"Fix-round provenance:",
-		"was authored by the pipeline's own fixer agent, not by the change author",
-		"same adversarial standard as the author's original changes",
-		"unreviewed new code, not a settled resolution of the findings that prompted it",
-		"Prior findings and fix summaries are claims, not evidence",
-		"not merely whether it implements what was prescribed",
-		"part of that round's claim, not independent proof",
-		"whether it could still pass with the code wrong",
-	}
-
-	t.Run("rereview_carries_the_provenance_contract", func(t *testing.T) {
-		t.Parallel()
-		dir, baseSHA, headSHA := setupGitRepo(t)
-		gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-		callCount := 0
-		ag := &mockAgent{
-			name: "test",
-			runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				callCount++
-				if callCount == 1 {
-					os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644)
-					return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-				}
-				// The fixer added review-fix.txt, so the rereview's coverage
-				// record spans both changed files and completes in one turn.
-				findings := cleanReviewFindings()
-				findings.ReviewedPaths = []string{"feature.txt", "review-fix.txt"}
-				j, _ := json.Marshal(findings)
-				return &agent.Result{Output: j}, nil
-			},
-		}
-
-		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-		sctx.Fixing = true
-		sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"possible nil deref"}],"summary":"1 issue"}`
-
-		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-			t.Fatal(err)
-		}
-		if len(ag.calls) != 2 {
-			t.Fatalf("expected fix + rereview calls, got %d", len(ag.calls))
-		}
-		rereviewPrompt := ag.calls[1].Prompt
-		for _, want := range provenanceContract {
-			if !strings.Contains(rereviewPrompt, want) {
-				t.Errorf("rereview prompt missing provenance contract %q:\n%s", want, rereviewPrompt)
-			}
-		}
-		if strings.Contains(ag.calls[0].Prompt, "Fix-round provenance:") {
-			t.Error("fixer prompt must not carry the reviewer's provenance contract")
-		}
-	})
-
-	t.Run("initial_review_stays_unchanged", func(t *testing.T) {
-		t.Parallel()
-		dir, baseSHA, headSHA := setupGitRepo(t)
-
-		findingsJSON, _ := json.Marshal(cleanReviewFindings())
-		ag := &mockAgent{
-			name: "test",
-			runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				return &agent.Result{Output: findingsJSON}, nil
-			},
-		}
-
-		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-			t.Fatal(err)
-		}
-		if len(ag.calls) != 1 {
-			t.Fatalf("expected 1 review call, got %d", len(ag.calls))
-		}
-		if strings.Contains(ag.calls[0].Prompt, "Fix-round provenance:") {
-			t.Errorf("initial review prompt must not carry the fix-round provenance contract:\n%s", ag.calls[0].Prompt)
-		}
-	})
-}
-
-func TestFixRoundProvenanceClause_EmitsForUncertifiedRangeWhenNotFixing(t *testing.T) {
+// A legacy uncertified range (an older daemon's fix-round commits whose
+// rereview never completed) reframes those commits as unreviewed
+// pipeline-authored code under the same adversarial standard as the author's
+// changes: prior findings and fix summaries are claims, and a same-round test
+// is part of the claim, not independent proof.
+func TestFixRoundProvenanceClause_EmitsForUncertifiedRange(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -1173,8 +843,12 @@ func TestFixRoundProvenanceClause_EmitsForUncertifiedRangeWhenNotFixing(t *testi
 	for _, want := range []string{
 		"Fix-round provenance:",
 		"Commits after from-sha through to-sha on this branch were authored by a previous run's fixer and were never certified",
-		"same adversarial standard",
+		"same adversarial standard as the author's original changes",
+		"unreviewed new code, not a settled resolution of the findings that prompted it",
 		"Prior findings and fix summaries are claims, not evidence",
+		"not merely whether it implements what was prescribed",
+		"part of that round's claim, not independent proof",
+		"whether it could still pass with the code wrong",
 		"Previous run (uncertified fixer commits)",
 		"reachable bug",
 	} {
@@ -1182,36 +856,27 @@ func TestFixRoundProvenanceClause_EmitsForUncertifiedRangeWhenNotFixing(t *testi
 			t.Errorf("initial review missing uncertified provenance %q:\n%s", want, prompt)
 		}
 	}
-	if strings.Contains(prompt, "This is a re-review after this run's automated fix round(s)") {
-		t.Errorf("uncertified initial review must not use the current-run fixer framing:\n%s", prompt)
-	}
 }
 
-func TestUncertifiedRange_PersistsThenFeedsNextInitialReview(t *testing.T) {
+// Nothing writes an uncertified range any more, but a row an older daemon's
+// fix round left behind must still reach the next initial review on the
+// branch.
+func TestUncertifiedRange_LegacyRowFeedsNextInitialReview(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
-	fixAgent := &mockAgent{name: "test"}
-	fixCtx := newTestContextWithDBRecords(t, fixAgent, dir, baseSHA, headSHA, config.Commands{})
-	fixCtx.ReviewStartingHeadSHA = headSHA
 	if err := os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitAgentFixes(fixCtx, types.StepReview, "apply fix", "fallback"); err != nil {
-		t.Fatal(err)
-	}
-	persisted, err := fixCtx.DB.GetUncertifiedPipelineRange(fixCtx.Repo.ID, fixCtx.Run.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted == nil || persisted.FromSHA != headSHA || persisted.ToSHA != fixCtx.Run.HeadSHA {
-		t.Fatalf("fixer commit did not persist range: %#v", persisted)
-	}
+	gitCmd(t, dir, "add", "review-fix.txt")
+	gitCmd(t, dir, "commit", "-m", "legacy fixer commit")
+	fixerHead := gitCmd(t, dir, "rev-parse", "HEAD")
 
 	findings := cleanReviewFindings()
-	// The fixer committed review-fix.txt, so the next review's reviewable set
-	// has two files; full coverage keeps the canned clean review to one turn.
+	// The legacy fixer committed review-fix.txt, so the review's reviewable
+	// set has two files; full coverage keeps the canned clean review to one
+	// turn.
 	findings.ReviewedPaths = []string{"feature.txt", "review-fix.txt"}
 	findingsJSON, _ := json.Marshal(findings)
 	reviewAgent := &mockAgent{
@@ -1220,18 +885,13 @@ func TestUncertifiedRange_PersistsThenFeedsNextInitialReview(t *testing.T) {
 			return &agent.Result{Output: findingsJSON}, nil
 		},
 	}
-	nextRun, err := fixCtx.DB.InsertRun(fixCtx.Repo.ID, fixCtx.Run.Branch, fixCtx.Run.HeadSHA, baseSHA)
-	if err != nil {
+	sctx := newTestContextWithDBRecords(t, reviewAgent, dir, baseSHA, fixerHead, config.Commands{})
+	if err := sctx.DB.UpsertUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch, headSHA, fixerHead, "legacy-run"); err != nil {
 		t.Fatal(err)
 	}
-	sctx := newTestContext(t, reviewAgent, dir, baseSHA, fixCtx.Run.HeadSHA, config.Commands{})
-	sctx.DB = fixCtx.DB
-	sctx.Repo = fixCtx.Repo
-	sctx.Run = nextRun
-	sctx.Fixing = false
 	pipeline.BindUncertifiedPipelineRange(sctx)
-	if sctx.UncertifiedFromSHA != persisted.FromSHA || sctx.UncertifiedToSHA != persisted.ToSHA {
-		t.Fatalf("next initial review bound from=%q to=%q, want from=%q to=%q", sctx.UncertifiedFromSHA, sctx.UncertifiedToSHA, persisted.FromSHA, persisted.ToSHA)
+	if sctx.UncertifiedFromSHA != headSHA || sctx.UncertifiedToSHA != fixerHead {
+		t.Fatalf("initial review bound from=%q to=%q, want from=%q to=%q", sctx.UncertifiedFromSHA, sctx.UncertifiedToSHA, headSHA, fixerHead)
 	}
 
 	if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
@@ -1240,42 +900,9 @@ func TestUncertifiedRange_PersistsThenFeedsNextInitialReview(t *testing.T) {
 	if len(reviewAgent.calls) != 1 {
 		t.Fatalf("expected 1 review call, got %d", len(reviewAgent.calls))
 	}
-	prompt := reviewAgent.calls[0].Prompt
-	want := fmt.Sprintf("Commits after %s through %s on this branch were authored by a previous run's fixer and were never certified", persisted.FromSHA, persisted.ToSHA)
-	if !strings.Contains(prompt, want) {
-		t.Fatalf("next initial review missing persisted provenance %q:\n%s", want, prompt)
-	}
-	if sctx.Fixing {
-		t.Fatal("next initial review ran in fix mode")
-	}
-	if strings.Contains(prompt, "This is a re-review after this run's automated fix round(s)") {
-		t.Fatalf("next initial review used current-run fixer framing:\n%s", prompt)
-	}
-}
-
-func TestReviewStep_FixMode_RequiresPreviousFindings(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			t.Fatal("agent should not be called when fix mode has no previous findings")
-			return nil, nil
-		},
-	}
-
-	sctx := newTestContext(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	// PreviousFindings left empty intentionally
-
-	step := &ReviewStep{}
-	_, err := step.Execute(sctx)
-	if err == nil {
-		t.Fatal("expected error when fix mode has no previous findings")
-	}
-	if !strings.Contains(err.Error(), "previous review findings") {
-		t.Fatalf("error = %q, want to mention previous review findings", err)
+	want := fmt.Sprintf("Commits after %s through %s on this branch were authored by a previous run's fixer and were never certified", headSHA, fixerHead)
+	if !strings.Contains(reviewAgent.calls[0].Prompt, want) {
+		t.Fatalf("initial review missing legacy provenance %q:\n%s", want, reviewAgent.calls[0].Prompt)
 	}
 }
 
@@ -1401,71 +1028,6 @@ func TestReviewStep_ConformanceObligationTracksIntentProvenance(t *testing.T) {
 				t.Errorf("inferred intent must not carry the conformance-vs-correctness note:\n%s", prompt)
 			}
 		})
-	}
-}
-
-// A post-fix rereview that detects a contradiction with the authoritative
-// acceptance criteria (here: the fixer resolved a finding by deleting a
-// required behavior) surfaces it as an ask-user finding, so the run parks for
-// a human instead of silently completing. This is the forensic's removal-delete
-// regression, caught by the conformance obligation.
-func TestReviewStep_RereviewFlagsIntentContradictionAsAskUser(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	callCount := 0
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				// Fixer turn: "resolve" the race finding by deleting the
-				// required guarded removal (retry-only).
-				os.WriteFile(filepath.Join(dir, "fleet-sync.txt"), []byte("retry-only\n"), 0o644)
-				return &agent.Result{Output: json.RawMessage(`{"summary":"leave persistent refs locks intact"}`)}, nil
-			}
-			// Rereview: the change now contradicts the authoritative criteria,
-			// so the reviewer emits an ask-user finding even though retry-only
-			// is otherwise risk-clean.
-			if !strings.Contains(opts.Prompt, "Intent conformance (required)") {
-				t.Errorf("rereview prompt missing conformance obligation:\n%s", opts.Prompt)
-			}
-			findings := Findings{
-				Items: []Finding{{
-					ID:          "intent-removed-required-behavior",
-					Severity:    "error",
-					Action:      types.ActionAskUser,
-					Description: "the fix deletes the intent-required guarded stale-lock removal, leaving rejected retry-only",
-				}},
-				RiskLevel:     "high",
-				RiskRationale: "intent contradicted",
-				RiskScope:     types.FindingsRiskScopeSourceOrExternal,
-			}
-			j, _ := json.Marshal(findings)
-			return &agent.Result{Output: j}, nil
-		},
-	}
-
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.UserIntent = "REQUIRED: retry then guarded removal of a provably-stale lock. REJECTED: retry-only."
-	sctx.IntentSource = db.RunIntentSourceAgent
-	sctx.PreviousFindings = `{"findings":[{"id":"race","severity":"error","action":"auto-fix","description":"unlink can race a live lock"}],"summary":"1 issue"}`
-
-	step := &ReviewStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if callCount != 2 {
-		t.Fatalf("expected 2 agent calls (fix + rereview), got %d", callCount)
-	}
-	if !outcome.NeedsApproval {
-		t.Error("expected the intent contradiction to require approval")
-	}
-	if !hasAskUserFindings(t, outcome.Findings) {
-		t.Errorf("expected an ask-user finding in outcome, got %s", outcome.Findings)
 	}
 }
 
@@ -1629,7 +1191,7 @@ func mustLatestRoundID(t *testing.T, sctx *pipeline.StepContext) string {
 // subsystem - must be classified ask-user even when the defect itself reads as
 // mechanical, and the description must name the remedy as the thing needing
 // authorization. This routes expanding remedies to the existing gate instead of
-// letting them be built silently inside an auto-fix round.
+// letting them be built without the author's authorization.
 func TestReviewStep_PromptClassifiesFindingsByRemedyScope(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
@@ -1658,164 +1220,10 @@ func TestReviewStep_PromptClassifiesFindingsByRemedyScope(t *testing.T) {
 			t.Errorf("review prompt missing remedy-scope classification rule %q:\n%s", want, prompt)
 		}
 	}
-	// The rule belongs to the reviewer's action vocabulary, not the fixer.
+	// The rule belongs to the reviewer's action vocabulary.
 	if !strings.Contains(prompt, `- For each finding, set the action field to one of:`) {
 		t.Fatalf("review prompt lost the action vocabulary it must extend:\n%s", prompt)
 	}
-}
-
-// TestReviewStep_FixPromptPrefersSimplificationOverMachinery pins the fixer's
-// depth rule as rendered: closing sibling sites with the same small edit or one
-// shared boundary is the fix, and when depth is warranted reach it by
-// simplifying an architectural reason rather than bolting on machinery that
-// manages the symptoms. The preceding diagnosis rule stays - depth is not
-// forbidden, symptom machinery is.
-func TestReviewStep_FixPromptPrefersSimplificationOverMachinery(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	callCount := 0
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-			}
-			j, _ := json.Marshal(cleanReviewFindings())
-			return &agent.Result{Output: j}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"possible nil deref","action":"auto-fix"}],"summary":"1 issue"}`
-
-	if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	fixPrompt := ag.calls[0].Prompt
-	for _, want := range []string{
-		"Do not grow the fix into machinery: closing sibling sites with the same small edit, or moving a check to one shared boundary, is the fix; adding handling, state, fallbacks, retries, or a subsystem to manage symptoms is not.",
-		"Prefer addressing a deeper architectural reason and simplifying it, than introducing machinery to handle the symptoms.",
-		// Depth diagnosis is retained; the rules are complementary.
-		"identify whether each finding is a local defect or a symptom of a deeper design",
-		"smallest correct root-cause fix",
-	} {
-		if !strings.Contains(fixPrompt, want) {
-			t.Errorf("review fix prompt missing anti-machinery contract %q:\n%s", want, fixPrompt)
-		}
-	}
-	// The superseded rule licensed expanding the fix to "the deepest practical
-	// cause", which is how symptom machinery entered fix rounds.
-	if strings.Contains(fixPrompt, "fix the deepest practical cause instead") {
-		t.Errorf("review fix prompt still licenses expanding to the deepest practical cause:\n%s", fixPrompt)
-	}
-}
-
-// TestReviewStep_RereviewOffersRevertExitFromPriorRoundMachinery pins the
-// rereview's exit ramp from the fix-round ratchet: defects located in code a
-// prior fix round introduced, where that code exceeds what the original finding
-// required, become one ask-user finding recommending a revert to the minimal
-// fix instead of another round of repairs layered on that code. The obligation
-// is emitted for both provenance framings - this run's own fix rounds, and a
-// previous run's uncertified fixer commits - because both are prior-round code.
-func TestReviewStep_RereviewOffersRevertExitFromPriorRoundMachinery(t *testing.T) {
-	t.Parallel()
-	const revertExit = `report a single "ask-user" finding recommending that the prior round be reverted to the minimal fix, instead of filing further repairs on that machinery`
-
-	t.Run("rereview_after_this_runs_fix_round", func(t *testing.T) {
-		t.Parallel()
-		dir, baseSHA, headSHA := setupGitRepo(t)
-		gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-		callCount := 0
-		ag := &mockAgent{
-			name: "test",
-			runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				callCount++
-				if callCount == 1 {
-					os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644)
-					return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-				}
-				// The fixer added review-fix.txt, so the rereview's coverage
-				// record spans both changed files and completes in one turn.
-				findings := cleanReviewFindings()
-				findings.ReviewedPaths = []string{"feature.txt", "review-fix.txt"}
-				j, _ := json.Marshal(findings)
-				return &agent.Result{Output: j}, nil
-			},
-		}
-		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-		sctx.Fixing = true
-		sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"possible nil deref","action":"auto-fix"}],"summary":"1 issue"}`
-
-		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-			t.Fatal(err)
-		}
-		if len(ag.calls) != 2 {
-			t.Fatalf("expected fix + rereview calls, got %d", len(ag.calls))
-		}
-		rereviewPrompt := ag.calls[1].Prompt
-		if !strings.Contains(rereviewPrompt, "located in code a prior fix round introduced") {
-			t.Errorf("rereview prompt does not condition the exit ramp on prior-round code:\n%s", rereviewPrompt)
-		}
-		if !strings.Contains(rereviewPrompt, "that code exceeds what the original finding required") {
-			t.Errorf("rereview prompt does not condition the exit ramp on excess scope:\n%s", rereviewPrompt)
-		}
-		if !strings.Contains(rereviewPrompt, revertExit) {
-			t.Errorf("rereview prompt missing the revert exit ramp:\n%s", rereviewPrompt)
-		}
-		// The ramp is a reviewer obligation; the fixer never receives it.
-		if strings.Contains(ag.calls[0].Prompt, revertExit) {
-			t.Error("fixer prompt must not carry the rereview's revert exit ramp")
-		}
-	})
-
-	t.Run("initial_review_over_uncertified_prior_run_commits", func(t *testing.T) {
-		t.Parallel()
-		dir, baseSHA, headSHA := setupGitRepo(t)
-
-		findingsJSON, _ := json.Marshal(cleanReviewFindings())
-		ag := &mockAgent{
-			name: "test",
-			runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				return &agent.Result{Output: findingsJSON}, nil
-			},
-		}
-		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-		sctx.UncertifiedFromSHA = "from-sha"
-		sctx.UncertifiedToSHA = "to-sha"
-		sctx.UncertifiedSourceRunID = "prior-run"
-
-		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(ag.calls[0].Prompt, revertExit) {
-			t.Errorf("uncertified-range review missing the revert exit ramp:\n%s", ag.calls[0].Prompt)
-		}
-	})
-
-	t.Run("ordinary_initial_review_has_no_exit_ramp", func(t *testing.T) {
-		t.Parallel()
-		dir, baseSHA, headSHA := setupGitRepo(t)
-
-		findingsJSON, _ := json.Marshal(cleanReviewFindings())
-		ag := &mockAgent{
-			name: "test",
-			runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-				return &agent.Result{Output: findingsJSON}, nil
-			},
-		}
-		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-
-		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(ag.calls[0].Prompt, revertExit) {
-			t.Errorf("a review with no prior-round code must not carry the revert exit ramp:\n%s", ag.calls[0].Prompt)
-		}
-	})
 }
 
 // The Simplification section is a dedicated pass that asks whether the intent
@@ -1955,104 +1363,33 @@ func TestReviewStep_SimplificationFixturesApply(t *testing.T) {
 	}
 }
 
-// TestReviewStep_FixPromptPrefersRemovalOfUnrequiredPaths pins the fixer's
-// removal rule: a finding resolvable by removing a code path the intent does
-// not strictly require is fixed by removing that path, not by hardening it.
-// The anti-revert guard stays, but it now protects only code the intent
-// requires, so "the author wrote it on purpose" no longer turns every
-// unrequired branch into a fix-forward candidate. Genuine doubt still leaves
-// the code alone and reports the finding unresolved.
-func TestReviewStep_FixPromptPrefersRemovalOfUnrequiredPaths(t *testing.T) {
+// TestProvenanceIsNotContradictedByThePreviousRunsRounds covers the two prompt
+// blocks that can both render on one review: a branch with an earlier
+// superseded run has its review rounds bound at step entry, and a legacy
+// uncertified fixer range from a different, older run carries the fix-round
+// provenance clause.
+//
+// The superseded-rounds block used to end by asserting that the code under
+// review is the author's own and should get "the ordinary standard", which is
+// false on exactly those reviews and directly weakens the anti-ratchet framing
+// the provenance clause exists to carry. Only fixRoundProvenanceClause has the
+// state to direct the standard for the current head.
+func TestProvenanceIsNotContradictedByThePreviousRunsRounds(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
-	callCount := 0
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-			}
 			j, _ := json.Marshal(cleanReviewFindings())
 			return &agent.Result{Output: j}, nil
 		},
 	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"any existing file is accepted as a target","action":"auto-fix"}],"summary":"1 issue"}`
-
-	if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	fixPrompt := ag.calls[0].Prompt
-	for _, want := range []string{
-		"When a problem can be solved by removing a code path that is not strictly required to satisfy the intent",
-		"fix it by removing that path, not by validating, hardening, or documenting it",
-		"Judge what the intent strictly requires against the User intent section when present, otherwise against the change's own stated purpose",
-		// The anti-revert guard is kept, scoped to intent-required code.
-		"Avoid resolving a finding by removing or reverting the author's intentional code in their original 1st commit when the intent requires that code",
-		"If the original change introduced something the intent requires, fix it forward",
-		"do not restore or re-add the removed code unless the finding is a legitimate correctness, reliability, or security issue",
-		"When in doubt about whether the intent requires the code, leave it and report the finding as unresolved",
-		// The invariant-complete and diagnosis rules are complementary and stay.
-		"state for each finding the invariant it violates",
-		"smallest correct root-cause fix",
-	} {
-		if !strings.Contains(fixPrompt, want) {
-			t.Errorf("review fix prompt missing removal-rule contract %q:\n%s", want, fixPrompt)
-		}
-	}
-	// The superseded guard protected any code written "on purpose", which is
-	// true of every unrequired branch and is what turned removal into hardening.
-	for _, stale := range []string{
-		"If the original change introduced something on purpose, fix it forward",
-		"When in doubt about whether code is intentional",
-	} {
-		if strings.Contains(fixPrompt, stale) {
-			t.Errorf("review fix prompt still protects unrequired code as intentional via %q:\n%s", stale, fixPrompt)
-		}
-	}
-}
-
-// TestRereviewProvenanceIsNotContradictedByThePreviousRunsRounds covers the
-// two prompt blocks that both render on an ordinary run: a branch with an
-// earlier run has its review rounds bound once at step entry, before the fix
-// loop, so the binding survives every rereview - and a rereview also carries
-// the fix-round provenance clause.
-//
-// The superseded-rounds block used to end by asserting that the code under
-// review is the author's own and should get "the ordinary standard", which is
-// false on exactly those rereviews and directly weakens the anti-ratchet
-// framing the provenance clause exists to carry. Only fixRoundProvenanceClause
-// has the state to direct the standard for the current head.
-func TestRereviewProvenanceIsNotContradictedByThePreviousRunsRounds(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	callCount := 0
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			callCount++
-			if callCount == 1 {
-				os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644)
-				return &agent.Result{Output: json.RawMessage(`{"summary":"address findings"}`)}, nil
-			}
-			// The fixer added review-fix.txt, so the rereview's coverage
-			// record spans both changed files and completes in one turn.
-			findings := cleanReviewFindings()
-			findings.ReviewedPaths = []string{"feature.txt", "review-fix.txt"}
-			j, _ := json.Marshal(findings)
-			return &agent.Result{Output: j}, nil
-		},
-	}
 
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","file":"main.go","description":"possible nil deref"}],"summary":"1 issue"}`
+	sctx.UncertifiedFromSHA = "from-sha"
+	sctx.UncertifiedToSHA = "to-sha"
+	sctx.UncertifiedSourceRunID = "older-run"
 	previousFindings := `{"findings":[{"id":"f-9","severity":"error","description":"drops the straggler","action":"ask-user"}],"summary":"1 issue"}`
 	sctx.PreviousRunReviewRounds = []*db.StepRound{{
 		Round:        1,
@@ -2063,18 +1400,18 @@ func TestRereviewProvenanceIsNotContradictedByThePreviousRunsRounds(t *testing.T
 	if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(ag.calls) != 2 {
-		t.Fatalf("expected fix + rereview calls, got %d", len(ag.calls))
+	if len(ag.calls) != 1 {
+		t.Fatalf("expected one review call, got %d", len(ag.calls))
 	}
-	prompt := ag.calls[1].Prompt
+	prompt := ag.calls[0].Prompt
 
 	// Both blocks really are in this one prompt; without that the assertion
 	// below could pass on a prompt that carries neither.
 	if !strings.Contains(prompt, "Previous run's review rounds on this branch:") {
-		t.Fatalf("the previous run's rounds did not reach the rereview prompt:\n%s", prompt)
+		t.Fatalf("the previous run's rounds did not reach the review prompt:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "Fix-round provenance:") {
-		t.Fatalf("the rereview lost its provenance clause:\n%s", prompt)
+		t.Fatalf("the review lost its provenance clause:\n%s", prompt)
 	}
 	for _, contradiction := range []string{
 		"The code you are reviewing is the author's own",
@@ -2144,5 +1481,33 @@ func TestSupersededRoundsDoNotClaimTheCommitsAreTheAuthors(t *testing.T) {
 		if strings.Contains(prompt, claim) {
 			t.Fatalf("the superseded-rounds block claims %q, but the previous run's fix-round commits are in this run's scope:\n%s", claim, prompt)
 		}
+	}
+}
+
+// NM-D4: with browser tests configured the reviewer is asked to report
+// user-facing behavior no browser test covers; without them the prompt is
+// exactly what it was.
+func TestReviewStep_BrowserCoverageClauseOnlyWithBrowserTests(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	findingsJSON, _ := json.Marshal(cleanReviewFindings())
+	prompt := func(browser string) string {
+		t.Helper()
+		ag := &mockAgent{name: "test", runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
+			return &agent.Result{Output: findingsJSON}, nil
+		}}
+		sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{TestBrowser: browser})
+		if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
+			t.Fatal(err)
+		}
+		return ag.calls[0].Prompt
+	}
+	off, on := prompt(""), prompt("npm run e2e")
+	clause := browserCoverageReviewClause(&pipeline.StepContext{Config: &config.Config{Commands: config.Commands{TestBrowser: "npm run e2e"}}})
+	if !strings.Contains(on, "user-facing behavior that no browser test covers") || !strings.Contains(on, `severity "warning" and action "auto-fix"`) {
+		t.Fatalf("review prompt with browser tests lacks the coverage clause:\n%s", on)
+	}
+	if strings.Replace(on, clause, "", 1) != off {
+		t.Fatal("the browser coverage clause changed the review prompt beyond itself")
 	}
 }

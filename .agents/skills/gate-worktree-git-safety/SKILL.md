@@ -1,6 +1,6 @@
 ---
 name: gate-worktree-git-safety
-description: Use when changing recursive gate containment, run worktree placement, bare-gate Git calls, GitHub PR targeting, or post-receive hooks.
+description: Use when changing recursive gate containment, pre-receive admission, run worktree placement, bare-gate Git calls, GitHub PR targeting, or post-receive hooks.
 user-invocable: false
 metadata:
   internal: true
@@ -9,6 +9,7 @@ metadata:
 **Recursive Gate-Execution Containment**
 
 - `internal/gatecontext` is the single classifier for recursive pipeline control. It combines canonical registered gate common-directory identity with OS-authenticated IPC peer ancestry; `NO_MISTAKES_GATE` is diagnostic only. CLI preflight, daemon mutation ingress, gate init/eject, branch-sync mutation, and the managed pre-receive hook must all keep using that owner so marker removal, cwd changes, and direct pushes cannot bypass refusal. Read-only AXI status/logs, help, and doctor remain available. Regressions: `internal/gatecontext`, `TestGateStepCannotStartRecursivePipeline`.
+- Admission also refuses a push over unpublished pipeline commits. The managed pre-receive hook (`preReceiveHookScript`, `internal/git/hook.go`) reads its `<old> <new> <ref>` stdin once, pipes it to `daemon admit-push` (`readPushRefUpdates` -> `ipc.AdmitPushParams.Updates`), and pipes the same lines unchanged to a preserved user hook, which it can therefore no longer `exec`. `refuseWhileUnpublished` (`internal/daemon/admit_unpublished.go`) refuses any `refs/heads/<branch>` update whose active (pending or running) run moved `head_sha` past a known `submitted_head_sha` and has not pushed it (`last_pushed_sha != head_sha`); an unknown submitted head admits, and an active-run lookup error refuses. This closes the last way back from Docs to an earlier step: a superseding push that would drop the Document commit. The hook text is in the gate-config stamp, so startup refreshes older managed hooks. Regressions: `TestRefuseWhileUnpublished`; no test yet runs the hook script end to end to prove the stdin forwarding.
 - Every pipeline agent prompt receives the phase boundary from `internal/gateguidance`, and the generated user-level skill reuses the same owner. Step agents return only their assigned phase; the outer executor alone controls other validation, push, PR, and CI phases. Edit `internal/skill/skill.go`, then run `make skill`; never edit the generated skill directly.
 
 **Filesystem and Paths**

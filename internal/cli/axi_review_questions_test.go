@@ -36,8 +36,8 @@ func reviewQuestionGate(t *testing.T) stepView {
 // TestReviewQuestionGate_LeadsWithAnswering covers the `axi` half of
 // waiting-on-answers: an agent reading the gate must be able to tell "this
 // review wants an answer" from "this review wants a verdict", and must not
-// reach for approve or fix, which would discard the paused pass instead of
-// answering it.
+// reach for approve or a re-attach, which would discard the paused pass
+// instead of answering it.
 //
 // The question is surfaced as an ordinary finding row carrying its
 // `question-<id>` id and the reviewer's own description, not as a second
@@ -51,14 +51,14 @@ func TestReviewQuestionGate_LeadsWithAnswering(t *testing.T) {
 		"question-q1",
 		"Should the legacy /v1 route keep answering?",
 		"no-mistakes axi answer --question",
-		"Do not approve or fix to get past a review question",
+		"Do not approve or re-attach to get past a review question",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("review gate output is missing %q:\n%s", want, got)
 		}
 	}
 
-	// The answering guidance must come before the approve/fix guidance, or an
+	// The answering guidance must come before the approve guidance, or an
 	// agent that acts on the first help line takes the wrong action.
 	answerAt := strings.Index(got, "no-mistakes axi answer --question")
 	approveAt := strings.Index(got, "axi respond --action approve")

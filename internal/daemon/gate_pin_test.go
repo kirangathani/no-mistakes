@@ -16,20 +16,12 @@ import (
 )
 
 const (
-	oneGateYAML = `auto_fix:
-  lint: 0
-  test: 0
-  review: 0
-gates:
+	oneGateYAML = `gates:
   - name: arch-fitness
     after: review
     command: "true"
 `
-	twoGatesYAML = `auto_fix:
-  lint: 0
-  test: 0
-  review: 0
-gates:
+	twoGatesYAML = `gates:
   - name: arch-fitness
     after: review
     command: "true"

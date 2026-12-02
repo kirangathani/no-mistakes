@@ -60,13 +60,13 @@ func TestModel_View_LogTailWrappedInBox(t *testing.T) {
 // --- Findings gutter alignment tests ---
 
 func TestRenderFindings_GutterFixedWidth(t *testing.T) {
-	// DESIGN.md Gutter System: cursor, checkbox, severity icon each get their
-	// own fixed-width column. Content never shifts when selection state changes.
+	// DESIGN.md Gutter System: cursor and severity icon each get their own
+	// fixed-width column. Content never shifts when the cursor moves.
 	//
-	//   > [x] ● src/handler.go:42
+	//   > E src/handler.go:42
 	//            Missing error check on db.Close()
 	//
-	//     [x] ▲ src/config.go:17
+	//     W src/config.go:17
 	//            Unused import "fmt"
 
 	raw := `{"findings":[
@@ -74,16 +74,15 @@ func TestRenderFindings_GutterFixedWidth(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"util.go","description":"unused var"}
 	],"summary":"2 issues"}`
 
-	allSelected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, allSelected, 0)
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 	got := stripANSI(content)
 
 	lines := strings.Split(got, "\n")
 
-	// Find the first finding line (has a checkbox).
+	// Find the finding lines (they carry the file reference).
 	var findingLines []string
 	for _, line := range lines {
-		if strings.Contains(line, "[x]") || strings.Contains(line, "[ ]") {
+		if strings.Contains(line, ".go") {
 			findingLines = append(findingLines, line)
 		}
 	}
@@ -92,8 +91,8 @@ func TestRenderFindings_GutterFixedWidth(t *testing.T) {
 		t.Fatalf("expected at least 2 finding lines, got %d in:\n%s", len(findingLines), got)
 	}
 
-	// The gutter should be: "> [x] ● " or "  [x] ● " (8 chars).
-	// Cursor (1) + space (1) + checkbox (3) + space (1) + icon (1) + space (1) = 8
+	// The gutter should be: "> E " or "  W " (4 chars).
+	// Cursor (1) + space (1) + icon (1) + space (1) = 4
 	for i, line := range findingLines {
 		// Cursor column: position 0 should be ">" or " "
 		if line[0] != '>' && line[0] != ' ' {
@@ -103,14 +102,13 @@ func TestRenderFindings_GutterFixedWidth(t *testing.T) {
 		if line[1] != ' ' {
 			t.Errorf("finding %d: expected space at position 1, got %q", i, string(line[1]))
 		}
-		// Checkbox at positions 2-4: "[x]" or "[ ]"
-		cb := line[2:5]
-		if cb != "[x]" && cb != "[ ]" {
-			t.Errorf("finding %d: expected checkbox at positions 2-4, got %q", i, cb)
+		// Severity icon at position 2
+		if icon := string(line[2]); icon != "E" && icon != "W" {
+			t.Errorf("finding %d: expected severity icon at position 2, got %q", i, icon)
 		}
-		// Space at position 5
-		if line[5] != ' ' {
-			t.Errorf("finding %d: expected space at position 5, got %q", i, string(line[5]))
+		// Space at position 3
+		if line[3] != ' ' {
+			t.Errorf("finding %d: expected space at position 3, got %q", i, string(line[3]))
 		}
 	}
 
@@ -128,15 +126,14 @@ func TestRenderFindings_DescriptionClearsGutter(t *testing.T) {
 	// Description lines should be indented to clear the gutter (8 chars).
 	raw := `{"findings":[{"id":"f1","severity":"error","file":"main.go","line":10,"description":"buffer overflow risk"}],"summary":"1 issue"}`
 
-	selected := map[string]bool{"f1": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 	got := stripANSI(content)
 
 	lines := strings.Split(got, "\n")
-	// Find the description line (follows the finding line with checkbox).
+	// Find the description line (follows the finding line with the file ref).
 	var descLine string
 	for i, line := range lines {
-		if strings.Contains(line, "[x]") && i+1 < len(lines) {
+		if strings.Contains(line, "main.go:10") && i+1 < len(lines) {
 			descLine = lines[i+1]
 			break
 		}
@@ -165,7 +162,7 @@ func TestModel_View_FindingsInBox(t *testing.T) {
 	m := NewModel("/tmp/sock", nil, run)
 	m.steps[0].Status = types.StepStatusAwaitingApproval
 	m.stepFindings[types.StepReview] = `{"findings":[{"id":"f1","severity":"error","file":"app.go","line":5,"description":"buffer overflow"}],"summary":"1 issue"}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 	m.width = 80
 
 	view := stripANSI(m.View())
@@ -550,47 +547,14 @@ func TestRenderFindings_CursorStyledBlue(t *testing.T) {
 	// DESIGN.md Color Roles: "Primary action/focus: blue - interactive elements."
 	// The cursor ">" indicating the focused finding should be styled blue.
 	raw := `{"findings":[{"id":"f1","severity":"error","file":"main.go","line":10,"description":"nil pointer"}],"summary":"1 issue"}`
-	selected := map[string]bool{"f1": true}
 
-	got, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
+	got, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 
 	blueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBlue))
 	styledCursor := blueStyle.Render(">")
 
 	if !strings.Contains(got, styledCursor) {
 		t.Errorf("expected cursor '>' to be styled blue per DESIGN.md Primary action/focus, but it was not found as styled text")
-	}
-}
-
-func TestRenderFindings_CheckboxSelectedGreen(t *testing.T) {
-	// DESIGN.md Color Roles: "Success: green - completed, additions."
-	// Selected checkboxes "[x]" represent a successful/confirmed selection.
-	raw := `{"findings":[{"id":"f1","severity":"error","file":"main.go","line":10,"description":"nil pointer"}],"summary":"1 issue"}`
-	selected := map[string]bool{"f1": true}
-
-	got, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
-
-	greenStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiGreen))
-	styledCheckbox := greenStyle.Render("[x]")
-
-	if !strings.Contains(got, styledCheckbox) {
-		t.Errorf("expected selected checkbox '[x]' to be styled green per DESIGN.md Success color, but it was not found as styled text")
-	}
-}
-
-func TestRenderFindings_CheckboxUnselectedDim(t *testing.T) {
-	// DESIGN.md Color Roles: "Muted/secondary: bright black."
-	// Unselected checkboxes "[ ]" should be dim to de-emphasize.
-	raw := `{"findings":[{"id":"f1","severity":"error","file":"main.go","line":10,"description":"nil pointer"}],"summary":"1 issue"}`
-	selected := map[string]bool{} // nothing selected
-
-	got, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
-
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
-	styledCheckbox := dimStyle.Render("[ ]")
-
-	if !strings.Contains(got, styledCheckbox) {
-		t.Errorf("expected unselected checkbox '[ ]' to be styled dim (bright black) per DESIGN.md Muted color, but it was not found as styled text")
 	}
 }
 
@@ -701,7 +665,7 @@ func TestFindingsBoxTitle_ShowsSeverityCounts(t *testing.T) {
 	m := NewModel("/tmp/sock", nil, run)
 	m.width = 80
 	m.stepFindings[types.StepTest] = findingsJSON
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 	view := m.View()
 	plain := stripANSI(view)
 

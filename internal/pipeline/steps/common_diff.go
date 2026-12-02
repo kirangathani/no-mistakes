@@ -1,77 +1,9 @@
 package steps
 
 import (
-	"context"
 	"path"
-	"path/filepath"
 	"strings"
-
-	"github.com/kunchenguid/no-mistakes/internal/git"
 )
-
-// isTestFile returns true if the file path matches common test file naming patterns.
-func isTestFile(path string) bool {
-	base := filepath.Base(path)
-	if base == "" {
-		return false
-	}
-
-	// Go: *_test.go
-	if strings.HasSuffix(base, "_test.go") {
-		return true
-	}
-	// Rust: *_test.rs
-	if strings.HasSuffix(base, "_test.rs") {
-		return true
-	}
-	// Python: test_*.py or *_test.py
-	if strings.HasSuffix(base, ".py") {
-		name := strings.TrimSuffix(base, ".py")
-		if strings.HasPrefix(name, "test_") || strings.HasSuffix(name, "_test") {
-			return true
-		}
-	}
-	// Ruby: test_*.rb
-	if strings.HasSuffix(base, ".rb") && strings.HasPrefix(filepath.Base(path), "test_") {
-		return true
-	}
-	// Java: *Test.java or *Tests.java
-	if strings.HasSuffix(base, "Test.java") || strings.HasSuffix(base, "Tests.java") {
-		return true
-	}
-	// JS/TS: *.test.{js,ts,jsx,tsx} or *.spec.{js,ts,jsx,tsx}
-	for _, ext := range []string{".js", ".ts", ".jsx", ".tsx"} {
-		if strings.HasSuffix(base, ".test"+ext) || strings.HasSuffix(base, ".spec"+ext) {
-			return true
-		}
-	}
-	return false
-}
-
-// detectNewTestFiles returns paths of new (untracked or staged-new) files that
-// match common test file naming patterns. Uses git status --porcelain.
-func detectNewTestFiles(ctx context.Context, dir string) []string {
-	out, err := git.Run(ctx, dir, "status", "--porcelain")
-	if err != nil || out == "" {
-		return nil
-	}
-	var testFiles []string
-	for _, line := range strings.Split(out, "\n") {
-		if len(line) < 4 {
-			continue
-		}
-		// Porcelain format: XY <path> where XY is a 2-char status code + space
-		status := line[:2]
-		path := strings.TrimSpace(line[3:])
-		// New files: untracked (??) or staged add (A ) or staged add with modifications (AM)
-		if status == "??" || status[0] == 'A' {
-			if isTestFile(path) {
-				testFiles = append(testFiles, path)
-			}
-		}
-	}
-	return testFiles
-}
 
 // matchIgnorePattern checks if a file path matches an ignore pattern.
 // Patterns follow gitignore-like semantics:

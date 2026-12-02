@@ -12,9 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
-	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/forgecontext"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -598,32 +596,6 @@ func TestStepCmd_OverridesPathWithoutDuplicateEntries(t *testing.T) {
 	}
 }
 
-func TestCommitAgentFixes_PersistsUncertifiedRangeForReview(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.ReviewStartingHeadSHA = headSHA
-	if err := os.WriteFile(filepath.Join(dir, "review-fix.txt"), []byte("fixed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := commitAgentFixes(sctx, types.StepReview, "apply fix", "fallback"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == nil || got.FromSHA != headSHA || got.ToSHA != sctx.Run.HeadSHA || got.SourceRunID != sctx.Run.ID {
-		t.Fatalf("uncertified range = %#v, want from=%s to=%s run=%s", got, headSHA, sctx.Run.HeadSHA, sctx.Run.ID)
-	}
-	if got.FromSHA == got.ToSHA {
-		t.Fatal("uncertified range did not advance HEAD")
-	}
-}
-
 func TestCommitAgentFixes_BypassesMissingLegacyHuskyRuntime(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, _ := setupGitRepo(t)
@@ -640,19 +612,11 @@ func TestCommitAgentFixes_BypassesMissingLegacyHuskyRuntime(t *testing.T) {
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
 	gitCmd(t, dir, "config", "core.hooksPath", ".husky")
 
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if err := os.WriteFile(filepath.Join(opts.CWD, "agent-fix.txt"), []byte("fixed\n"), 0o644); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"apply review fix"}`)}, nil
-		},
+	if err := os.WriteFile(filepath.Join(dir, "agent-fix.txt"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-
-	if _, err := executeFixMode(sctx, types.StepReview, fixExecutionOptions{FallbackSummary: "apply review fix"}); err != nil {
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", "fallback"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -770,7 +734,7 @@ func TestCommitAgentFixes_EmptyIndexIsReportedAsNoOpNotAsACommit(t *testing.T) {
 	var logs []string
 	sctx.Log = func(line string) { logs = append(logs, line) }
 
-	if err := commitAgentFixes(sctx, types.StepReview, "apply review fixes", ""); err != nil {
+	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", ""); err != nil {
 		t.Fatalf("empty-index handoff must be a successful no-op: %v", err)
 	}
 	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
@@ -813,7 +777,7 @@ func TestCommitAgentFixes_EmptyIndexRecordsAgentAdvancedHead(t *testing.T) {
 	var logs []string
 	sctx.Log = func(line string) { logs = append(logs, line) }
 
-	if err := commitAgentFixes(sctx, types.StepReview, "apply review fixes", ""); err != nil {
+	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", ""); err != nil {
 		t.Fatalf("empty-index handoff must be a successful no-op: %v", err)
 	}
 	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
@@ -829,9 +793,9 @@ func TestCommitAgentFixes_EmptyIndexRecordsAgentAdvancedHead(t *testing.T) {
 	if got := gitCmd(t, dir, "rev-parse", normalizedBranchRef(sctx.Run.Branch)); got != headSHA {
 		t.Fatalf("branch ref = %s, want agent head %s", got, headSHA)
 	}
-	rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil || rng == nil || rng.FromSHA != startingHead || rng.ToSHA != headSHA {
-		t.Fatalf("uncertified range = %+v, err = %v, want %s..%s", rng, err, startingHead, headSHA)
+	// Nothing persists an uncertified fixer range any more.
+	if rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch); err != nil || rng != nil {
+		t.Fatalf("uncertified range = %+v, err = %v, want none", rng, err)
 	}
 	joined := strings.Join(logs, "\n")
 	if strings.Contains(joined, "committed agent fixes") {
@@ -872,23 +836,15 @@ func TestCommitAgentFixes_BypassesLegacyHuskyPrepareCommitMsgHook(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if err := os.WriteFile(filepath.Join(opts.CWD, "agent-fix.txt"), []byte("fixed\n"), 0o644); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"apply review fix"}`)}, nil
-		},
+	if err := os.WriteFile(filepath.Join(dir, "agent-fix.txt"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-
-	if _, err := executeFixMode(sctx, types.StepReview, fixExecutionOptions{FallbackSummary: "apply review fix"}); err != nil {
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	if err := commitAgentFixes(sctx, types.StepDocument, "update documentation", "fallback"); err != nil {
 		t.Fatal(err)
 	}
 
-	wantMessage, err := sctx.Config.Commit.RenderFixMessage(types.StepReview, "apply review fix")
+	wantMessage, err := sctx.Config.Commit.RenderFixMessage(types.StepDocument, "update documentation")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -979,52 +935,6 @@ func TestCommitAgentFixes_BypassesCompleteCommitHookFamilyOnlyForCorrection(t *t
 	}
 }
 
-func TestCommitAgentFixes_LintDoesNotPersistUncertifiedRange(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.ReviewStartingHeadSHA = headSHA
-	if err := os.WriteFile(filepath.Join(dir, "lint-fix.txt"), []byte("fixed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := commitAgentFixes(sctx, types.StepLint, "apply fix", "fallback"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != nil {
-		t.Fatalf("lint persist = %#v, want no uncertified range", got)
-	}
-}
-
-func TestCommitAgentFixes_DocumentDoesNotPersistUncertifiedRange(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{name: "test"}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.ReviewStartingHeadSHA = headSHA
-	if err := os.WriteFile(filepath.Join(dir, "docs-fix.txt"), []byte("fixed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := commitAgentFixes(sctx, types.StepDocument, "apply fix", "fallback"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != nil {
-		t.Fatalf("document persist = %#v, want no uncertified range", got)
-	}
-}
-
 func TestStepCmd_AppliesRunForgeEnvironmentAfterInjectedEnvironment(t *testing.T) {
 	sctx := &pipeline.StepContext{
 		Ctx:     context.Background(),
@@ -1101,91 +1011,6 @@ func TestCommitAgentFixes_NoChanges(t *testing.T) {
 	}
 	if sctx.Run.HeadSHA != originalHeadSHA {
 		t.Errorf("HeadSHA changed unexpectedly: %s -> %s", originalHeadSHA, sctx.Run.HeadSHA)
-	}
-}
-
-func TestExecuteFixMode_NoWorktreeChangesCanonicalizesAgentSummary(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(context.Context, agent.RunOpts) (*agent.Result, error) {
-			return &agent.Result{Output: json.RawMessage(`{"summary":"no changes were necessary"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-
-	summary, err := executeFixMode(sctx, types.StepReview, fixExecutionOptions{FallbackSummary: "apply review fix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary != NoChangesAppliedSummary {
-		t.Fatalf("fix summary = %q, want %q", summary, NoChangesAppliedSummary)
-	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("HEAD after no-op fix = %q, want %q", got, headSHA)
-	}
-	findings := `{"findings":[{"id":"review-1","severity":"warning","description":"accepted warning"}],"summary":"1 warning"}`
-	md, _ := BuildPipelineSummary(
-		[]*db.StepResult{{ID: "s1", StepName: types.StepReview, Status: types.StepStatusCompleted}},
-		map[string][]*db.StepRound{"s1": {
-			{Round: 1, Trigger: "initial", FindingsJSON: &findings},
-			{Round: 2, Trigger: "auto_fix", FixSummary: &summary},
-		}},
-		testPipelineHeadSHA,
-	)
-	if !strings.Contains(md, "🔧 **Review** - 1 issue found → no changes applied ✅") {
-		t.Fatalf("expected canonical no-change result in PR summary, got:\n%s", md)
-	}
-	if strings.Contains(md, "auto-fixed") {
-		t.Fatalf("did not expect no-op fix to be called auto-fixed, got:\n%s", md)
-	}
-}
-
-func TestExecuteFixMode_WorktreeChangesCanonicalizesMisleadingAgentSummary(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if err := os.WriteFile(filepath.Join(opts.CWD, "fix.go"), []byte("package fix\n"), 0o644); err != nil {
-				return nil, err
-			}
-			return &agent.Result{Output: json.RawMessage(`{"summary":"no changes applied: checked formatting"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-
-	summary, err := executeFixMode(sctx, types.StepReview, fixExecutionOptions{FallbackSummary: "apply review fix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary != changesAppliedSummary {
-		t.Fatalf("fix summary = %q, want %q", summary, changesAppliedSummary)
-	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got == headSHA {
-		t.Fatal("expected committed fix to advance HEAD")
-	}
-	findings := `{"findings":[{"id":"review-1","severity":"warning","description":"fixable warning"}],"summary":"1 warning"}`
-	md, _ := BuildPipelineSummary(
-		[]*db.StepResult{{ID: "s1", StepName: types.StepReview, Status: types.StepStatusCompleted}},
-		map[string][]*db.StepRound{"s1": {
-			{Round: 1, Trigger: "initial", FindingsJSON: &findings},
-			{Round: 2, Trigger: "auto_fix", FixSummary: &summary},
-		}},
-		testPipelineHeadSHA,
-	)
-	if !strings.Contains(md, "🔧 **Review** - 1 issue found → auto-fixed ✅") {
-		t.Fatalf("expected committed fix in PR summary, got:\n%s", md)
-	}
-	if strings.Contains(md, "no changes applied") {
-		t.Fatalf("did not expect misleading agent prose in PR summary, got:\n%s", md)
 	}
 }
 
@@ -1273,81 +1098,6 @@ func TestCommitAgentFixes_OversizedRenderedMessageDoesNotStageChanges(t *testing
 	}
 	if got := gitCmd(t, dir, "diff", "--cached", "--name-only"); got != "" {
 		t.Fatalf("staged files after rendered message error = %q, want none", got)
-	}
-}
-
-func TestCommitSummarySchema_BoundsSummaryLength(t *testing.T) {
-	t.Parallel()
-
-	var schema map[string]any
-	if err := json.Unmarshal(commitSummarySchema, &schema); err != nil {
-		t.Fatal(err)
-	}
-	properties := schema["properties"].(map[string]any)
-	summary := properties["summary"].(map[string]any)
-	if got := summary["maxLength"]; got != float64(4096) {
-		t.Fatalf("commit summary maxLength = %v, want 4096", got)
-	}
-}
-
-func TestExtractCommitSummary_RejectsOversizedSummary(t *testing.T) {
-	t.Parallel()
-
-	output, err := json.Marshal(map[string]string{"summary": strings.Repeat("x", 4097)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := extractCommitSummary(&agent.Result{Output: output}); err == nil {
-		t.Fatal("extractCommitSummary() accepted an oversized summary")
-	}
-}
-
-func TestExecuteFixMode_RejectsUnsafeSummaryWithoutStaging(t *testing.T) {
-	t.Parallel()
-
-	oversized, err := json.Marshal(map[string]string{"summary": strings.Repeat("x", config.MaxFixMessageSummaryBytes+1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	invalidUTF8 := []byte{
-		0x7b, 0x22, 0x73, 0x75, 0x6d, 0x6d, 0x61, 0x72, 0x79, 0x22, 0x3a, 0x22,
-		0xff, 0x22, 0x7d,
-	}
-
-	for name, output := range map[string]json.RawMessage{
-		"oversized":     oversized,
-		"invalid UTF-8": invalidUTF8,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir, baseSHA, headSHA := setupGitRepo(t)
-			gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-			ag := &mockAgent{
-				name: "test",
-				runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-					if err := os.WriteFile(filepath.Join(opts.CWD, "agent-change.txt"), []byte("change"), 0o644); err != nil {
-						return nil, err
-					}
-					return &agent.Result{Output: output}, nil
-				},
-			}
-			sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-			sctx.Fixing = true
-
-			if _, err := executeFixMode(sctx, types.StepReview, fixExecutionOptions{
-				ErrorPrefix:     "agent fix review",
-				FallbackSummary: "fix review findings",
-			}); err == nil {
-				t.Fatal("executeFixMode() accepted an unsafe summary")
-			}
-			if got := gitCmd(t, dir, "diff", "--cached", "--name-only"); got != "" {
-				t.Fatalf("staged files after summary error = %q, want none", got)
-			}
-			if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-				t.Fatalf("HEAD after summary error = %q, want %q", got, headSHA)
-			}
-		})
 	}
 }
 
@@ -1641,29 +1391,6 @@ func TestFindingsSchema_IncludesTestingSummary(t *testing.T) {
 	}
 }
 
-func TestTestFindingsSchema_IncludesEvidenceArtifacts(t *testing.T) {
-	t.Parallel()
-	var parsed map[string]interface{}
-	if err := json.Unmarshal(testFindingsSchema, &parsed); err != nil {
-		t.Fatal(err)
-	}
-	props := parsed["properties"].(map[string]interface{})
-	artifacts, ok := props["artifacts"].(map[string]interface{})
-	if !ok {
-		t.Fatal("findingsSchema missing artifacts property")
-	}
-	if artifacts["type"] != "array" {
-		t.Fatalf("expected artifacts to be an array, got %#v", artifacts["type"])
-	}
-	items := artifacts["items"].(map[string]interface{})
-	itemProps := items["properties"].(map[string]interface{})
-	for _, name := range []string{"kind", "label", "path", "url", "content"} {
-		if _, ok := itemProps[name]; !ok {
-			t.Fatalf("artifacts item missing %s property", name)
-		}
-	}
-}
-
 func TestReviewFindingsSchema_ActionAtItemLevel(t *testing.T) {
 	t.Parallel()
 	var parsed map[string]interface{}
@@ -1712,75 +1439,6 @@ func TestReviewFindingsSchema_AllowsTestingMetadata(t *testing.T) {
 	}
 }
 
-func TestSanitizedPreviousFindingsForPrompt_PreservesMultilineDescriptions(t *testing.T) {
-	t.Parallel()
-	raw, err := types.MarshalFindingsJSON(types.Findings{
-		Items: []types.Finding{{
-			ID:          "review-1",
-			Severity:    "warning",
-			File:        "internal/pipeline/steps/review.go",
-			Line:        278,
-			Description: "go test failed:\n--- FAIL: TestThing\nmain_test.go:42: expected x\n",
-			Action:      types.ActionAutoFix,
-		}},
-		Summary:       "1 selected finding",
-		RiskLevel:     "medium",
-		RiskRationale: "compiler output:\nline 1\nline 2",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sanitized := sanitizedPreviousFindingsForPrompt(raw)
-	findings, err := types.ParseFindingsJSON(sanitized)
-	if err != nil {
-		t.Fatalf("ParseFindingsJSON() error = %v", err)
-	}
-	if !strings.Contains(findings.Items[0].Description, "\n--- FAIL: TestThing\n") {
-		t.Fatalf("expected multiline description to be preserved, got %q", findings.Items[0].Description)
-	}
-	if !strings.Contains(findings.RiskRationale, "\nline 1\nline 2") {
-		t.Fatalf("expected multiline risk rationale to be preserved, got %q", findings.RiskRationale)
-	}
-}
-
-func TestSanitizedPreviousFindingsForPrompt_PreservesSourceAndInstructions(t *testing.T) {
-	t.Parallel()
-	raw, err := types.MarshalFindingsJSON(types.Findings{
-		Items: []types.Finding{
-			{
-				ID:               "review-1",
-				Severity:         "error",
-				File:             "internal/pipeline/steps/review.go",
-				Description:      "missing nil check",
-				Action:           types.ActionAutoFix,
-				UserInstructions: "only touch parser.go",
-			},
-			{
-				ID:          "user-1",
-				Severity:    "warning",
-				Description: "also audit logger init",
-				Action:      types.ActionAutoFix,
-				Source:      types.FindingSourceUser,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sanitized := sanitizedPreviousFindingsForPrompt(raw)
-	findings, err := types.ParseFindingsJSON(sanitized)
-	if err != nil {
-		t.Fatalf("ParseFindingsJSON() error = %v", err)
-	}
-	if findings.Items[0].UserInstructions != "only touch parser.go" {
-		t.Errorf("expected UserInstructions preserved, got %q", findings.Items[0].UserInstructions)
-	}
-	if findings.Items[1].Source != types.FindingSourceUser {
-		t.Errorf("expected Source %q, got %q", types.FindingSourceUser, findings.Items[1].Source)
-	}
-}
-
 func TestCommitAgentFixes_CleanWorktreeRecordsAgentAdvancedHead(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, startingHead := setupGitRepo(t)
@@ -1788,7 +1446,7 @@ func TestCommitAgentFixes_CleanWorktreeRecordsAgentAdvancedHead(t *testing.T) {
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, startingHead, config.Commands{})
 	gitCmd(t, dir, "commit", "--allow-empty", "-m", "agent commit")
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	if err := commitAgentFixes(sctx, types.StepReview, "", ""); err != nil {
+	if err := commitAgentFixes(sctx, types.StepDocument, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	persisted, err := sctx.DB.GetRun(sctx.Run.ID)
@@ -1798,8 +1456,8 @@ func TestCommitAgentFixes_CleanWorktreeRecordsAgentAdvancedHead(t *testing.T) {
 	if got := gitCmd(t, dir, "rev-parse", normalizedBranchRef(sctx.Run.Branch)); got != headSHA {
 		t.Fatalf("branch ref = %s, want agent head %s", got, headSHA)
 	}
-	rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil || rng == nil || rng.FromSHA != startingHead || rng.ToSHA != headSHA {
-		t.Fatalf("uncertified range = %+v, err = %v, want %s..%s", rng, err, startingHead, headSHA)
+	// Nothing persists an uncertified fixer range any more.
+	if rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch); err != nil || rng != nil {
+		t.Fatalf("uncertified range = %+v, err = %v, want none", rng, err)
 	}
 }

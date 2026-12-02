@@ -5,21 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
-	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/testguidance"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// RebaseStep syncs the pushed branch with the configured push target and the
-// latest default branch from upstream.
+// RebaseStep is the base check. It keeps its historical name (persisted step
+// rows, --skip, gate anchors) but integrates nothing: it verifies the pushed
+// head contains the push branch's remote tip and dry-merges it with the latest
+// base, failing the run on a conflict for the coding agent to resolve.
 type RebaseStep struct{}
 
 func (s *RebaseStep) Name() types.StepName { return types.StepRebase }
@@ -93,110 +91,77 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}, nil
 	}
 
-	targets := rebaseTargetsForBranch(branch, defaultBranch, branchTarget)
+	// No Mistakes never merges or rebases anything into the change: the coding
+	// agent owns the branch's history. This step only checks that the pushed
+	// head already contains the push branch's remote tip (a fast-forward of the
+	// head to that tip is the one move it makes, and only when the head has no
+	// commit of its own beyond it) and that it merges cleanly with the base.
 	if forcePush {
-		sctx.Log("force push detected, skipping " + branchTarget + " sync")
-		targets = forcePushRebaseTargets(branch, defaultBranch)
-	}
-
-	merging := mergesMovedBase(sctx)
-
-	if sctx.Fixing {
-		before, err := git.HeadSHA(ctx, sctx.WorkDir)
-		if err != nil {
+		sctx.Log("force push detected, skipping " + branchTarget + " containment check")
+	} else if branch != "" && branch != defaultBranch {
+		if err := requireBranchTipContained(ctx, sctx, branchTarget); err != nil {
 			return nil, err
 		}
-		for _, target := range targets {
-			var err error
-			if merging {
-				err = mergeWithAgent(ctx, sctx, target)
-			} else {
-				err = rebaseWithAgent(ctx, sctx, target)
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		outcome, err := updateHeadSHA(ctx, sctx)
-		if err == nil {
-			if sctx.Run.HeadSHA == before {
-				outcome.FixSummary = NoChangesAppliedSummary
-				sctx.Log("no changes applied: branch already up to date")
-			} else {
-				outcome.FixSummary = changesAppliedSummary
-				if merging {
-					sctx.Log("merged upstream into branch")
-				} else {
-					sctx.Log("rebased branch onto upstream")
-				}
-			}
-		}
-		return outcome, err
 	}
-
-	// Normal mode: try all integrations, track which targets had conflicts
-	var conflictTargets []string
-	var conflictFindings []Finding
-	for _, target := range targets {
-		var conflictFiles []string
-		var err error
-		if merging {
-			conflictFiles, err = tryMerge(ctx, sctx, target)
-		} else {
-			conflictFiles, err = tryRebase(ctx, sctx, target)
-		}
-		if err != nil {
+	if branch != defaultBranch {
+		if err := checkMergesWithBase(ctx, sctx, "origin/"+defaultBranch); err != nil {
 			return nil, err
 		}
-		if len(conflictFiles) > 0 {
-			conflictTargets = append(conflictTargets, target)
-			for _, file := range conflictFiles {
-				conflictFindings = append(conflictFindings, Finding{
-					Severity:    "warning",
-					File:        file,
-					Description: fmt.Sprintf("merge conflict %s %s", integrationVerb(merging), target),
-				})
-			}
+	}
+	// The base tip this check verified against is a resume fence fact: a later
+	// run started by the coding agent's fix resumes this one only when its own
+	// base check sees the same tip (pipeline/resume.go).
+	if tip, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", "origin/"+defaultBranch); err == nil && sctx.DB != nil {
+		if err := sctx.DB.SetRunBaseTip(sctx.Run.ID, tip); err != nil {
+			sctx.LogFile(fmt.Sprintf("warning: could not record the base tip: %v", err))
 		}
 	}
-
-	if len(conflictTargets) > 0 {
-		summary := fmt.Sprintf("conflict %s %s", integrationVerb(merging), strings.Join(conflictTargets, ", "))
-		findingsJSON, _ := json.Marshal(Findings{Items: dedupeRebaseFindings(conflictFindings), Summary: summary})
-		return &pipeline.StepOutcome{
-			NeedsApproval: true,
-			AutoFixable:   true,
-			Findings:      string(findingsJSON),
-		}, nil
-	}
-
 	return updateHeadSHA(ctx, sctx)
 }
 
-// rebaseTargets returns the ordered list of refs to rebase onto.
-func rebaseTargets(branch, defaultBranch string) []string {
-	return rebaseTargetsForBranch(branch, defaultBranch, "origin/"+branch)
-}
-
-func rebaseTargetsForBranch(branch, defaultBranch, branchTarget string) []string {
-	var targets []string
-	if branch != "" && branch != defaultBranch {
-		targets = append(targets, branchTarget)
-	}
-	if branch != defaultBranch {
-		targets = append(targets, "origin/"+defaultBranch)
-	}
-	return targets
-}
-
-// forcePushRebaseTargets returns rebase targets for a force push. The pushed
-// branch target is skipped because it may contain autofix commits from prior
-// pipeline runs that the force push intended to discard.
-func forcePushRebaseTargets(branch, defaultBranch string) []string {
-	if branch == defaultBranch {
+// requireBranchTipContained fails the run when the push branch's remote tip
+// carries commits the pushed head does not contain - typically the Document
+// step's edits from an earlier run that the coding agent never synced. The
+// pipeline does not rebase the head onto that tip; the coding agent syncs.
+// A head strictly behind the tip is fast-forwarded to it, which adds no
+// content the published branch does not already carry.
+func requireBranchTipContained(ctx context.Context, sctx *pipeline.StepContext, tipRef string) error {
+	if _, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", tipRef); err != nil {
 		return nil
 	}
-	return []string{"origin/" + defaultBranch}
+	if isAncestor(ctx, sctx.WorkDir, tipRef, "HEAD") {
+		return nil
+	}
+	if isAncestor(ctx, sctx.WorkDir, "HEAD", tipRef) {
+		sctx.Log(fmt.Sprintf("fast-forwarding to %s", tipRef))
+		if _, err := git.Run(ctx, sctx.WorkDir, "reset", "--hard", tipRef); err != nil {
+			return fmt.Errorf("fast-forward to %s: %w", tipRef, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s has commits this head does not contain (for example the Document step's edits from an earlier run): run `no-mistakes axi sync`, bring them into your branch yourself, commit, and re-attach", tipRef)
+}
+
+// checkMergesWithBase is the dry merge both ends of the pipeline run (the base
+// check here and again before Push): a conflict with the base fails the run
+// and names what the coding agent must do, because No Mistakes never merges
+// the base into the change itself.
+func checkMergesWithBase(ctx context.Context, sctx *pipeline.StepContext, baseRef string) error {
+	if _, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", baseRef); err != nil {
+		return nil
+	}
+	if isAncestor(ctx, sctx.WorkDir, baseRef, "HEAD") {
+		return nil
+	}
+	conflicts, err := git.MergeConflicts(ctx, sctx.WorkDir, baseRef, "HEAD")
+	if err != nil {
+		return fmt.Errorf("dry-merge %s: %w", baseRef, err)
+	}
+	if len(conflicts) == 0 {
+		sctx.Log(fmt.Sprintf("merges cleanly with %s", baseRef))
+		return nil
+	}
+	return fmt.Errorf("merge conflict with %s in %s: merge %s into your branch, resolve the conflict, commit, and re-attach", baseRef, strings.Join(conflicts, ", "), baseRef)
 }
 
 // effectivePRBaseBranch resolves the branch used as the integration base for
@@ -297,13 +262,6 @@ func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepCo
 		"branch carries %d commit(s) that exist on your local %s branch but were never pushed to origin/%s; these may be unintended bundled work (%s):\n- %s\n\nConfirm these commits belong in this PR before approving, or manually separate the intended work onto origin/%s before gating.",
 		len(commits), defaultBranch, defaultBranch, fileEvidence, strings.Join(commits, "\n- "), defaultBranch,
 	)
-	fixSummary := ""
-	if sctx.Fixing {
-		fixSummary = NoChangesAppliedSummary
-		const explanation = "no changes applied: bundled local-default commits require manual separation or explicit approval"
-		description += "\n\n" + explanation + "; the rebase conflict resolver cannot safely select commits to discard."
-		sctx.Log(explanation)
-	}
 	findingsJSON, _ := json.Marshal(Findings{
 		Items: []Finding{{
 			Severity:    "warning",
@@ -319,9 +277,7 @@ func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepCo
 	})
 	return &pipeline.StepOutcome{
 		NeedsApproval: true,
-		AutoFixable:   false,
 		Findings:      string(findingsJSON),
-		FixSummary:    fixSummary,
 	}
 }
 
@@ -342,8 +298,7 @@ func remoteDefaultBranchAdvanced(ctx context.Context, workDir, defaultBranch, ba
 }
 
 // isForcePush returns true when the current push is non-fast-forward relative
-// to the previous push (baseSHA). This indicates the user explicitly rewrote
-// history and the pipeline should treat the new HEAD as authoritative.
+// to the previous push (baseSHA), against origin.
 func isForcePush(ctx context.Context, workDir, branch, baseSHA string) bool {
 	localRef := ""
 	if branch != "" {
@@ -398,411 +353,8 @@ func isRemoteBranchRewritten(ctx context.Context, workDir, remoteRef string) boo
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
 }
 
-// tryRebase attempts a rebase onto targetRef. Returns conflicted files when the
-// rebase stops on merge conflicts. The rebase is aborted before returning.
-func tryRebase(ctx context.Context, sctx *pipeline.StepContext, targetRef string) ([]string, error) {
-	skip, err := shouldSkipRebase(ctx, sctx, targetRef)
-	if err != nil {
-		return nil, err
-	}
-	if skip {
-		return nil, nil
-	}
-
-	sctx.Log(fmt.Sprintf("rebasing onto %s...", targetRef))
-	if _, err := git.Run(ctx, sctx.WorkDir, "rebase", targetRef); err != nil {
-		conflictFiles := rebaseConflictFiles(ctx, sctx.WorkDir)
-		_, _ = git.Run(ctx, sctx.WorkDir, "rebase", "--abort")
-
-		if len(conflictFiles) == 0 {
-			return nil, fmt.Errorf("rebase onto %s: %w", targetRef, err)
-		}
-		return conflictFiles, nil
-	}
-	return nil, nil
-}
-
-// rebaseWithAgent performs a rebase and uses the agent to resolve any conflicts.
-func rebaseWithAgent(ctx context.Context, sctx *pipeline.StepContext, targetRef string) error {
-	skip, err := shouldSkipRebase(ctx, sctx, targetRef)
-	if err != nil {
-		return err
-	}
-	if skip {
-		return nil
-	}
-
-	sctx.Log(fmt.Sprintf("rebasing onto %s...", targetRef))
-	if _, err := git.Run(ctx, sctx.WorkDir, "rebase", targetRef); err == nil {
-		return nil
-	}
-
-	if len(rebaseConflictFiles(ctx, sctx.WorkDir)) == 0 {
-		_, _ = git.Run(ctx, sctx.WorkDir, "rebase", "--abort")
-		return fmt.Errorf("rebase onto %s failed (no conflicts detected)", targetRef)
-	}
-	sctx.Log("conflicts detected, asking agent to resolve...")
-	conflictFiles := rebaseConflictFiles(ctx, sctx.WorkDir)
-
-	prompt := fmt.Sprintf(
-		`Resolve git rebase conflicts. The rebase of the current branch onto %s has conflicts.
-
-Current conflicted files:
-- %s
-
-Instructions:
-- Find all conflicting files and resolve the conflict markers (<<<<<<< ======= >>>>>>>).
-- After resolving each file, stage it with: git add <file>
-- After all conflicts are resolved, run: git rebase --continue
-- If additional conflicts arise during rebase --continue, resolve those too.
-- Do not modify any files that don't have conflicts.
-- Preserve the intent of both the current branch changes and the upstream changes.
-- Return JSON with a single "summary" field describing what you resolved.
-- Keep the summary under 10 words.`,
-		targetRef,
-		strings.Join(conflictFiles, "\n- "),
-	)
-	prompt += "\n" + agent.MemoryFilesConflictRule
-	if sctx.PreviousFindings != "" {
-		prompt += "\n\nPrevious findings:\n" + sctx.PreviousFindings
-	}
-	prompt += userIntentPromptSection(sctx)
-	prompt += executionContextPromptSection(sctx.WorkDir)
-	prompt = testguidance.LateRepairPrompt(string(types.StepRebase), prompt)
-
-	_, err = sctx.RunAgentContext(ctx, agent.RunOpts{
-		Prompt:     prompt,
-		CWD:        sctx.WorkDir,
-		JSONSchema: commitSummarySchema,
-		OnChunk:    sctx.LogChunk,
-	})
-	if err != nil {
-		_, _ = git.Run(ctx, sctx.WorkDir, "rebase", "--abort")
-		return fmt.Errorf("agent resolve conflicts: %w", err)
-	}
-
-	// Verify rebase completed (no rebase still in progress)
-	if rebaseInProgress(ctx, sctx.WorkDir) {
-		_, _ = git.Run(ctx, sctx.WorkDir, "rebase", "--abort")
-		return fmt.Errorf("agent did not complete the rebase")
-	}
-
-	return nil
-}
-
-// mergesMovedBase reports whether this run integrates a moved base with a merge
-// commit instead of rebasing onto it. The value is resolved config
-// (rebase.strategy), trusted-only for a repository, and defaults to rebasing.
-func mergesMovedBase(sctx *pipeline.StepContext) bool {
-	return sctx.Config != nil && sctx.Config.Rebase.Strategy == config.RebaseStrategyMerge
-}
-
-// integrationVerb names the shape in log lines and findings, so a run reads as
-// what it actually did rather than as the step's historical name.
-func integrationVerb(merging bool) string {
-	if merging {
-		return "merging"
-	}
-	return "rebasing onto"
-}
-
-// mergeArgs builds the merge invocation. --no-ff is deliberate even though
-// shouldSkipRebase already fast-forwards the strictly-behind case separately:
-// the whole point of this strategy is that the integration leaves a commit with
-// TWO parents behind, so whether a conflict resolution dropped content one side
-// introduced stays decidable afterwards from outside the pipeline. A merge that
-// silently fast-forwarded would leave nothing to compare.
-// --no-edit keeps git's own "Merge remote-tracking branch 'origin/main' into
-// <branch>" subject rather than inventing a second convention for the same
-// commit.
-func mergeArgs(targetRef string) []string {
-	return []string{"merge", "--no-ff", "--no-edit", targetRef}
-}
-
-// tryMerge is merge mode's counterpart to tryRebase: it attempts to merge
-// targetRef into the branch and returns the conflicted files when the merge
-// stops on conflicts, aborting before returning.
-func tryMerge(ctx context.Context, sctx *pipeline.StepContext, targetRef string) ([]string, error) {
-	skip, err := shouldSkipRebase(ctx, sctx, targetRef)
-	if err != nil {
-		return nil, err
-	}
-	if skip {
-		return nil, nil
-	}
-
-	sctx.Log(fmt.Sprintf("merging %s...", targetRef))
-	if _, err := git.Run(ctx, sctx.WorkDir, mergeArgs(targetRef)...); err != nil {
-		conflictFiles := rebaseConflictFiles(ctx, sctx.WorkDir)
-		_, _ = git.Run(ctx, sctx.WorkDir, "merge", "--abort")
-
-		if len(conflictFiles) == 0 {
-			return nil, fmt.Errorf("merge %s: %w", targetRef, err)
-		}
-		return conflictFiles, nil
-	}
-	return nil, nil
-}
-
-// mergeWithAgent is merge mode's counterpart to rebaseWithAgent: it merges
-// targetRef into the branch and hands any conflicts to the agent.
-//
-// The resolution prompt differs from the rebase one in the constraint it
-// carries. "Minimal necessary changes" is satisfied by deleting whichever side
-// is in the way, and a rebase leaves no evidence that anything was deleted. A
-// merge commit does, so the prompt asks for the resolution that commit can
-// actually be audited against: keep what both sides introduced.
-func mergeWithAgent(ctx context.Context, sctx *pipeline.StepContext, targetRef string) error {
-	skip, err := shouldSkipRebase(ctx, sctx, targetRef)
-	if err != nil {
-		return err
-	}
-	if skip {
-		return nil
-	}
-
-	// Snapshot what the merge must prove before it runs. The target is pinned
-	// to a SHA here rather than checked by refname afterwards because an agent
-	// that fetches while resolving can advance the ref under us and fail a
-	// merge that actually landed.
-	preMergeHead, err := git.HeadSHA(ctx, sctx.WorkDir)
-	if err != nil {
-		return fmt.Errorf("get pre-merge head: %w", err)
-	}
-	targetSHA, err := git.Run(ctx, sctx.WorkDir, "rev-parse", targetRef)
-	if err != nil {
-		return fmt.Errorf("get target head %s: %w", targetRef, err)
-	}
-
-	sctx.Log(fmt.Sprintf("merging %s...", targetRef))
-	if _, err := git.Run(ctx, sctx.WorkDir, mergeArgs(targetRef)...); err == nil {
-		return nil
-	}
-
-	conflictFiles := rebaseConflictFiles(ctx, sctx.WorkDir)
-	if len(conflictFiles) == 0 {
-		_, _ = git.Run(ctx, sctx.WorkDir, "merge", "--abort")
-		return fmt.Errorf("merge %s failed (no conflicts detected)", targetRef)
-	}
-	sctx.Log("conflicts detected, asking agent to resolve...")
-
-	prompt := fmt.Sprintf(
-		`Resolve git merge conflicts. Merging %s into the current branch has conflicts.
-
-Current conflicted files:
-- %s
-
-Instructions:
-- Find all conflicting files and resolve the conflict markers (<<<<<<< ======= >>>>>>>).
-- Resolve ADDITIVELY. Keep both sides' introduced content; never delete content one side introduced to make the merge apply. Where both sides changed the same lines, combine them so neither side's contribution is lost.
-- Only where the two sides are genuinely mutually exclusive may one supersede the other, and then say which and why in the summary.
-- After resolving each file, stage it with: git add <file>
-- After all conflicts are resolved, conclude the merge with: git commit --no-edit
-- Do not modify any files that don't have conflicts.
-- Preserve the intent of both the current branch changes and the upstream changes.
-- Return JSON with a single "summary" field describing what you resolved.
-- Keep the summary under 10 words.`,
-		targetRef,
-		strings.Join(conflictFiles, "\n- "),
-	)
-	prompt += "\n" + agent.MemoryFilesConflictRule
-	if sctx.PreviousFindings != "" {
-		prompt += "\n\nPrevious findings:\n" + sctx.PreviousFindings
-	}
-	prompt += userIntentPromptSection(sctx)
-	prompt += executionContextPromptSection(sctx.WorkDir)
-	prompt = testguidance.LateRepairPrompt(string(types.StepRebase), prompt)
-
-	_, err = sctx.RunAgentContext(ctx, agent.RunOpts{
-		Prompt:     prompt,
-		CWD:        sctx.WorkDir,
-		JSONSchema: commitSummarySchema,
-		OnChunk:    sctx.LogChunk,
-	})
-	if err != nil {
-		_, _ = git.Run(ctx, sctx.WorkDir, "merge", "--abort")
-		return fmt.Errorf("agent resolve conflicts: %w", err)
-	}
-
-	// An unconcluded merge would leave MERGE_HEAD set and the index conflicted,
-	// so the run would carry the reviewed head forward as if nothing happened.
-	if mergeInProgress(ctx, sctx.WorkDir) {
-		_, _ = git.Run(ctx, sctx.WorkDir, "merge", "--abort")
-		return fmt.Errorf("agent did not complete the merge")
-	}
-
-	// A conflicted rebase is the other way the worktree can be left mid
-	// operation, and git sets no MERGE_HEAD for it: an agent that abandons the
-	// merge and rebases onto the same target hits the same conflict and stops
-	// with rebase state in place. Abort it first, or the restore below would
-	// move HEAD while the interrupted rebase survives underneath it.
-	if rebaseInProgress(ctx, sctx.WorkDir) {
-		_, _ = git.Run(ctx, sctx.WorkDir, "rebase", "--abort")
-		return restorePreMergeHead(ctx, sctx, preMergeHead, fmt.Errorf("agent did not merge %s into the branch: a rebase was left in progress", targetRef))
-	}
-
-	// Concluded is not the same as merged. Requiring HEAD to have moved and to
-	// carry BOTH snapshots proves a merge happened, because shouldSkipRebase
-	// has already returned early unless preMergeHead and targetSHA are
-	// divergent: two divergent commits can only both be ancestors of HEAD if
-	// some commit in its history has two parents joining those lines. It also
-	// proves the reviewed head itself was not rewritten, which target ancestry
-	// alone never did and which the CI continuity rule and the attestation's
-	// head binding both depend on. Every way of ending the conflict without
-	// merging fails it: `git merge --abort` leaves HEAD where it was, and a
-	// rebase or a `git reset --hard` onto the target drops the reviewed head
-	// out of the history.
-	head, err := git.HeadSHA(ctx, sctx.WorkDir)
-	if err != nil {
-		return restorePreMergeHead(ctx, sctx, preMergeHead, fmt.Errorf("get merged head: %w", err))
-	}
-	if head == preMergeHead {
-		return restorePreMergeHead(ctx, sctx, preMergeHead, fmt.Errorf("agent did not merge %s into the branch: the branch is still at %s", targetRef, preMergeHead))
-	}
-	if !isAncestor(ctx, sctx.WorkDir, preMergeHead, head) {
-		return restorePreMergeHead(ctx, sctx, preMergeHead, fmt.Errorf("agent did not merge %s into the branch: the reviewed head %s is not in %s", targetRef, preMergeHead, head))
-	}
-	if !isAncestor(ctx, sctx.WorkDir, targetSHA, head) {
-		return restorePreMergeHead(ctx, sctx, preMergeHead, fmt.Errorf("agent did not merge %s into the branch: %s is not in %s", targetRef, targetSHA, head))
-	}
-
-	return nil
-}
-
-// restorePreMergeHead puts the worktree back on the reviewed head before a
-// shape guard's rejection is returned. Without it a rejected merge leaves the
-// branch on whatever the agent actually produced - a rebase of the reviewed
-// head, a reset onto the target, an unrelated commit - and the step fails while
-// the invalid head stays checked out, so any later hand-off, recovery, or
-// retry reads it as the branch's real state.
-//
-// It is fail-closed: a restore that does not land back exactly on
-// preMergeHead with a clean tree is reported as part of the returned error,
-// never swallowed, so nothing is described as recovered that was not.
-func restorePreMergeHead(ctx context.Context, sctx *pipeline.StepContext, preMergeHead string, cause error) error {
-	if _, err := git.Run(ctx, sctx.WorkDir, "reset", "--hard", preMergeHead); err != nil {
-		return fmt.Errorf("%w; restoring the branch to %s failed, the worktree is left at the rejected head: %v", cause, preMergeHead, err)
-	}
-	head, err := git.HeadSHA(ctx, sctx.WorkDir)
-	if err != nil {
-		return fmt.Errorf("%w; restoring the branch to %s could not be verified: %v", cause, preMergeHead, err)
-	}
-	if head != preMergeHead {
-		return fmt.Errorf("%w; restoring the branch to %s left it at %s instead", cause, preMergeHead, head)
-	}
-	// HEAD reading as preMergeHead is not the same as the worktree being back on
-	// it: a reset performed while a rebase is interrupted moves HEAD and leaves
-	// the rebase underneath it, so the restore would otherwise report a
-	// recovery it never performed.
-	//
-	// HEAD ATTACHMENT is deliberately not verified here. The pipeline's run
-	// worktree is created detached (`git worktree add --detach`) and no step
-	// ever checks a branch out in it, so requiring an attached HEAD would
-	// report every correct restore as a failed one. Detachment carries no
-	// signal in this worktree; the reviewed-commit comparison above is what
-	// proves the restore.
-	if rebaseInProgress(ctx, sctx.WorkDir) {
-		return fmt.Errorf("%w; restoring the branch to %s left a rebase in progress", cause, preMergeHead)
-	}
-	return cause
-}
-
-// shouldSkipRebase checks whether a rebase onto targetRef can be skipped.
-// Returns true if targetRef doesn't exist, is already merged, or can be fast-forwarded.
-func shouldSkipRebase(ctx context.Context, sctx *pipeline.StepContext, targetRef string) (bool, error) {
-	if _, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", targetRef); err != nil {
-		return true, nil
-	}
-	localSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
-	if err != nil {
-		return false, fmt.Errorf("get local head: %w", err)
-	}
-	targetSHA, err := git.Run(ctx, sctx.WorkDir, "rev-parse", targetRef)
-	if err != nil {
-		return false, fmt.Errorf("get target head %s: %w", targetRef, err)
-	}
-	if localSHA == targetSHA {
-		sctx.Log(fmt.Sprintf("already up-to-date with %s", targetRef))
-		return true, nil
-	}
-	if _, err := git.Run(ctx, sctx.WorkDir, "merge-base", "--is-ancestor", targetRef, "HEAD"); err == nil {
-		sctx.Log(fmt.Sprintf("already ahead of %s", targetRef))
-		return true, nil
-	}
-	if _, err := git.Run(ctx, sctx.WorkDir, "merge-base", "--is-ancestor", "HEAD", targetRef); err == nil {
-		sctx.Log(fmt.Sprintf("fast-forwarding to %s", targetRef))
-		if _, err := git.Run(ctx, sctx.WorkDir, "reset", "--hard", targetRef); err != nil {
-			return false, fmt.Errorf("fast-forward to %s: %w", targetRef, err)
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
-// rebaseInProgress returns true if a git rebase is currently in progress.
-func rebaseInProgress(ctx context.Context, workDir string) bool {
-	return gitPathExists(ctx, workDir, "rebase-merge", "rebase-apply")
-}
-
-// mergeInProgress returns true if a git merge is currently in progress -
-// started and not yet concluded by a commit or an abort.
-func mergeInProgress(ctx context.Context, workDir string) bool {
-	return gitPathExists(ctx, workDir, "MERGE_HEAD")
-}
-
-// gitPathExists reports whether any of the named paths exists inside the git
-// directory. It resolves them with git rev-parse --git-path, which works for
-// both regular repos and worktrees (where the git dir is not .git).
-func gitPathExists(ctx context.Context, workDir string, names ...string) bool {
-	for _, name := range names {
-		p, err := git.Run(ctx, workDir, "rev-parse", "--git-path", name)
-		if err != nil {
-			continue
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(workDir, p)
-		}
-		if _, err := os.Stat(p); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
-func rebaseConflictFiles(ctx context.Context, workDir string) []string {
-	out, err := git.Run(ctx, workDir, "diff", "--name-only", "--diff-filter=U")
-	if err != nil {
-		return nil
-	}
-	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		files = append(files, line)
-	}
-	return files
-}
-
-func dedupeRebaseFindings(findings []Finding) []Finding {
-	if len(findings) < 2 {
-		return findings
-	}
-	seen := make(map[string]bool, len(findings))
-	filtered := make([]Finding, 0, len(findings))
-	for _, finding := range findings {
-		key := finding.File + "\x00" + finding.Description
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		filtered = append(filtered, finding)
-	}
-	return filtered
-}
-
-// updateHeadSHA syncs the run's head SHA after rebase and checks for an empty diff.
+// updateHeadSHA syncs the run's head SHA after the base check (a fast-forward
+// may have moved it) and checks for an empty diff.
 // When the branch diff against the default branch is empty, SkipRemaining is set.
 func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)

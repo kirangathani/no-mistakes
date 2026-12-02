@@ -33,7 +33,6 @@ agent_config:
   pi: {model: default-model, effort: high}
 review_agents:
   reviewer: {agent: pi, model: anthropic-vertex/claude-opus-4-8, effort: max}
-  fixer: {agent: pi, model: google-vertex/gemini-3.8-flash, effort: max}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -48,9 +47,9 @@ review_agents:
 	defer ag.Close()
 	for _, tc := range []struct{ purpose, model, effort string }{
 		{"review", "anthropic-vertex/claude-opus-4-8", "max"},
-		{"review-fix", "google-vertex/gemini-3.8-flash", "max"},
-		{"review", "anthropic-vertex/claude-opus-4-8", "max"},
 		{"test-evidence", "default-model", "high"},
+		{"review-coverage", "anthropic-vertex/claude-opus-4-8", "max"},
+		{"document", "default-model", "high"},
 	} {
 		_, err := ag.Run(context.Background(), agent.RunOpts{Purpose: tc.purpose, Prompt: "hello", CWD: dir})
 		if err != nil {
@@ -77,9 +76,9 @@ func TestPipelineReviewRoleFailsClosed(t *testing.T) {
 	}
 }
 
-// reviewRoleProbeStep drives one review turn and one review-fix turn through the
+// reviewRoleProbeStep drives one review turn and one non-review turn through the
 // pipeline agent the executor was given, so a test can observe which harness
-// profile each role resolved to. Sessions are deliberately not used: pi requires
+// profile each resolved to. Sessions are deliberately not used: pi requires
 // a session-id header when resuming, which the fake binary does not emit.
 type reviewRoleProbeStep struct{}
 
@@ -89,7 +88,7 @@ func (s *reviewRoleProbeStep) Execute(sctx *pipeline.StepContext) (*pipeline.Ste
 	if _, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Purpose: "review", Prompt: "review", CWD: sctx.WorkDir}); err != nil {
 		return nil, err
 	}
-	if _, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Purpose: "review-fix", Prompt: "fix", CWD: sctx.WorkDir}); err != nil {
+	if _, err := sctx.RunAgentContext(sctx.Ctx, agent.RunOpts{Purpose: "test-evidence", Prompt: "evidence", CWD: sctx.WorkDir}); err != nil {
 		return nil, err
 	}
 	return &pipeline.StepOutcome{}, nil
@@ -115,9 +114,9 @@ func writeCapturingPiAgent(t *testing.T, dir, capturePath string) string {
 // TestPushReceivedRoutesReviewRolesToIndependentProfiles is the behavioral
 // regression for review-role routing on the NORMAL push start path
 // (HandlePushReceived -> startRun -> startRunWithIntentSourceLocked), which used
-// to build the pipeline agent inline and never apply WithReviewAgents. Both role
-// models can only appear in the captured argv if that wrapper is applied on this
-// path; before the fix both review-loop turns ran on the default profile.
+// to build the pipeline agent inline and never apply the review-role wrapper. The
+// reviewer model can only appear in the captured argv if that wrapper is applied
+// on this path; before the fix the review turn ran on the default profile.
 func TestPushReceivedRoutesReviewRolesToIndependentProfiles(t *testing.T) {
 	capturePath := filepath.Join(t.TempDir(), "pi-argv.log")
 	piBin := writeCapturingPiAgent(t, t.TempDir(), capturePath)
@@ -130,8 +129,7 @@ func TestPushReceivedRoutesReviewRolesToIndependentProfiles(t *testing.T) {
 		"agent_path_override:\n  pi: " + piBin + "\n" +
 		"agent_config:\n  pi: {model: default-model, effort: high}\n" +
 		"review_agents:\n" +
-		"  reviewer: {agent: pi, model: anthropic-vertex/claude-opus-4-8, effort: max}\n" +
-		"  fixer: {agent: pi, model: google-vertex/gemini-3.8-flash, effort: max}\n"
+		"  reviewer: {agent: pi, model: anthropic-vertex/claude-opus-4-8, effort: max}\n"
 	if err := os.WriteFile(p.ConfigFile(), []byte(configYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +168,7 @@ func TestPushReceivedRoutesReviewRolesToIndependentProfiles(t *testing.T) {
 	got := string(argv)
 	for role, want := range map[string]string{
 		"reviewer": "--model anthropic-vertex/claude-opus-4-8",
-		"fixer":    "--model google-vertex/gemini-3.8-flash",
+		"default":  "--model default-model",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("%s profile not routed on push start path; argv = %q missing %q", role, got, want)
@@ -190,8 +188,8 @@ func TestPipelineReviewRolesHandOverAtConfiguredRound(t *testing.T) {
 agent_config:
   pi: {model: default-model, effort: high}
 review_agents:
-  fixer: {agent: pi, model: strong-fix-model, effort: max}
-  fixer_after_round: {agent: pi, model: cheap-fix-model, after_round: 2}
+  reviewer: {agent: pi, model: strong-review-model, effort: max}
+  reviewer_after_round: {agent: pi, model: cheap-review-model, after_round: 2}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -205,12 +203,12 @@ review_agents:
 	}
 	defer ag.Close()
 
-	// after_round: 2 keeps rounds 1-2 on the strong fixer; round 3 and later
+	// after_round: 2 keeps rounds 1-2 on the strong reviewer; round 3 and later
 	// fall to the cheaper one. Round 0 is an invocation the pipeline did not
 	// number and must not be routed by a guessed round.
-	want := []string{"strong-fix-model", "strong-fix-model", "cheap-fix-model", "cheap-fix-model", "strong-fix-model"}
+	want := []string{"strong-review-model", "strong-review-model", "cheap-review-model", "cheap-review-model", "strong-review-model"}
 	for _, round := range []int{1, 2, 3, 9, 0} {
-		if _, err := ag.Run(context.Background(), agent.RunOpts{Purpose: "review-fix", Round: round, Prompt: "hello", CWD: dir}); err != nil {
+		if _, err := ag.Run(context.Background(), agent.RunOpts{Purpose: "review", Round: round, Prompt: "hello", CWD: dir}); err != nil {
 			t.Fatal(err)
 		}
 	}

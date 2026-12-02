@@ -17,18 +17,13 @@ func TestExecutor_BindsUncertifiedRangeOntoInitialReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gotFrom, gotTo, gotSource string
-	var fixing bool
 	step := &adaptiveCallStep{name: types.StepReview, fn: func(sctx *StepContext) (*StepOutcome, error) {
 		gotFrom, gotTo, gotSource = sctx.UncertifiedFromSHA, sctx.UncertifiedToSHA, sctx.UncertifiedSourceRunID
-		fixing = sctx.Fixing
 		return &StepOutcome{ReviewApprovedHeadSHA: run.HeadSHA}, nil
 	}}
 	exec := NewExecutor(database, p, &config.Config{}, nil, []Step{step}, nil)
 	if err := exec.Execute(context.Background(), run, repo, t.TempDir()); err != nil {
 		t.Fatal(err)
-	}
-	if fixing {
-		t.Fatal("initial review ran in fix mode")
 	}
 	if gotFrom != "from-sha" || gotTo != run.HeadSHA || gotSource != "source-run" {
 		t.Fatalf("initial review bound from=%q to=%q source=%q", gotFrom, gotTo, gotSource)
@@ -96,25 +91,6 @@ func TestBindUncertifiedPipelineRange_MissingFromGateWarnsAndContinues(t *testin
 	}
 }
 
-func TestBindUncertifiedPipelineRange_DoesNotBindWhileFixing(t *testing.T) {
-	database, _, run, repo := setupTest(t)
-	if err := database.UpsertUncertifiedPipelineRange(repo.ID, run.Branch, "from-sha", run.HeadSHA, "source-run"); err != nil {
-		t.Fatal(err)
-	}
-	sctx := &StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     run,
-		WorkDir: t.TempDir(),
-		Fixing:  true,
-	}
-	BindUncertifiedPipelineRange(sctx)
-	if sctx.UncertifiedToSHA != "" {
-		t.Fatalf("fixing review bound uncertified range %q", sctx.UncertifiedToSHA)
-	}
-}
-
 func TestApprovedReview_ClearsUncertifiedRange(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	if err := database.UpsertUncertifiedPipelineRange(repo.ID, run.Branch, "from-sha", run.HeadSHA, run.ID); err != nil {
@@ -158,7 +134,7 @@ func TestParkedReview_DoesNotClearUncertifiedRange(t *testing.T) {
 	if got == nil || got.ToSHA != run.HeadSHA {
 		t.Fatalf("parked review cleared uncertified range: %#v", got)
 	}
-	if err := exec.Respond(types.StepReview, types.ActionAbort, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAbort); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -250,131 +226,6 @@ func TestApprovedReview_DoesNotClearWhenApprovedHeadIsNotDescendant(t *testing.T
 	}
 	if got == nil || got.FromSHA != fromSHA || got.ToSHA != toSHA {
 		t.Fatalf("non-descendant approved head cleared or rewrote range: %#v", got)
-	}
-}
-
-func TestPersistUncertifiedPipelineRange_KeepsFromSHAAcrossRunsOnSameLineage(t *testing.T) {
-	database, _, runA, repo := setupTest(t)
-	dir := t.TempDir()
-	initGitRepo(t, dir)
-	h0 := currentSHA(t, dir)
-	writeTestFile(t, dir, "fix-a.txt", "a\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "fixer a")
-	h1 := currentSHA(t, dir)
-	writeTestFile(t, dir, "fix-b.txt", "b\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "fixer b")
-	h2 := currentSHA(t, dir)
-
-	PersistUncertifiedPipelineRange(&StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     runA,
-		WorkDir: dir,
-	}, h0, h1)
-
-	runB, err := database.InsertRun(repo.ID, runA.Branch, h2, "base")
-	if err != nil {
-		t.Fatal(err)
-	}
-	PersistUncertifiedPipelineRange(&StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     runB,
-		WorkDir: dir,
-	}, h1, h2)
-
-	got, err := database.GetUncertifiedPipelineRange(repo.ID, runA.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == nil || got.FromSHA != h0 || got.ToSHA != h2 || got.SourceRunID != runB.ID {
-		t.Fatalf("cross-run persist = %#v, want from=%s to=%s source=%s", got, h0, h2, runB.ID)
-	}
-}
-
-func TestPersistUncertifiedPipelineRange_KeepsFromSHAOnSameRun(t *testing.T) {
-	database, _, run, repo := setupTest(t)
-	dir := t.TempDir()
-	initGitRepo(t, dir)
-	h0 := currentSHA(t, dir)
-	writeTestFile(t, dir, "fix-1.txt", "1\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "fixer 1")
-	h1 := currentSHA(t, dir)
-	writeTestFile(t, dir, "fix-2.txt", "2\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "fixer 2")
-	h2 := currentSHA(t, dir)
-
-	sctx := &StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     run,
-		WorkDir: dir,
-	}
-	PersistUncertifiedPipelineRange(sctx, h0, h1)
-	PersistUncertifiedPipelineRange(sctx, h1, h2)
-
-	got, err := database.GetUncertifiedPipelineRange(repo.ID, run.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == nil || got.FromSHA != h0 || got.ToSHA != h2 || got.SourceRunID != run.ID {
-		t.Fatalf("same-run persist = %#v, want from=%s to=%s source=%s", got, h0, h2, run.ID)
-	}
-}
-
-func TestPersistUncertifiedPipelineRange_ReplacesRangeWhenHistoryDiverged(t *testing.T) {
-	database, _, runA, repo := setupTest(t)
-	dir := t.TempDir()
-	initGitRepo(t, dir)
-	h0 := currentSHA(t, dir)
-	writeTestFile(t, dir, "line-a.txt", "a\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "line a")
-	h1 := currentSHA(t, dir)
-
-	PersistUncertifiedPipelineRange(&StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     runA,
-		WorkDir: dir,
-	}, h0, h1)
-
-	execGit(t, dir, "checkout", "-b", "diverged", h0)
-	writeTestFile(t, dir, "line-c.txt", "c\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "line c")
-	hC := currentSHA(t, dir)
-	writeTestFile(t, dir, "line-d.txt", "d\n")
-	execGit(t, dir, "add", ".")
-	execGit(t, dir, "commit", "-m", "line d")
-	hD := currentSHA(t, dir)
-
-	runB, err := database.InsertRun(repo.ID, runA.Branch, hD, "base")
-	if err != nil {
-		t.Fatal(err)
-	}
-	PersistUncertifiedPipelineRange(&StepContext{
-		Ctx:     context.Background(),
-		DB:      database,
-		Repo:    repo,
-		Run:     runB,
-		WorkDir: dir,
-	}, hC, hD)
-
-	got, err := database.GetUncertifiedPipelineRange(repo.ID, runA.Branch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == nil || got.FromSHA != hC || got.ToSHA != hD || got.SourceRunID != runB.ID {
-		t.Fatalf("diverged persist = %#v, want from=%s to=%s source=%s", got, hC, hD, runB.ID)
 	}
 }
 

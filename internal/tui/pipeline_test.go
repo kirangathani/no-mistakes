@@ -289,43 +289,49 @@ func TestRenderPipelineView_FixingStatusOmitsAgentFixingLabel(t *testing.T) {
 }
 
 func TestRenderApprovalActions_FormatWithSeparator(t *testing.T) {
-	out := stripANSI(renderApprovalActions(true, true, false, 5, 5, false, true, true, false))
+	out := stripANSI(renderApprovalActions(true, false, true, true, false, false))
 	// Keys should not be bracket-wrapped - design uses "a approve" not "[a] approve".
 	if strings.Contains(out, "[a]") {
 		t.Error("expected bare key format 'a approve', not '[a] approve'")
 	}
-	// Should have │ separator between primary actions and selection actions.
+	// Should have │ separator between primary actions and diff navigation.
 	if !strings.Contains(out, "│") {
-		t.Error("expected │ separator between primary and selection action groups")
+		t.Error("expected │ separator between primary and navigation action groups")
 	}
-	// Selection actions should use ␣ for space.
-	if !strings.Contains(out, "toggle") {
-		t.Error("expected toggle in selection actions")
+	if !strings.Contains(out, "n next") {
+		t.Error("expected n next in diff navigation actions")
 	}
 }
 
-func TestRenderApprovalActions_NoSelectionActions(t *testing.T) {
-	out := stripANSI(renderApprovalActions(false, true, false, 5, 5, false, true, true, false))
-	// Without selection actions, no │ separator should appear.
+func TestRenderApprovalActions_NoSeparatorInFindingsMode(t *testing.T) {
+	out := stripANSI(renderApprovalActions(false, false, true, true, false, false))
+	// Without diff navigation, no │ separator should appear.
 	if strings.Contains(out, "│") {
-		t.Error("expected no │ separator when no selection actions")
+		t.Error("expected no │ separator in findings mode")
 	}
 	if strings.Contains(out, "toggle") {
 		t.Error("expected no selection actions")
 	}
 }
 
-func TestRenderPipelineView_HidesFixActionWhenDisabled(t *testing.T) {
+func TestRenderActionBar_RetryOnlyAtRetryGates(t *testing.T) {
 	run := testRun()
 	run.Steps[0].Status = types.StepStatusAwaitingApproval
 
 	// Action bar is now rendered outside the pipeline box per DESIGN.md.
-	out := stripANSI(renderActionBar(run.Steps, true, false, false, 0, 5, false, true, true, false))
+	out := stripANSI(renderActionBar(run.Steps, false, false, true, true, false, false))
 	if strings.Contains(out, "f fix") {
-		t.Fatal("expected fix action to be hidden when disabled")
+		t.Fatal("there is no fix action: the coding agent fixes and re-attaches")
 	}
-	if !strings.Contains(out, "toggle") {
-		t.Fatal("expected selection controls when findings are present")
+	if strings.Contains(out, "r retry") {
+		t.Fatal("expected retry to be hidden at an ordinary gate")
+	}
+	out = stripANSI(renderActionBar(run.Steps, false, false, true, true, false, true))
+	if !strings.Contains(out, "r retry") {
+		t.Fatalf("expected retry at a retry gate, got:\n%s", out)
+	}
+	if !strings.Contains(out, "a approve") || !strings.Contains(out, "s skip") {
+		t.Fatalf("expected approve and skip to stay available at a retry gate, got:\n%s", out)
 	}
 }
 

@@ -15,20 +15,18 @@ var ErrFatalGateReconciliation = errors.New("fatal gate reconciliation")
 
 // StepContext provides shared resources to pipeline steps during execution.
 type StepContext struct {
-	Ctx              context.Context
-	Run              *db.Run
-	Repo             *db.Repo
-	WorkDir          string
-	GateDir          string
-	Agent            agent.Agent
-	Config           *config.Config
-	ForgeContext     *forgecontext.Context
-	DB               *db.DB
-	Log              func(string) // discrete log line (newline-terminated, user-visible + file)
-	LogChunk         func(string) // raw streaming chunk (user-visible + file)
-	LogFile          func(string) // file-only log callback (not shown to user)
-	Fixing           bool         // true when re-executing after a "fix" action
-	SkipFixExecution bool         // replay an already-completed fix round's review turn only
+	Ctx          context.Context
+	Run          *db.Run
+	Repo         *db.Repo
+	WorkDir      string
+	GateDir      string
+	Agent        agent.Agent
+	Config       *config.Config
+	ForgeContext *forgecontext.Context
+	DB           *db.DB
+	Log          func(string) // discrete log line (newline-terminated, user-visible + file)
+	LogChunk     func(string) // raw streaming chunk (user-visible + file)
+	LogFile      func(string) // file-only log callback (not shown to user)
 	// EvalReplay marks a review driven directly by `eval replay` rather than by
 	// the executor. Replay scores the review's findings against captured gold
 	// and never consumes the reviewed_paths certification, so ReviewStep skips
@@ -43,28 +41,21 @@ type StepContext struct {
 	// round eligible for the deep first review (review.deep), so every later
 	// round, every resumed run, and eval replay keep the single-review contract.
 	FirstReviewRound bool
+	// Resume is set when this run resumes the previous one after the coding
+	// agent's fix commit (resume.go); steps then re-check only what the fix
+	// affects. Nil means validate everything.
+	Resume *ResumeContext
 	// FinalizingAnswers is true when re-executing after a types.ActionAnswer
 	// response: every question the reviewer left open has been answered, and
 	// the step resumes the SAME reviewer session with those answers so it can
-	// finish the pass it parked mid-way.
-	//
-	// The answer itself changes no code, but this CAN be set together with
-	// Fixing, and both answer paths do set both: a question may be asked by a
-	// rereview inside a fix round, whose gate parks as fix_review, and the
-	// answer round has to keep that context or the step's durable status
-	// changes depending on whether a daemon restart happened. SkipFixExecution
-	// is what keeps the fixer from re-running over already-fixed code, and
-	// review.go's `FinalizingAnswers && !Fixing` exists because the
-	// combination is reachable - not to forbid it.
+	// finish the pass it parked mid-way. The answer itself changes no code.
 	FinalizingAnswers     bool
 	ReviewStartingHeadSHA string
 	// CarriedFindings is the outstanding set an ANSWER round carries in, minus
 	// the reviewer's own open-question rows (see answerRoundCarriedFindings),
 	// so the finalize turn re-adjudicates by id only findings it made itself.
 	// Empty on every other round type.
-	CarriedFindings  string
-	PreviousFindings string // JSON findings selected for the current fix round
-	DeferredFindings string // JSON findings left unselected when the current fix round began
+	CarriedFindings string
 	// StepResultID is the DB row ID of the current step's step_results record.
 	// Steps use it to query their own round history for multi-round prompts.
 	StepResultID string
@@ -118,22 +109,14 @@ type StepContext struct {
 	// such run, or when the uncertified-range channel already carries the same
 	// run's rounds.
 	PreviousRunReviewRounds []*db.StepRound
-	// Sessions manages the run's durable review-loop sessions: the fixer's,
-	// which spans its fix turns, and the reviewer's, which spans one review
-	// pass and is dropped before any fix round. Nil runs every invocation cold.
+	// Sessions manages the run's durable review-loop session: the reviewer's,
+	// which spans one review pass (asking turn and finalize turn). Nil runs
+	// every invocation cold.
 	Sessions *RunSessions
-	// Shared carries in-memory run-scoped results one step hands to a later
-	// step in the same run (e.g. the combined document+lint pass).
+	// Shared carries in-memory run-scoped state steps share within one run
+	// (dependency preparation runs once).
 	Shared             *RunShared
 	CIReadinessChanged func(ready, declaredNoCI bool)
-	// MarkRunning tells the executor that a step re-executing as a fix round
-	// has finished its repair and is executing normally again, so the step's
-	// status returns from fixing to running before Execute returns. The CI
-	// step needs it: a fix round that publishes a repair keeps monitoring the
-	// pull request afterwards, and both the TUI's active-CI indicator and the
-	// AXI checks-passed outcome read a running status. Nil in embeddings that
-	// never fix.
-	MarkRunning func() error
 	// OnPRMerged is a best-effort hook after a merged PR state is persisted.
 	// Eval uses it to relabel auto-fix/shipped-unfixed gold; nil is a no-op.
 	OnPRMerged func(ctx context.Context, runID string)
@@ -152,8 +135,7 @@ func (sctx *StepContext) RunAgentSession(role SessionRole, opts agent.RunOpts) (
 
 // StepOutcome is the result of executing a pipeline step.
 type StepOutcome struct {
-	NeedsApproval bool // whether the step pauses for user action
-	AutoFixable   bool
+	NeedsApproval bool   // whether the step pauses for user action
 	Findings      string // JSON findings for TUI display (optional)
 	// ReviewedPaths is the review step's agent-reported coverage record for this
 	// round. It is a positive-verification signal only after the executor
@@ -172,10 +154,6 @@ type StepOutcome struct {
 	Skipped           bool   // mark the step as skipped without failing the run
 	SkipReason        string // automatic PR/CI skip cause; explicit per-run skips leave it empty
 	SkipRemaining     bool   // skip all subsequent steps (e.g. empty diff after rebase)
-	// RestartFrom asks the executor to re-run validation from this earlier step.
-	// CI repairs use it when policy requires revalidation or continuity cannot be
-	// proven, sending the new local head back through review before push.
-	RestartFrom types.StepName
 	// FixSummary, when non-empty, records the result of a fix attempt.
 	FixSummary      string
 	RepairPublished bool

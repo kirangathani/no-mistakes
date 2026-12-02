@@ -60,6 +60,8 @@ func (a *fallbackUsageAgent) Close() error { return nil }
 func TestExecutor_RecordsAgentInvocationsLocally(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	workDir := t.TempDir()
+	// Agent turns go through the no-write guard, which needs a repository.
+	initGitRepo(t, workDir)
 
 	step := &adaptiveCallStep{
 		name: types.StepReview,
@@ -199,7 +201,7 @@ func TestExecutor_AccumulatesParkedDuration(t *testing.T) {
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
 	time.Sleep(50 * time.Millisecond)
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionApprove); err != nil {
 		t.Fatalf("respond: %v", err)
 	}
 	select {

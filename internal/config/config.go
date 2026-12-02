@@ -49,10 +49,14 @@ const (
 	// review or review-fix invocation. Every later invocation derives a fresh
 	// limit, so a stalled agent is bounded without charging the next turn.
 	DefaultReviewAgentTimeout = 30 * time.Minute
-	// DefaultTestAgentTimeout bounds one Test-step agent invocation, including
-	// the post-test evidence-gathering turn and a Test-repair turn, so a stalled
-	// agent cannot leave a run active forever.
+	// DefaultTestAgentTimeout bounds the Screenshots step's agent turn (the
+	// test_agent_timeout key keeps its name), so a stalled agent cannot leave a
+	// run active forever.
 	DefaultTestAgentTimeout = 30 * time.Minute
+	// DefaultCommandTimeout bounds one configured command invocation (lint,
+	// tests, gates, prepare, format). A command that runs past it is
+	// incomplete: never a pass and never a fail (NM-G).
+	DefaultCommandTimeout = 60 * time.Minute
 	// DefaultDaemonConnectTimeout bounds client IPC connection attempts to a
 	// daemon socket that exists but is not accepting connections.
 	DefaultDaemonConnectTimeout = 3 * time.Second
@@ -83,35 +87,6 @@ const (
 	// with an agent round, but they are not free: each one keeps the monitor
 	// polling the same commit, so the budget stays small by construction.
 	MaxCIRerunTransient = 5
-	// DefaultCIRevalidateRepairs is the policy the CI step uses when
-	// ci.revalidate_repairs is unset. It is false because restarting the whole
-	// pipeline at Review for every CI repair is the single most expensive
-	// thing the pipeline can do to a run: it replays Review, Test, Document,
-	// Lint, Push, and PR against the repaired head, so one repair costs
-	// another full agent pass over the whole change. VISION.md's cost
-	// constraint makes that opt-in.
-	//
-	// False does not mean "always publish". It means "publish when it is
-	// provably safe to": a repair is published only when its head is the run's
-	// review-approved commit or a descendant of it, and any repair that cannot
-	// show that - every merge-conflict repair, since a rebase rewrites the
-	// head - revalidates from Review instead. See CI.RevalidateRepairs.
-	DefaultCIRevalidateRepairs = false
-	// RebaseStrategyRebase replays the branch on top of the moved base. It is
-	// the historical behavior and the default.
-	RebaseStrategyRebase = "rebase"
-	// RebaseStrategyMerge integrates the moved base with a merge commit whose
-	// first parent is the branch head the pipeline reviewed.
-	RebaseStrategyMerge = "merge"
-	// DefaultRebaseStrategy is how the rebase step integrates a base branch
-	// that moved under the gated branch when rebase.strategy is unset.
-	//
-	// It is "rebase" because that is what every existing installation already
-	// does: the merge shape changes the commits a run publishes, so it is an
-	// explicit opt-in rather than something a version bump turns on under a
-	// repository that never asked for it. See Rebase.Strategy for what the
-	// merge shape buys.
-	DefaultRebaseStrategy = RebaseStrategyRebase
 	// DefaultEvalMaxCases caps the auto-captured local eval corpus. Cases
 	// share one object pool per repository, so the marginal cost of a case is
 	// its JSON records plus the objects its commits actually introduced, not a
@@ -170,6 +145,7 @@ type GlobalConfig struct {
 	AgentTimeout            time.Duration     `yaml:"-"`
 	ReviewAgentTimeout      time.Duration     `yaml:"-"`
 	TestAgentTimeout        time.Duration     `yaml:"-"`
+	CommandTimeout          time.Duration     `yaml:"-"`
 	DaemonConnectTimeout    time.Duration     `yaml:"-"`
 	BranchSyncRemoteTimeout time.Duration     `yaml:"-"`
 	// GateReconcileInterval / GateReconcileTimeout bound how often and how
@@ -184,8 +160,14 @@ type GlobalConfig struct {
 	// run session-free so the rereview never resumes the session whose
 	// findings prescribed the fixes it certifies. Default true; set
 	// session_reuse: false to force every invocation cold.
-	SessionReuse  bool          `yaml:"-"`
-	ForgeProfiles ForgeProfiles `yaml:"forge_profiles"`
+	SessionReuse bool `yaml:"-"`
+	// ResumeAfterFix (fork-only, default true; resume_after_fix: false turns
+	// it off) lets a run started by the coding agent's fix commit resume the
+	// previous run, re-checking only what the fix affects, instead of
+	// validating from the start. The fence and the
+	// carry rules are owned by internal/pipeline/resume_after_fix.go.
+	ResumeAfterFix bool          `yaml:"-"`
+	ForgeProfiles  ForgeProfiles `yaml:"forge_profiles"`
 	// RepositoryOverrides scopes machine-local commit and PR-title formats to
 	// canonicalized remote host/owner/repository identities.
 	RepositoryOverrides RepositoryOverrides `yaml:"repository_overrides"`
@@ -230,8 +212,10 @@ type globalConfigRaw struct {
 	AgentTimeout            string                     `yaml:"agent_timeout"`
 	ReviewAgentTimeout      string                     `yaml:"review_agent_timeout"`
 	TestAgentTimeout        string                     `yaml:"test_agent_timeout"`
+	CommandTimeout          string                     `yaml:"command_timeout"`
 	LogLevel                string                     `yaml:"log_level"`
 	SessionReuse            *bool                      `yaml:"session_reuse"`
+	ResumeAfterFix          *bool                      `yaml:"resume_after_fix"`
 	AutoFix                 AutoFixRaw                 `yaml:"auto_fix"`
 	CI                      CIRaw                      `yaml:"ci"`
 	Rebase                  RebaseRaw                  `yaml:"rebase"`
@@ -592,16 +576,30 @@ func (c *RepoConfig) UnmarshalYAML(value *yaml.Node) error {
 // Commands holds optional per-repo command overrides.
 type Commands struct {
 	Prepare string `yaml:"prepare"`
-	Lint    string `yaml:"lint"`
-	Test    string `yaml:"test"`
+	// LintProgram is the whole-program lint prong (a type check, say). It runs
+	// first, on all code; when it fails the run stops and Lint (the per-file
+	// prong) does not run, because the fix may touch files Lint would then have
+	// to check again.
+	LintProgram string `yaml:"lint_program"`
+	// Lint is the per-file lint prong. A literal {files} in it is replaced
+	// with the branch's changed (non-deleted) files, each shell-quoted.
+	Lint string `yaml:"lint"`
+	Test string `yaml:"test"`
 	// TestRelated is the cheap related-tests command test.mode weak runs in
 	// place of Test. It sees NO_MISTAKES_BASE_SHA and NO_MISTAKES_CHANGED_FILES
 	// (newline-separated) and is ignored in the default full mode.
 	TestRelated string `yaml:"test_related"`
+	// TestBrowser is the browser-test command the Test step runs after Test.
+	// It sees NO_MISTAKES_SCREENSHOT_DIR, an empty directory outside the
+	// worktree where each visual check saves its image beside a one-line
+	// <name>.txt expectation for the Screenshots step to judge.
+	TestBrowser string `yaml:"test_browser"`
 	Format      string `yaml:"format"`
 }
 
-// AutoFixRaw is the YAML representation of auto-fix config.
+// AutoFixRaw is the retired auto_fix block, kept as a parse-only tombstone so
+// an existing config still loads. No Mistakes runs no fixer, so every subkey is
+// ignored with a warning (warnRetiredAutoFix). Do not repurpose the key.
 // Pointer fields distinguish "not set" (nil) from "set to 0" (disabled).
 type AutoFixRaw struct {
 	Lint     *int `yaml:"lint"`
@@ -620,6 +618,8 @@ type CIRaw struct {
 	// RevalidateRepairs is a pointer so an explicit `false` in a repository's
 	// config can override a global `true`, which a plain bool could not
 	// express (it would be indistinguishable from "not set").
+	// RevalidateRepairs is retired with the CI repair it configured: parsed
+	// so an existing config still loads, then ignored with a warning.
 	RevalidateRepairs *bool `yaml:"revalidate_repairs"`
 }
 
@@ -631,76 +631,14 @@ type CI struct {
 	// an approval gate. 0 disables reruns and restores the behavior of
 	// escalating every failure on sight.
 	RerunTransient int
-	// RevalidateRepairs selects what happens after the CI step's fix agent
-	// produces a real repair commit.
-	//
-	// One rule decides delivery on every CI-fix path, automatic and manual, CI
-	// failure and merge conflict alike: a repair is published without
-	// revalidating only when its continuity with the reviewed, published head
-	// can be PROVEN - the repaired head is the run's review-approved commit or
-	// a descendant of it - and revalidates from Review when it cannot.
-	//
-	// false (default): a provable repair is published through the same guarded
-	// force-push path the Push step uses - review-approved-head continuity, the
-	// force-with-lease anchor, remote verification, the gate mirror, and the
-	// push binding all still apply, and none of it is recorded until all of it
-	// succeeds - and the CI monitor keeps watching the same run for the new
-	// head. The run's review approval stays valid because the repair descends
-	// from the approved head. A repair whose continuity cannot be proven takes
-	// the revalidating path below instead; a merge-conflict repair always does,
-	// because a rebase makes its head a non-descendant and resolving a conflict
-	// changes the commit's patch-id, so no content-based guard can tell a
-	// resolved rebase from one that dropped the work.
-	//
-	// true: the repair is kept local, the run's review approval is revoked,
-	// and the pipeline restarts at Review so the repaired head re-passes
-	// Review, Test, Document, and Lint before Push republishes it. Safer, and
-	// materially more expensive in wall-clock time and tokens - which is why
-	// it is opt-in (see VISION.md).
-	RevalidateRepairs bool
 }
 
-// RebaseRaw is the YAML representation of rebase-step settings.
+// RebaseRaw is the retired rebase block, kept as a parse-only tombstone so an
+// existing config still loads. The rebase step is a base check that integrates
+// nothing, so rebase.strategy has no effect (warnRetiredRebase). Do not
+// repurpose the key.
 type RebaseRaw struct {
 	Strategy string `yaml:"strategy"`
-}
-
-// Rebase holds the resolved rebase-step settings.
-type Rebase struct {
-	// Strategy selects how the rebase step integrates a base branch that moved
-	// under the gated branch.
-	//
-	// "rebase" (default): replay the branch's commits on top of the new base.
-	// Every branch commit is rewritten, so the reviewed head no longer exists
-	// on the branch, publication needs a force push that rewrites an open PR's
-	// head, and the resolution of any conflict leaves no evidence behind - the
-	// result is just commits, with nothing to compare the two sides against.
-	//
-	// "merge": integrate the base with a `git merge --no-ff` commit whose FIRST
-	// parent is the head the pipeline reviewed. Three things follow. The
-	// reviewed head stays an ancestor, so the CI step's continuity rule
-	// (see CI.RevalidateRepairs) is satisfied by ancestry rather than by a
-	// content guess. Publication is a fast-forward, so an open PR's head is
-	// appended to rather than rewritten and a review attestation bound to an
-	// exact SHA survives. And the merge commit keeps both parents, so whether a
-	// conflict resolution deleted content one side introduced stays decidable
-	// afterwards, by anything, from outside the pipeline. The conflict
-	// resolver is told to resolve additively to match.
-	//
-	// The cost is a merge commit per integration. On a squash-merged default
-	// branch they never reach it; on a merge-committed one they do.
-	Strategy string
-}
-
-// AutoFix holds resolved per-step auto-fix attempt limits.
-// A value of 0 means auto-fix is disabled (requires manual approval).
-type AutoFix struct {
-	Lint     int
-	Test     int
-	Review   int
-	Document int
-	CI       int
-	Rebase   int
 }
 
 // Config is the merged result of global + per-repo configuration.
@@ -723,10 +661,12 @@ type Config struct {
 	AgentTimeout          time.Duration
 	ReviewAgentTimeout    time.Duration
 	TestAgentTimeout      time.Duration
+	CommandTimeout        time.Duration
 	GateReconcileInterval time.Duration
 	GateReconcileTimeout  time.Duration
 	LogLevel              string
 	SessionReuse          bool
+	ResumeAfterFix        bool
 	Eval                  Eval
 	Commands              Commands
 	// Gates are the repository's extra checks, already trusted-only by the
@@ -735,9 +675,7 @@ type Config struct {
 	Gates          []Gate
 	IgnorePatterns []string
 	ProtectedPaths []string
-	AutoFix        AutoFix
 	CI             CI
-	Rebase         Rebase
 	Commit         Commit
 	Intent         Intent
 	Test           Test
@@ -917,17 +855,18 @@ func resolveReviewDeep(raw ReviewDeepRaw) ReviewDeep {
 // TestRaw is the YAML representation of test-step settings.
 type TestRaw struct {
 	Evidence EvidenceRaw `yaml:"evidence"`
-	// Prepare eagerly runs commands.prepare before agent-only Test, including
-	// repair turns. Repository-only and trusted-only regardless of
-	// allow_repo_commands; a pushed branch cannot authorize this trigger.
-	Prepare bool `yaml:"prepare"`
-	// Instructions is the repository's live-validation runbook: how to stand
-	// the product up in an isolated environment so the test step can drive
-	// end-user scenarios against the real thing. It is injected into the test
-	// gate's prompt, so like document.instructions it is honored ONLY from the
-	// trusted default-branch copy of .no-mistakes.yaml (see
-	// EffectiveRepoConfig): a contributor's pushed branch must not be able to
-	// rewrite the runbook the agent that validates it follows.
+	// Prepare and NonProductPaths are retired with the Test step's evidence
+	// agent: parsed so an existing config still loads, then ignored with a
+	// warning (warnRetiredTestKeys). The Test step now only runs configured
+	// commands, which always run commands.prepare first.
+	Prepare         *bool    `yaml:"prepare"`
+	NonProductPaths []string `yaml:"non_product_paths"`
+	// Instructions is the repository's guidance for judging its screenshots.
+	// It is injected into the Screenshots step's prompt, so like
+	// document.instructions it is honored ONLY from the trusted default-branch
+	// copy of .no-mistakes.yaml (see EffectiveRepoConfig): a contributor's
+	// pushed branch must not be able to rewrite the guidance of the judge
+	// that validates it.
 	Instructions string `yaml:"instructions"`
 	// AllowApproveOverFailure is the recorded reason that opts this
 	// repository into letting require-no-mistakes accept a Test step that
@@ -938,29 +877,11 @@ type TestRaw struct {
 	// (see EffectiveRepoConfig): a contributor's pushed branch must not be able
 	// to waive the configured-test gate that validates it.
 	AllowApproveOverFailure string `yaml:"allow_approve_over_failure"`
-	// NonProductPaths classifies which changed paths do NOT count as product
-	// or UI files, and therefore whether the live-evidence agent has anything
-	// to drive at all. It is the diff-class gate: the ~21-minute evidence turn
-	// runs only when the run's diff touches a product file, so a docs-only or
-	// workflow-only change no longer re-buys evidence it cannot produce.
-	//
-	// Absent (nil) means DefaultNonProductPaths. An explicitly empty list is a
-	// deliberate opt-out that makes every changed path product, so the agent
-	// always runs. Patterns follow the ignore_patterns match rules plus a
-	// leading "**/" for a directory at any depth (see the steps package's
-	// matchNonProductPattern).
-	//
-	// It decides whether the gate that validates a pushed branch runs, so like
-	// Instructions it is honored ONLY from the trusted default-branch copy of
-	// .no-mistakes.yaml (see EffectiveRepoConfig): a contributor must not be
-	// able to declare their own product code non-product and skip live
-	// validation of it.
-	NonProductPaths []string `yaml:"non_product_paths"`
 	// Mode is TestModeFull (the default, also "") or TestModeWeak. Weak skips
 	// commands.test locally and delegates the full suite to the PR's CI,
-	// running only commands.test_related when set; the live-evidence agent
-	// is unchanged. It decides whether the suite gates the pushed branch at
-	// all, so it is honored ONLY from the trusted default-branch copy.
+	// running only commands.test_related when set; commands.test_browser is
+	// unchanged. It decides whether the suite gates the pushed branch at all,
+	// so it is honored ONLY from the trusted default-branch copy.
 	Mode string `yaml:"mode"`
 }
 
@@ -969,38 +890,6 @@ const (
 	TestModeFull = "full"
 	TestModeWeak = "weak"
 )
-
-// DefaultNonProductPaths is the built-in answer to "which changed paths cannot
-// carry a live-drivable product change": documentation and markdown, test
-// files and test fixtures, CI workflow definitions, scripts and tooling
-// directories, lockfiles, and the pipeline's own config file. A repository
-// replaces the whole list through test.non_product_paths.
-//
-// The test-file entries mirror isTestFile's naming conventions in
-// internal/pipeline/steps. They are restated here as data on purpose: the
-// configured list is the complete rule, so a maintainer who narrows it must be
-// able to see and remove every default it replaces.
-var DefaultNonProductPaths = []string{
-	// documentation and markdown
-	"*.md", "*.mdx", "docs/**",
-	// test files
-	"*_test.go", "*_test.rs", "test_*.py", "*_test.py", "test_*.rb",
-	"*Test.java", "*Tests.java",
-	"*.test.js", "*.test.ts", "*.test.jsx", "*.test.tsx",
-	"*.spec.js", "*.spec.ts", "*.spec.jsx", "*.spec.tsx",
-	// test fixtures
-	"**/testdata/**", "**/fixtures/**", "**/__fixtures__/**", "**/__snapshots__/**",
-	// CI workflow definitions
-	".github/workflows/**", ".github/actions/**", ".gitlab-ci.yml",
-	".circleci/**", "azure-pipelines.yml", "Jenkinsfile",
-	// scripts and tooling directories
-	"scripts/**", "tools/**", "hack/**",
-	// lockfiles
-	"go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock",
-	"poetry.lock", "uv.lock", "composer.lock", "Gemfile.lock", "Pipfile.lock",
-	// the pipeline's own config
-	".no-mistakes.yaml", ".no-mistakes.yml",
-}
 
 // EvidenceRaw is the YAML representation of test-evidence settings.
 // Pointer fields distinguish "not set" (nil) from explicit zero/false values.
@@ -1035,18 +924,13 @@ type EvidenceRaw struct {
 	MaxRuns   *int    `yaml:"max_runs"`
 }
 
-// Test is the resolved test-step config. Prepare, Instructions and
+// Test is the resolved test-step config. Instructions and
 // AllowApproveOverFailure come from the trusted default-branch repo config
 // only (see TestRaw).
 type Test struct {
-	Prepare                 bool
 	Evidence                Evidence
 	Instructions            string
 	AllowApproveOverFailure string
-	// NonProductPaths is always populated: the repository's trusted list when
-	// it set one, DefaultNonProductPaths otherwise. An explicitly empty
-	// configured list resolves to an empty slice, not the defaults.
-	NonProductPaths []string
 	// Mode is "" (full) or TestModeWeak; trusted-only (see TestRaw.Mode).
 	Mode string
 }
@@ -1130,6 +1014,41 @@ func warnRetiredJev(raw retiredJev) {
 	}
 	if raw.CandidateExcerptBytes != nil {
 		slog.Warn("jev.candidate_excerpt_bytes is deprecated: the jev review pre-brief was removed and this setting has no effect")
+	}
+}
+
+// warnRetiredAutoFix reports a set auto_fix block once at load time. The key is
+// a parse-only tombstone: No Mistakes runs no fixer agent, the coding agent
+// fixes every finding itself, so no auto_fix value has any effect.
+func warnRetiredAutoFix(raw AutoFixRaw, source string) {
+	if raw.Lint != nil || raw.Test != nil || raw.Review != nil || raw.Document != nil || raw.CI != nil || raw.Babysit != nil || raw.Rebase != nil {
+		slog.Warn("auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect", "config", source)
+	}
+}
+
+// warnRetiredRebase reports a set rebase.strategy once at load time.
+func warnRetiredRebase(raw RebaseRaw, source string) {
+	if strings.TrimSpace(raw.Strategy) != "" {
+		slog.Warn("rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect", "config", source)
+	}
+}
+
+// warnRetiredCIKeys reports ci.revalidate_repairs, retired with the CI repair
+// it configured, once at load time.
+func warnRetiredCIKeys(raw CIRaw, source string) {
+	if raw.RevalidateRepairs != nil {
+		slog.Warn("ci.revalidate_repairs is retired: the CI step repairs nothing and this setting has no effect", "config", source)
+	}
+}
+
+// warnRetiredTestKeys reports test.prepare and test.non_product_paths, retired
+// with the Test step's evidence agent, once at load time.
+func warnRetiredTestKeys(raw TestRaw, source string) {
+	if raw.Prepare != nil {
+		slog.Warn("test.prepare is retired: the Test step runs configured commands only, which always run commands.prepare first, and this setting has no effect", "config", source)
+	}
+	if raw.NonProductPaths != nil {
+		slog.Warn("test.non_product_paths is retired with the Test step's evidence agent and this setting has no effect", "config", source)
 	}
 }
 
@@ -1273,8 +1192,8 @@ forgejo_axi_path: forgejo-axi
 #   devin: devin acp
 
 # Maximum time the CI monitor babysits an open PR with no base-branch movement
-# before giving up. The monitor watches CI and auto-rebases when the base branch
-# advances; each base advance re-arms this timer, so an actively-updated green PR
+# before giving up. The monitor watches CI and parks on failures and conflicts
+# for the coding agent; each base advance re-arms this timer, so an actively-updated green PR
 # keeps its monitor. Set to "unlimited", "none", "off", "never", or any
 # non-positive duration to monitor until the PR is merged, closed, or the run is
 # aborted with: no-mistakes axi abort --run <id>
@@ -1295,12 +1214,16 @@ agent_timeout: "30m"
 # Activity is reported at expiry but does not reset this hard safety bound.
 review_agent_timeout: "30m"
 
-# Maximum wall-clock time for one Test-step agent invocation, including the
-# post-test evidence-gathering turn. A stalled test agent parks for a decision
-# instead of leaving the run active. Raise this when targeted tests or evidence
-# gathering routinely approach 30m; the default is a stall bound, not slack
-# for a long suite.
+# Maximum wall-clock time for the Screenshots step's agent turn, which judges
+# the screenshots the browser tests saved. A stalled turn fails the step
+# instead of leaving the run active.
 test_agent_timeout: "30m"
+
+# Maximum time one configured command (lint, tests, gates, prepare, format) may
+# run. A command that runs past it is incomplete - neither a pass nor a fail:
+# its step parks, approval is refused, and retry runs it again; a second
+# timeout of the same command stops the run as an infrastructure problem.
+command_timeout: "60m"
 
 # Maximum time a CLI client waits for an existing daemon socket to accept a
 # connection before failing instead of hanging.
@@ -1379,16 +1302,6 @@ log_level: info
 # worktree_roots:
 #   /Users/you/src/my-repo: /Users/you/work/my-repo-runs
 
-# Maximum follow-up auto-fix attempts per step (0 = disabled after the initial pass)
-# Document fixes are attempted during the initial document pass.
-auto_fix:
-  rebase: 3
-  lint: 3
-  test: 3
-  review: 0
-  document: 3
-  ci: 3
-
 # How many times the CI step may re-run a single check the provider reported as
 # cancelled before that check reaches an approval gate instead of the fix agent.
 # Defaults to 0: a cancelled conclusion does not identify who cancelled, so a
@@ -1399,18 +1312,6 @@ auto_fix:
 # default branch overrides this value.
 ci:
   rerun_transient: 0
-  # Whether EVERY CI repair must re-pass the whole pipeline before it is
-  # published, or only the ones whose continuity with the reviewed head cannot
-  # be proven. Defaults to false: a repair that descends from the reviewed head
-  # is published through the same guarded push path the Push step uses and
-  # CI keeps monitoring, so one repair costs one agent round. A repair that
-  # cannot show that ancestry revalidates from Review anyway - a merge-conflict
-  # repair always does, because rebasing rewrites the head. Set true to restart
-  # validation at Review for every repair - safer, and it pays for another full
-  # pipeline pass in wall clock and tokens every time CI is repaired. A
-  # repository that sets ci.revalidate_repairs on its own default branch
-  # overrides this value.
-  revalidate_repairs: false
 
 # Auto-fix commit subject template. Available variables: {{.Step}}, {{.Summary}}, and {{.Branch}}.
 # {{.Branch}} is the normalized branch name, or the only capture group from
@@ -2145,12 +2046,14 @@ func DefaultGlobalConfig() *GlobalConfig {
 		AgentTimeout:            DefaultAgentTimeout,
 		ReviewAgentTimeout:      DefaultReviewAgentTimeout,
 		TestAgentTimeout:        DefaultTestAgentTimeout,
+		CommandTimeout:          DefaultCommandTimeout,
 		DaemonConnectTimeout:    DefaultDaemonConnectTimeout,
 		BranchSyncRemoteTimeout: DefaultBranchSyncRemoteTimeout,
 		GateReconcileInterval:   DefaultGateReconcileInterval,
 		GateReconcileTimeout:    DefaultGateReconcileTimeout,
 		LogLevel:                "info",
 		SessionReuse:            true,
+		ResumeAfterFix:          true,
 		Eval:                    evalDefaults(),
 	}
 }
@@ -2321,10 +2224,11 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	if err := validateEvalRaw(raw.Eval); err != nil {
 		return nil, fmt.Errorf("parse global config: %w", err)
 	}
-	if err := validateRebaseRaw(raw.Rebase); err != nil {
-		return nil, fmt.Errorf("parse global config: %w", err)
-	}
+	warnRetiredRebase(raw.Rebase, "global")
 	warnRetiredJev(raw.Jev)
+	warnRetiredAutoFix(raw.AutoFix, "global")
+	warnRetiredCIKeys(raw.CI, "global")
+	warnRetiredTestKeys(raw.Test, "global")
 
 	if len(raw.Agent) > 0 {
 		cfg.Agents = copyAgents(raw.Agent)
@@ -2357,6 +2261,11 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	}
 	if err := validateReviewAgents(raw.ReviewAgents); err != nil {
 		return nil, err
+	}
+	// A retired fixer role is dropped here, after its warning, so nothing
+	// downstream (Pi pin validation, agent construction) ever sees it.
+	for _, role := range retiredReviewAgentRoles {
+		delete(raw.ReviewAgents, role)
 	}
 	cfg.ReviewAgents = raw.ReviewAgents
 	if raw.WorktreeRoots != nil {
@@ -2406,6 +2315,13 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 		}
 		cfg.TestAgentTimeout = d
 	}
+	if raw.CommandTimeout != "" {
+		d, err := parsePositiveDuration("command_timeout", raw.CommandTimeout)
+		if err != nil {
+			return nil, err
+		}
+		cfg.CommandTimeout = d
+	}
 	if raw.DaemonConnectTimeout != "" {
 		d, err := parsePositiveDuration("daemon_connect_timeout", raw.DaemonConnectTimeout)
 		if err != nil {
@@ -2440,6 +2356,9 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	if raw.SessionReuse != nil {
 		cfg.SessionReuse = *raw.SessionReuse
 	}
+	if raw.ResumeAfterFix != nil {
+		cfg.ResumeAfterFix = *raw.ResumeAfterFix
+	}
 	if raw.ForgeProfiles != nil {
 		profiles, err := normalizeForgeProfiles(raw.ForgeProfiles)
 		if err != nil {
@@ -2453,9 +2372,6 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 			return nil, err
 		}
 		cfg.RepositoryOverrides = overrides
-	}
-	if raw.AutoFix.CI == nil {
-		raw.AutoFix.CI = raw.AutoFix.Babysit
 	}
 	cfg.AutoFix = raw.AutoFix
 	cfg.CI = raw.CI
@@ -2608,16 +2524,14 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 	if err := validateGates(cfg.Gates); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
 	}
-	if err := validateRebaseRaw(cfg.Rebase); err != nil {
-		return nil, fmt.Errorf("parse repo config: %w", err)
-	}
+	warnRetiredRebase(cfg.Rebase, "repo")
 	cfg.PR.BaseBranch = strings.TrimSpace(cfg.PR.BaseBranch)
 	if err := validatePRRaw(cfg.PR); err != nil {
 		return nil, fmt.Errorf("parse repo config: %w", err)
 	}
-	if cfg.AutoFix.CI == nil {
-		cfg.AutoFix.CI = cfg.AutoFix.Babysit
-	}
+	warnRetiredAutoFix(cfg.AutoFix, "repo")
+	warnRetiredCIKeys(cfg.CI, "repo")
+	warnRetiredTestKeys(cfg.Test, "repo")
 
 	return cfg, nil
 }
@@ -2766,11 +2680,11 @@ func validatePathInstructionGlob(pattern string) error {
 // PR title format, and providers) are always taken from the pushed copy, matching prior behavior,
 // since they cannot run arbitrary shell, select a process, or spend the
 // maintainer's CI minutes.
-// The exceptions inside test are prepare, which eagerly runs setup before an
-// agent-only Test, evidence.branch, which names a git ref the daemon pushes to,
-// instructions, which steers the gate that validates the pushed branch, and
-// allow_approve_over_failure, which waives the required check for an
-// approved-over-failure commands.test. All four are trusted-only.
+// The exceptions inside test are evidence.branch, which names a git ref the
+// daemon pushes to, instructions, which steers the screenshot judge that
+// validates the pushed branch, allow_approve_over_failure, which waives the
+// required check for an approved-over-failure test command, and mode. All are
+// trusted-only.
 func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *RepoConfig {
 	if pushed == nil {
 		pushed = &RepoConfig{}
@@ -2811,18 +2725,9 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		// maintainer's resources rather than the contributor's: every rerun is
 		// another provider-side workflow run billed to the repository, so a
 		// pushed branch must not be able to raise its own rerun budget to the
-		// cap. ci.revalidate_repairs is a validation boundary in the same
-		// sense: it decides whether a CI repair commit must re-pass Review
-		// before it is published, so a pushed branch must not be able to turn
-		// the maintainer's revalidation requirement off for its own repairs.
+		// cap.
 		effective.CI = trusted.CI
-		// rebase.strategy is gate-control in the same sense no_ci is. It decides
-		// whether integrating a moved base leaves an auditable merge commit
-		// behind - two parents a resolution can be checked against afterwards -
-		// or rewrites the branch and leaves nothing. A pushed branch must not be
-		// able to opt its own integration out of the shape the maintainer chose,
-		// in either direction, so it is trusted-only regardless of
-		// allow_repo_commands.
+		// rebase.strategy is retired; only its tombstone warning reads it.
 		effective.Rebase = trusted.Rebase
 		// test.evidence.branch names the git ref evidence commits are pushed
 		// to with the maintainer's credentials. It is trusted-only so a pushed
@@ -2833,25 +2738,17 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		// file, and the upload client refuses Actions/App installation tokens,
 		// so this is defense in depth.
 		effective.Test.Evidence.Branch = trusted.Test.Evidence.Branch
-		// test.instructions is the runbook injected into the test gate's own
-		// prompt, so it is trusted-only for exactly the reasons
+		// test.instructions is the guidance injected into the Screenshots
+		// step's prompt, so it is trusted-only for exactly the reasons
 		// document.instructions and review.path_instructions are: a contributor
 		// must not be able to rewrite or weaken the guidance that steers the
 		// gate validating their own branch.
 		effective.Test.Instructions = trusted.Test.Instructions
-		// The eager setup trigger is trusted-only even when executable command
-		// values may come from the pushed branch.
-		effective.Test.Prepare = trusted.Test.Prepare
 		// test.allow_approve_over_failure opts the required check into
 		// accepting a Test step approved over a failing commands.test. It is
 		// trusted-only for the same reason no_ci is: a pushed branch must not
 		// waive the gate that certifies it.
 		effective.Test.AllowApproveOverFailure = trusted.Test.AllowApproveOverFailure
-		// test.non_product_paths decides whether the live-evidence gate runs at
-		// all for a change. It is trusted-only for the same reason
-		// test.instructions is: a contributor must not be able to declare their
-		// own product code non-product and skip the live validation of it.
-		effective.Test.NonProductPaths = append([]string(nil), trusted.Test.NonProductPaths...)
 		// test.mode weak skips the configured suite, so a pushed branch must
 		// not be able to opt its own validation into it.
 		effective.Test.Mode = trusted.Test.Mode
@@ -2879,9 +2776,7 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		effective.Rebase = RebaseRaw{}
 		effective.Test.Evidence.Branch = nil
 		effective.Test.Instructions = ""
-		effective.Test.Prepare = false
 		effective.Test.AllowApproveOverFailure = ""
-		effective.Test.NonProductPaths = nil
 		effective.Test.Mode = ""
 		if !allowRepoCommands {
 			effective.PR.BaseBranch = ""
@@ -3111,54 +3006,12 @@ func validateTestRaw(test TestRaw) error {
 	if test.Evidence.MaxRuns != nil && *test.Evidence.MaxRuns < 0 {
 		return fmt.Errorf("test.evidence.max_runs must be 0 (keep every run) or greater, got %d", *test.Evidence.MaxRuns)
 	}
-	// A malformed glob would silently match nothing, which turns the whole
-	// repository back into product code and quietly restores the per-run
-	// evidence bill the gate exists to remove. Surface the typo in the config
-	// instead. Like the fields above, this also validates the PUSHED copy even
-	// though only the trusted list is honored.
 	switch strings.TrimSpace(test.Mode) {
 	case "", TestModeFull, TestModeWeak:
 	default:
 		return fmt.Errorf("test.mode must be %q or %q, got %q", TestModeFull, TestModeWeak, test.Mode)
 	}
-	for _, pattern := range test.NonProductPaths {
-		trimmed := strings.TrimSpace(pattern)
-		if trimmed == "" {
-			return errors.New("test.non_product_paths: pattern must not be empty")
-		}
-		if err := validateNonProductGlob(trimmed); err != nil {
-			return fmt.Errorf("test.non_product_paths %q: %w", trimmed, err)
-		}
-	}
 	return nil
-}
-
-// validateNonProductGlob accepts the ignore_patterns glob syntax plus a
-// leading "**/", which names a directory or basename at any depth.
-func validateNonProductGlob(pattern string) error {
-	if rest, ok := strings.CutPrefix(pattern, "**/"); ok {
-		if rest == "" {
-			return errors.New("any-depth pattern needs a path after **/")
-		}
-		return validatePathInstructionGlob(rest)
-	}
-	return validatePathInstructionGlob(pattern)
-}
-
-// resolveNonProductPaths trims the configured list and drops entries left
-// empty. A nil list means the repository configured nothing, which takes
-// DefaultNonProductPaths; a non-nil list is authoritative even when empty.
-func resolveNonProductPaths(configured []string) []string {
-	if configured == nil {
-		return append([]string(nil), DefaultNonProductPaths...)
-	}
-	resolved := make([]string, 0, len(configured))
-	for _, pattern := range configured {
-		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
-			resolved = append(resolved, trimmed)
-		}
-	}
-	return resolved
 }
 
 // applyProvidersOverrides applies non-nil raw values onto resolved defaults.
@@ -3177,57 +3030,15 @@ func applyProvidersOverrides(dst *Providers, src *ProvidersRaw) {
 	}
 }
 
-// autoFixDefaults returns the default auto-fix configuration.
-func autoFixDefaults() AutoFix {
-	return AutoFix{
-		Lint:     3,
-		Test:     3,
-		Review:   0,
-		Document: 3,
-		CI:       3,
-		Rebase:   3,
-	}
-}
-
 // ciDefaults returns the default CI-step settings. Rerunning cancelled checks
 // is off by default: a CANCELLED conclusion does not say who cancelled, so the
 // safe baseline is to escalate rather than risk restarting a job a maintainer
 // or a concurrency rule deliberately stopped. Repositories that know their
 // cancellations are provider-side opt in via ci.rerun_transient.
-// Post-repair revalidation is off for the reason recorded on
-// DefaultCIRevalidateRepairs: it is the pipeline's most expensive single
-// behavior, so it is opted into rather than paid for by default.
 func ciDefaults() CI {
 	return CI{
-		RerunTransient:    DefaultCIRerunTransient,
-		RevalidateRepairs: DefaultCIRevalidateRepairs,
+		RerunTransient: DefaultCIRerunTransient,
 	}
-}
-
-// rebaseDefaults returns the default rebase-step settings.
-func rebaseDefaults() Rebase {
-	return Rebase{Strategy: DefaultRebaseStrategy}
-}
-
-// applyRebaseOverrides applies a raw strategy onto resolved defaults.
-// The value was already validated at parse time, so an unrecognized one cannot
-// reach here; an empty string is treated as "not set" so a repository can
-// comment the key out without inventing a third meaning.
-func applyRebaseOverrides(dst *Rebase, src *RebaseRaw) {
-	if v := strings.TrimSpace(src.Strategy); v != "" {
-		dst.Strategy = v
-	}
-}
-
-// validateRebaseRaw fails the config closed on an unrecognized rebase.strategy.
-// Silently falling back to the default would let a typo ("merges") quietly keep
-// rewriting history a maintainer asked to stop rewriting.
-func validateRebaseRaw(r RebaseRaw) error {
-	switch strings.TrimSpace(r.Strategy) {
-	case "", RebaseStrategyRebase, RebaseStrategyMerge:
-		return nil
-	}
-	return fmt.Errorf("rebase.strategy: %q is not a valid strategy (want %q or %q)", r.Strategy, RebaseStrategyRebase, RebaseStrategyMerge)
 }
 
 // applyCIOverrides applies non-nil raw values onto resolved defaults, clamping
@@ -3237,56 +3048,6 @@ func validateRebaseRaw(r RebaseRaw) error {
 func applyCIOverrides(dst *CI, src *CIRaw) {
 	if src.RerunTransient != nil {
 		dst.RerunTransient = min(max(*src.RerunTransient, 0), MaxCIRerunTransient)
-	}
-	// Applied independently of the rerun budget so a config that sets only one
-	// of the two keys does not silently discard the other, and so an explicit
-	// `revalidate_repairs: false` in the later (repository) source overrides an
-	// earlier `true` rather than reading as "unset".
-	if src.RevalidateRepairs != nil {
-		dst.RevalidateRepairs = *src.RevalidateRepairs
-	}
-}
-
-// applyAutoFixOverrides applies non-nil raw values onto resolved defaults.
-func applyAutoFixOverrides(dst *AutoFix, src *AutoFixRaw) {
-	if src.Lint != nil {
-		dst.Lint = *src.Lint
-	}
-	if src.Test != nil {
-		dst.Test = *src.Test
-	}
-	if src.Review != nil {
-		dst.Review = *src.Review
-	}
-	if src.Document != nil {
-		dst.Document = *src.Document
-	}
-	if src.CI != nil {
-		dst.CI = *src.CI
-	}
-	if src.Rebase != nil {
-		dst.Rebase = *src.Rebase
-	}
-}
-
-// AutoFixLimit returns the max auto-fix attempts for a given step.
-// Steps without auto-fix support return 0.
-func (c *Config) AutoFixLimit(step types.StepName) int {
-	switch step {
-	case types.StepLint:
-		return c.AutoFix.Lint
-	case types.StepTest:
-		return c.AutoFix.Test
-	case types.StepReview:
-		return c.AutoFix.Review
-	case types.StepDocument:
-		return c.AutoFix.Document
-	case types.StepCI:
-		return c.AutoFix.CI
-	case types.StepRebase:
-		return c.AutoFix.Rebase
-	default:
-		return 0
 	}
 }
 
@@ -3312,10 +3073,6 @@ func MergeForRemote(global *GlobalConfig, repo *RepoConfig, remote string) *Conf
 }
 
 func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride) *Config {
-	af := autoFixDefaults()
-	applyAutoFixOverrides(&af, &global.AutoFix)
-	applyAutoFixOverrides(&af, &repo.AutoFix)
-
 	ci := ciDefaults()
 	// The operator's global value is a machine-wide floor they can always set;
 	// the repo value is trusted-only (EffectiveRepoConfig sourced it from the
@@ -3327,9 +3084,6 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 	// The repo value is trusted-only (EffectiveRepoConfig sourced it from the
 	// default branch), so a maintainer's chosen integration shape survives a
 	// pushed branch and still overrides the operator's machine-wide default.
-	rebase := rebaseDefaults()
-	applyRebaseOverrides(&rebase, &global.Rebase)
-	applyRebaseOverrides(&rebase, &repo.Rebase)
 
 	intent := intentDefaults()
 	applyIntentOverrides(&intent, &global.Intent.IntentRaw)
@@ -3346,14 +3100,8 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 	// the repository only - never from global config, which has no repository
 	// to describe. repo here is the EffectiveRepoConfig result, so this value
 	// is already trusted-only.
-	test.Prepare = repo.Test.Prepare
 	test.Instructions = strings.TrimSpace(repo.Test.Instructions)
 	test.AllowApproveOverFailure = strings.TrimSpace(repo.Test.AllowApproveOverFailure)
-	// Resolved from the repository only, for the same reason Instructions is:
-	// the classification describes ONE repository's layout. An absent list
-	// (nil) takes the built-in defaults; an explicitly empty one stays empty so
-	// a repository can opt every path back into being product code.
-	test.NonProductPaths = resolveNonProductPaths(repo.Test.NonProductPaths)
 	// Repository-only and already trusted-only, like Instructions. "full" is
 	// the default spelled out, so it resolves to "".
 	if strings.TrimSpace(repo.Test.Mode) == TestModeWeak {
@@ -3422,10 +3170,12 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		AgentTimeout:          global.AgentTimeout,
 		ReviewAgentTimeout:    global.ReviewAgentTimeout,
 		TestAgentTimeout:      global.TestAgentTimeout,
+		CommandTimeout:        global.CommandTimeout,
 		GateReconcileInterval: global.GateReconcileInterval,
 		GateReconcileTimeout:  global.GateReconcileTimeout,
 		LogLevel:              global.LogLevel,
 		SessionReuse:          global.SessionReuse,
+		ResumeAfterFix:        global.ResumeAfterFix,
 		// Eval is global-only by design (see GlobalConfig.Eval), so it is
 		// copied straight through with no repository override step.
 		Eval:           global.Eval,
@@ -3433,9 +3183,7 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		Gates:          copyGates(repo.Gates),
 		IgnorePatterns: repo.IgnorePatterns,
 		ProtectedPaths: repo.ProtectedPaths,
-		AutoFix:        af,
 		CI:             ci,
-		Rebase:         rebase,
 		Commit:         commit,
 		Intent:         intent,
 		Test:           test,

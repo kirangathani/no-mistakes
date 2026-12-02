@@ -39,9 +39,9 @@ Push to `no-mistakes` instead of `origin`, and it spins up a disposable worktree
 
 - **Non-blocking** - the pipeline runs in an isolated worktree without disrupting your work.
 - **Agent-agnostic** - `claude`, `codex`, `grok`, `rovodev`, `opencode`, `pi`, `copilot`, `antigravity`, or `cursor` / `devin` / `acp:<target>` via `acpx`, with ordered fallbacks; every gate requires a runnable configured pipeline agent.
-- **Agent-native** - `/no-mistakes` lets your coding agent do a task and gate it, or gate existing committed work: it runs the pipeline, has the pipeline apply safe fixes, and escalates the rest to you.
-- **Human stays in charge** - auto-fix or review findings, your call.
-- **Clean PRs by default** - push, open PR, watch CI, and auto-fix failures in one shot.
+- **Agent-native** - `/no-mistakes` lets your coding agent do a task and gate it, or gate existing committed work: it runs the pipeline, fixes every finding itself, and escalates intent questions to you.
+- **Human stays in charge** - the pipeline never edits your code; findings come back to you or your agent.
+- **Clean PRs by default** - push, open PR, and watch CI in one shot.
 
 Full documentation: <https://kunchenguid.github.io/no-mistakes/>
 
@@ -51,21 +51,20 @@ Full documentation: <https://kunchenguid.github.io/no-mistakes/>
         your branch
             │  git push no-mistakes
             ▼
-   ┌────────────────────────────────────────────────┐
-   │  disposable worktree — your work stays put     │
-   │  review → test → docs → lint → push → PR → CI  │
-   └────────────────────────────────────────────────┘
+   ┌──────────────────────────────────────────────────────────────┐
+   │  disposable worktree — your work stays put                   │
+   │  base check → lint → test → review → screenshots → docs      │
+   │  → push → PR → CI                                            │
+   └──────────────────────────────────────────────────────────────┘
             │  every check green
             ▼
         clean PR, opened for you
 ```
 
 Each step either passes on its own or stops with a **finding** for you to act on.
-Safe, mechanical fixes are applied automatically; anything that touches your intent is escalated for you to **approve**, **fix**, or **skip**.
+No Mistakes never fixes your code: the coding agent fixes each finding, commits, and re-attaches, and anything that touches your intent is escalated for you to **approve** or **skip**.
 The initial change reaches the configured push target only after every local gate is green.
 
-When CI itself fails, the pipeline repairs it and publishes that repair through the same guarded force-push path - but only when it can prove the repair builds on the head you already reviewed. When it cannot prove that, the repair goes back through Review before it is published, so unrelated history cannot replace the reviewed commit. Merge-conflict repairs rewrite history, so they always take that safer route.
-Set [`ci.revalidate_repairs: true`](https://kunchenguid.github.io/no-mistakes/reference/repo-config/#cirevalidate_repairs) if *every* CI repair must itself be reviewed, at the cost of another full pass over your change each time CI is repaired.
 
 ## Install
 
@@ -104,7 +103,7 @@ $ no-mistakes
 
 For GitHub fork contributions, keep `origin` pointed at the parent repository and initialize with `no-mistakes init --fork-url <your-fork-url>`.
 
-From the TUI you act on each **finding**: **auto-fix** ones are applied for you (or approve to let them), **ask-user** ones are a judgement call you approve, fix, or skip.
+From the TUI you act on each gate: **approve** or **skip** it, or fix the findings yourself, commit, and push again; **ask-user** findings are a judgement call only you make.
 Once every check is green, the gate forwards your branch to the configured push target and opens the PR for you, so there is no manual `git push origin` and no hand-written PR body.
 Prefer to let your coding agent drive the same flow headlessly?
 Use `/no-mistakes` (see below).
@@ -115,7 +114,7 @@ Every change runs through the same pipeline. Pick the entry point that fits how 
 
 - **`git push no-mistakes`** - the explicit Git path. Push a committed branch to the gate remote instead of `origin`.
 - **`no-mistakes`** - the TUI. Run it after making changes (no commit needed) and a wizard walks you through creating a branch, committing, and pushing through the gate, then attaches to the run. `no-mistakes -y` does all of that automatically.
-- **`/no-mistakes`** - the agent skill. Tell the coding agent to do a task and gate it with `/no-mistakes <task>`, or use bare `/no-mistakes` to gate existing committed work. It runs the pipeline, has the pipeline apply safe fixes, and stops to ask you about anything that needs a human call.
+- **`/no-mistakes`** - the agent skill. Tell the coding agent to do a task and gate it with `/no-mistakes <task>`, or use bare `/no-mistakes` to gate existing committed work. It runs the pipeline, fixes findings itself, and stops to ask you about anything that needs a human call.
 
 `no-mistakes init` installs the `/no-mistakes` skill for Claude Code and other agents. Under the hood the skill drives `no-mistakes axi`, a non-interactive TOON interface to the same approval flow.
 

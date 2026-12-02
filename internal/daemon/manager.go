@@ -204,14 +204,16 @@ func validateRecoveredSessionProviders(database *db.DB, runID string, ag agent.A
 		return fmt.Errorf("get run sessions: %w", err)
 	}
 	for _, session := range sessions {
-		if session.Role != string(pipeline.SessionRoleReviewer) && session.Role != string(pipeline.SessionRoleFixer) {
+		// An older daemon's fixer session is never resumed again: there is no
+		// fixer, so the row is inert rather than a reason to fail recovery.
+		if session.Role == "review-fixer" {
+			continue
+		}
+		if session.Role != string(pipeline.SessionRoleReviewer) {
 			return fmt.Errorf("recovered run has unknown session role %q", session.Role)
 		}
 		if session.Agent == "" || session.SessionID == "" {
 			return fmt.Errorf("recovered run has incomplete session metadata")
-		}
-		if session.Role == string(pipeline.SessionRoleFixer) && !agent.SupportsSessionProvider(ag, session.Agent) {
-			return fmt.Errorf("session provider %q is no longer configured", session.Agent)
 		}
 	}
 	return nil
@@ -319,11 +321,6 @@ func newPipelineAgent(ctx context.Context, cfg *config.Config, evidenceRoot stri
 			Agent:    roles[config.RoleReviewer],
 			Late:     roles[config.RoleReviewerAfterRound],
 			LateFrom: cfg.ReviewAgentTakeoverRound(config.RoleReviewerAfterRound),
-		},
-		Fixer: agent.RoundedRole{
-			Agent:    roles[config.RoleFixer],
-			Late:     roles[config.RoleFixerAfterRound],
-			LateFrom: cfg.ReviewAgentTakeoverRound(config.RoleFixerAfterRound),
 		},
 	}), nil
 }
@@ -1906,13 +1903,13 @@ func telemetryFailedStepName(database *db.DB, runID string) string {
 }
 
 // HandleRespond routes a user approval action to the executor for the given run.
-func (m *RunManager) HandleRespond(runID string, step types.StepName, action types.ApprovalAction, findingIDs []string) error {
-	return m.HandleRespondWithOverrides(runID, step, action, findingIDs, nil, nil, "")
+func (m *RunManager) HandleRespond(runID string, step types.StepName, action types.ApprovalAction) error {
+	return m.HandleRespondWithOverrides(runID, step, action, "")
 }
 
-// HandleRespondWithOverrides is like HandleRespond but also forwards user
-// instructions and user-authored findings to the executor.
-func (m *RunManager) HandleRespondWithOverrides(runID string, step types.StepName, action types.ApprovalAction, findingIDs []string, instructions map[string]string, addedFindings []types.Finding, approvalReason string) error {
+// HandleRespondWithOverrides is like HandleRespond but also forwards a Test
+// approval reason to the executor.
+func (m *RunManager) HandleRespondWithOverrides(runID string, step types.StepName, action types.ApprovalAction, approvalReason string) error {
 	m.mu.Lock()
 	exec, ok := m.executors[runID]
 	m.mu.Unlock()
@@ -1921,7 +1918,7 @@ func (m *RunManager) HandleRespondWithOverrides(runID string, step types.StepNam
 		return fmt.Errorf("no active executor for run %s", runID)
 	}
 
-	return exec.RespondWithOverrides(step, action, findingIDs, instructions, addedFindings, approvalReason)
+	return exec.RespondWithOverrides(step, action, approvalReason)
 }
 
 // HandleAnswerReviewQuestion records one operator answer to a question the
@@ -2067,7 +2064,7 @@ func (m *RunManager) HandleAnswerReviewQuestion(runID, questionID, answer, answe
 		result.Note = "recorded; it answered no open question, so no review gate was released"
 		return result, nil
 	}
-	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionAnswer); err != nil {
 		// Not an error for the caller: the answer is recorded either way, and
 		// "no step awaiting approval" is the ordinary mid-turn case.
 		result.Note = fmt.Sprintf("recorded; the review gate was not released (%v)", err)

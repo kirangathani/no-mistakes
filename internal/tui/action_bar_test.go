@@ -22,7 +22,7 @@ func TestActionBar_BetweenPipelineAndFindings(t *testing.T) {
 	m.width = 80
 	m.height = 50
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	lines := strings.Split(view, "\n")
@@ -70,7 +70,7 @@ func TestActionBar_IncludesAwaitingLabel(t *testing.T) {
 	m.width = 80
 	m.height = 50
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 
@@ -81,8 +81,8 @@ func TestActionBar_IncludesAwaitingLabel(t *testing.T) {
 	if !strings.Contains(view, "a approve") {
 		t.Error("expected approve action key in full view")
 	}
-	if !strings.Contains(view, "f fix") {
-		t.Error("expected fix action in full view when findings are selected")
+	if strings.Contains(view, "f fix") {
+		t.Error("there is no fix action: the coding agent fixes and re-attaches")
 	}
 
 	// It should NOT be inside the pipeline box.
@@ -95,27 +95,6 @@ func TestActionBar_IncludesAwaitingLabel(t *testing.T) {
 	}
 	if strings.Contains(pipelineOut, "awaiting action") {
 		t.Error("'awaiting action' label should not be inside the pipeline box")
-	}
-}
-
-func TestActionBar_FixReviewPromptInView(t *testing.T) {
-	// Integration test: full model view shows "Review - review fix:" prompt (not "awaiting action").
-	configureTUIColors()
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusFixReview
-	m := NewModel("", nil, run)
-	m.width = 80
-	m.height = 50
-	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.resetFindingSelection(types.StepReview)
-
-	view := stripANSI(m.View())
-	// The action bar prompt should say "Review - review fix:" not "Review awaiting action:".
-	if !strings.Contains(view, "Review - review fix:") {
-		t.Errorf("expected 'Review - review fix:' in full view for FixReview step, got:\n%s", view)
-	}
-	if strings.Contains(view, "Review awaiting action") {
-		t.Errorf("did not expect awaiting-action prompt in full view for FixReview step, got:\n%s", view)
 	}
 }
 
@@ -204,7 +183,7 @@ func TestActionBar_DiffModeShowsFindings(t *testing.T) {
 	m.showDiff = true
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	if !strings.Contains(view, "d findings") {
@@ -226,37 +205,11 @@ func TestActionBar_FindingsModeShowsDiff(t *testing.T) {
 	m.showDiff = false
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	if !strings.Contains(view, "d diff") {
 		t.Errorf("expected 'd diff' in action bar when viewing findings, got:\n%s", view)
-	}
-}
-
-func TestActionBar_HidesSelectionInDiffMode(t *testing.T) {
-	// Selection actions (toggle/A/N) should be hidden when viewing diff
-	// since those keys don't work in diff mode.
-	configureTUIColors()
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	m := NewModel("", nil, run)
-	m.width = 80
-	m.height = 50
-	m.showDiff = true
-	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"}]}`
-	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
-
-	view := stripANSI(m.View())
-	if strings.Contains(view, "toggle") {
-		t.Error("selection action 'toggle' should NOT appear when viewing diff")
-	}
-	if strings.Contains(view, "A all") {
-		t.Error("selection action 'A all' should NOT appear when viewing diff")
-	}
-	if strings.Contains(view, "N none") {
-		t.Error("selection action 'N none' should NOT appear when viewing diff")
 	}
 }
 
@@ -272,7 +225,7 @@ func TestActionBar_ShowsNavHintsInDiffMode(t *testing.T) {
 	m.showDiff = true
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"},{"id":"f2","severity":"warning","file":"bar.go","line":5,"description":"warn"}]}`
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	if !strings.Contains(view, "│") {
@@ -298,7 +251,7 @@ func TestActionBar_HidesNavHintsInFindingsMode(t *testing.T) {
 	m.showDiff = false
 	m.stepFindings[types.StepReview] = `{"summary":"test","items":[{"id":"f1","severity":"error","file":"foo.go","line":1,"description":"bad"},{"id":"f2","severity":"warning","file":"bar.go","line":5,"description":"warn"}]}`
 	m.stepDiffs[types.StepReview] = "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n"
-	m.resetFindingSelection(types.StepReview)
+	m.resetFindingCursor(types.StepReview)
 
 	view := stripANSI(m.View())
 	if strings.Contains(view, "n next") {
@@ -306,82 +259,6 @@ func TestActionBar_HidesNavHintsInFindingsMode(t *testing.T) {
 	}
 	if strings.Contains(view, "p prev") {
 		t.Error("'p prev' hint should NOT appear when viewing findings")
-	}
-}
-
-func TestActionBar_FixShowsSelectionCount(t *testing.T) {
-	// When findings are selected for fix, the action bar should show
-	// the selection count like "f fix (3/5)" so users know what they're sending.
-	configureTUIColors()
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	m := NewModel("", nil, run)
-	m.width = 80
-	m.height = 50
-	m.stepFindings[types.StepReview] = `{"summary":"test","items":[
-		{"id":"f1","severity":"error","file":"a.go","line":1,"description":"one"},
-		{"id":"f2","severity":"error","file":"b.go","line":2,"description":"two"},
-		{"id":"f3","severity":"warning","file":"c.go","line":3,"description":"three"},
-		{"id":"f4","severity":"warning","file":"d.go","line":4,"description":"four"},
-		{"id":"f5","severity":"info","file":"e.go","line":5,"description":"five"}
-	]}`
-	m.resetFindingSelection(types.StepReview)
-	// Deselect 2 findings, leaving 3 selected.
-	delete(m.findingSelections[types.StepReview], "f2")
-	delete(m.findingSelections[types.StepReview], "f4")
-
-	view := stripANSI(m.View())
-	if !strings.Contains(view, "f fix (3/5)") {
-		t.Errorf("expected 'f fix (3/5)' in action bar, got:\n%s", view)
-	}
-}
-
-func TestActionBar_FixAllSelectedNoCount(t *testing.T) {
-	// When ALL findings are selected, show "f fix" without count since
-	// the count adds no information (it's the default state).
-	configureTUIColors()
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	m := NewModel("", nil, run)
-	m.width = 80
-	m.height = 50
-	m.stepFindings[types.StepReview] = `{"summary":"test","items":[
-		{"id":"f1","severity":"error","file":"a.go","line":1,"description":"one"},
-		{"id":"f2","severity":"error","file":"b.go","line":2,"description":"two"},
-		{"id":"f3","severity":"warning","file":"c.go","line":3,"description":"three"}
-	]}`
-	m.resetFindingSelection(types.StepReview) // all 3 selected
-
-	view := stripANSI(m.View())
-	// Should have "f fix" but NOT "f fix (3/3)" or similar count
-	if !strings.Contains(view, "f fix") {
-		t.Errorf("expected 'f fix' in action bar, got:\n%s", view)
-	}
-	if strings.Contains(view, "f fix (") {
-		t.Errorf("should NOT show count when all findings are selected, got:\n%s", view)
-	}
-}
-
-func TestActionBar_FixCountUpdatesOnDeselect(t *testing.T) {
-	// Toggling a finding off should update the count in the action bar.
-	configureTUIColors()
-	run := testRun()
-	run.Steps[0].Status = types.StepStatusAwaitingApproval
-	m := NewModel("", nil, run)
-	m.width = 80
-	m.height = 50
-	m.stepFindings[types.StepReview] = `{"summary":"test","items":[
-		{"id":"f1","severity":"error","file":"a.go","line":1,"description":"one"},
-		{"id":"f2","severity":"error","file":"b.go","line":2,"description":"two"},
-		{"id":"f3","severity":"warning","file":"c.go","line":3,"description":"three"}
-	]}`
-	m.resetFindingSelection(types.StepReview) // all 3 selected
-	// Deselect one finding.
-	delete(m.findingSelections[types.StepReview], "f1")
-
-	view := stripANSI(m.View())
-	if !strings.Contains(view, "f fix (2/3)") {
-		t.Errorf("expected 'f fix (2/3)' after deselecting one finding, got:\n%s", view)
 	}
 }
 
@@ -536,12 +413,8 @@ func TestModel_HandleKey_HalfPageUpFindings(t *testing.T) {
 func TestRenderFindings_ScrollDownIncludesKeyHint(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, selected, 4)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, 4)
 
 	// Down indicator (in scrollFooter) should include (j/k) key hint.
 	if !strings.Contains(scrollFooter, "more below (j/k)") {
@@ -552,13 +425,9 @@ func TestRenderFindings_ScrollDownIncludesKeyHint(t *testing.T) {
 func TestRenderFindings_ScrollUpIncludesKeyHint(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor at bottom - up indicator should be in scrollFooter with key hint.
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 9, selected, 4)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 9, 4)
 
 	if !strings.Contains(scrollFooter, "above (j/k)") {
 		t.Errorf("expected 'above (j/k)' in scrollFooter, got: %q", scrollFooter)
@@ -568,13 +437,9 @@ func TestRenderFindings_ScrollUpIncludesKeyHint(t *testing.T) {
 func TestRenderFindings_BothIndicatorsIncludeKeyHints(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor in the middle - both indicators should be in scrollFooter.
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 5, selected, 4)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 5, 4)
 
 	// Both up and down indicators in scrollFooter.
 	if !strings.Contains(scrollFooter, "above") {
@@ -589,10 +454,9 @@ func TestRenderFindings_NoScrollStillShowsJKHint(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	// 2 findings that all fit on screen - no scrolling needed.
 	raw := makeManyFindings(2)
-	selected := map[string]bool{"f1": true, "f2": true}
 
 	// Large maxVisible so everything fits without scrolling.
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, selected, 10)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, 10)
 
 	if !strings.Contains(scrollFooter, "j/k") {
 		t.Errorf("expected j/k hint even when all findings fit, got: %q", scrollFooter)
@@ -610,7 +474,7 @@ func TestFindingsBox_ScrollDownInBottomBorder(t *testing.T) {
 	m.width = 80
 	m.height = 40
 	m.stepFindings[types.StepTest] = findingsJSON
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 	m.findingCursor[types.StepTest] = 0
 
 	view := m.View()
@@ -642,7 +506,7 @@ func TestFindingsBox_ScrollUpInBorder(t *testing.T) {
 	m.width = 80
 	m.height = 40
 	m.stepFindings[types.StepTest] = findingsJSON
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 	// Move to bottom so we get an up indicator.
 	m.findingCursor[types.StepTest] = 9
 
@@ -680,7 +544,7 @@ func TestFindingsBox_BothScrollIndicatorsInBorder(t *testing.T) {
 	m.width = 80
 	m.height = 40
 	m.stepFindings[types.StepTest] = findingsJSON
-	m.resetFindingSelection(types.StepTest)
+	m.resetFindingCursor(types.StepTest)
 	// Cursor in middle: both up and down should be in the bottom border.
 	m.findingCursor[types.StepTest] = 5
 
@@ -706,13 +570,9 @@ func TestFindingsBox_BothScrollIndicatorsInBorder(t *testing.T) {
 func TestRenderFindings_ScrollUpInFooter(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor at bottom - scroll-up should be in scrollFooter, not inline content.
-	content, scrollFooter := renderFindingsWithSelection(raw, 80, 9, selected, 4)
+	content, scrollFooter := renderFindingsWithSelection(raw, 80, 9, 4)
 	plain := stripANSI(content)
 
 	// Up indicator should NOT appear inline in the content.
@@ -728,13 +588,9 @@ func TestRenderFindings_ScrollUpInFooter(t *testing.T) {
 func TestRenderFindings_BothIndicatorsInFooter(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor in middle - both up and down should be in scrollFooter.
-	content, scrollFooter := renderFindingsWithSelection(raw, 80, 5, selected, 4)
+	content, scrollFooter := renderFindingsWithSelection(raw, 80, 5, 4)
 	plain := stripANSI(content)
 
 	// No inline scroll indicators.
@@ -753,13 +609,9 @@ func TestRenderFindings_BothIndicatorsInFooter(t *testing.T) {
 func TestRenderFindings_NoScrollUpInFooterAtTop(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI)
 	raw := makeManyFindings(10)
-	selected := map[string]bool{}
-	for i := 1; i <= 10; i++ {
-		selected[fmt.Sprintf("f%d", i)] = true
-	}
 
 	// Cursor at top - should have down but no up indicator.
-	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, selected, 4)
+	_, scrollFooter := renderFindingsWithSelection(raw, 80, 0, 4)
 
 	if strings.Contains(scrollFooter, "above") {
 		t.Errorf("should not have 'above' when at top, got: %q", scrollFooter)
@@ -822,7 +674,7 @@ func TestModel_View_HelpOverlay(t *testing.T) {
 		t.Errorf("help overlay should show Ctrl+d/u half-page keys, got:\n%s", plain)
 	}
 	// Should show action keys (aligned with padding).
-	for _, key := range []string{"approve", "fix", "skip", "abort (press twice)"} {
+	for _, key := range []string{"approve", "retry", "skip", "abort (press twice)"} {
 		if !strings.Contains(plain, key) {
 			t.Errorf("help overlay should show %q, got:\n%s", key, plain)
 		}
@@ -830,10 +682,6 @@ func TestModel_View_HelpOverlay(t *testing.T) {
 	// Should show toggle key.
 	if !strings.Contains(plain, "diff/findings toggle") {
 		t.Errorf("help overlay should show diff/findings toggle, got:\n%s", plain)
-	}
-	// Should show selection keys.
-	if !strings.Contains(plain, "toggle") {
-		t.Errorf("help overlay should show toggle selection, got:\n%s", plain)
 	}
 	// Should be in a box titled "Help".
 	if !strings.Contains(plain, "Help") {
@@ -899,13 +747,9 @@ func TestModel_View_HelpOverlay_HidesActionsWhenNoApproval(t *testing.T) {
 	if strings.Contains(plain, "approve") {
 		t.Errorf("help should hide action keys when no step awaiting approval, got:\n%s", plain)
 	}
-	// Selection keys should NOT be shown.
-	if strings.Contains(plain, "select all") {
-		t.Errorf("help should hide selection keys when no step awaiting approval, got:\n%s", plain)
-	}
 }
 
-func TestModel_View_HelpOverlay_HidesSelectionInDiffMode(t *testing.T) {
+func TestModel_View_HelpOverlay_InDiffMode(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.Ascii)
 	run := testRun()
 	run.Steps[0].Status = types.StepStatusAwaitingApproval
@@ -922,10 +766,6 @@ func TestModel_View_HelpOverlay_HidesSelectionInDiffMode(t *testing.T) {
 	// Action keys should be shown (approval is active).
 	if !strings.Contains(plain, "approve") {
 		t.Errorf("help should show action keys during approval, got:\n%s", plain)
-	}
-	// Selection keys should NOT be shown in diff mode.
-	if strings.Contains(plain, "select all") {
-		t.Errorf("help should hide selection keys in diff mode, got:\n%s", plain)
 	}
 	// d toggle should still be shown.
 	if !strings.Contains(plain, "diff/findings toggle") {

@@ -25,7 +25,8 @@ import (
 //
 // This drives a real gate push through the real daemon and asserts the three
 // things that together fix that, at the boundary a user actually experiences:
-// the run names an evidence directory under NM_HOME, every agent it launches is
+// the run names an evidence directory under NM_HOME (the screenshot directory
+// the Test step hands commands.test_browser), every agent it launches is
 // steered to that same directory, and the shared temp location is never touched.
 func TestTestEvidenceLivesUnderAppRootNotSharedTemp(t *testing.T) {
 	// The legacy root is a shared machine-wide path that unrelated activity may
@@ -41,8 +42,16 @@ func TestTestEvidenceLivesUnderAppRootNotSharedTemp(t *testing.T) {
 		t.Fatalf("nm init: %v\n%s", err, out)
 	}
 
+	// The browser-test command records the screenshot directory the Test step
+	// hands it. It saves no screenshot, so Screenshots skips.
+	browserEnvLog := filepath.Join(h.NMHome, "browser-screenshot-dir.log")
+	browserCommand := filepath.Join(h.BinDir, "nm-browser-test-e2e")
+	if err := os.WriteFile(browserCommand, []byte("#!/bin/sh\nprintf %s \"$NO_MISTAKES_SCREENSHOT_DIR\" > \""+browserEnvLog+"\"\n"), 0o755); err != nil {
+		t.Fatalf("write e2e browser test command: %v", err)
+	}
 	const branch = "feature/evidence-location"
 	h.CommitChange(branch, "hello.txt", "hello evidence\n", "add a file to validate")
+	h.CommitChange(branch, ".no-mistakes.yaml", "ignore_patterns:\n  - '*.generated.go'\ncommands:\n  test_browser: nm-browser-test-e2e\n", "run browser tests")
 	h.PushToGate(branch)
 
 	run := h.WaitForRun(branch, 90*time.Second)
@@ -53,17 +62,18 @@ func TestTestEvidenceLivesUnderAppRootNotSharedTemp(t *testing.T) {
 	appEvidenceRoot := filepath.Join(h.NMHome, "evidence")
 	wantRunDir := filepath.Join(appEvidenceRoot, run.ID)
 
-	// The test step tells the agent exactly where to write evidence. That
-	// instruction is the run's own statement of where evidence goes.
-	testPrompt := findInvocationContaining(h.AgentInvocations(), "You are validating a code change by driving the product itself")
-	if testPrompt == "" {
-		t.Fatal("the test step never ran, so this test proves nothing")
+	// The Test step tells the browser tests exactly where to save
+	// screenshots. That variable is the run's own statement of where
+	// evidence goes.
+	screenshotDir, err := os.ReadFile(browserEnvLog)
+	if err != nil {
+		t.Fatalf("the browser-test command never ran, so this test proves nothing: %v", err)
 	}
-	if !strings.Contains(testPrompt, wantRunDir) {
-		t.Fatalf("test step did not point the agent at %s:\n%s", wantRunDir, testPrompt)
+	if want := filepath.Join(wantRunDir, "screenshots"); string(screenshotDir) != want {
+		t.Fatalf("test step pointed the browser tests at %q, want %q", screenshotDir, want)
 	}
-	if strings.Contains(testPrompt, legacyRoot) {
-		t.Fatalf("test step still points the agent at the shared temp directory %s:\n%s", legacyRoot, testPrompt)
+	if strings.Contains(string(screenshotDir), legacyRoot) {
+		t.Fatalf("test step still points the browser tests at the shared temp directory %s: %s", legacyRoot, screenshotDir)
 	}
 
 	// Every pipeline agent carries the steering preamble, which permits exactly

@@ -63,7 +63,7 @@ func TestRenderDriveResult_CIMonitorInterrupted(t *testing.T) {
 		}
 	}
 	// It must not shove the ordinary failure/gate guidance at the agent.
-	if strings.Contains(rendered, preserveGateFixCommitsGuidance) {
+	if strings.Contains(rendered, preservePipelineCommitsGuidance) {
 		t.Errorf("interrupted CI monitor output leaked ordinary gate-fix guidance:\n%s", rendered)
 	}
 }

@@ -35,7 +35,6 @@ func TestCommitAgentFixes_RefusesToCommitOnOutOfBandResetHead(t *testing.T) {
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	sctx := newTestContext(t, &mockAgent{name: "codex"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
 
 	guard := filepath.Join(dir, "guard.sh")
 
@@ -103,7 +102,6 @@ func TestCommitAgentFixes_RefusesOnBackwardReset(t *testing.T) {
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	sctx := newTestContext(t, &mockAgent{name: "codex"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
 
 	if err := os.WriteFile(filepath.Join(dir, "guard.sh"), []byte("FORCE_INCLUDE\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -136,7 +134,6 @@ func TestCommitAgentFixes_RefusesResetDuringCommit(t *testing.T) {
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	sctx := newTestContext(t, &mockAgent{name: "codex"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
 
 	// The concurrent reset is driven by a git shim rather than a repository
 	// hook, so this regression keeps reproducing the incident for commits the
@@ -178,7 +175,6 @@ func TestCommitAgentFixes_AllowsForwardAgentCommit(t *testing.T) {
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	sctx := newTestContext(t, &mockAgent{name: "codex"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
 
 	// Agent makes its own forward commit (descendant of the recorded head).
 	if err := os.WriteFile(filepath.Join(dir, "agent.txt"), []byte("agent commit\n"), 0o644); err != nil {
@@ -202,9 +198,8 @@ func TestCommitAgentFixes_AllowsForwardAgentCommit(t *testing.T) {
 
 func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 	postReviewSteps := []pipeline.Step{
-		&TestStep{},
+		&ScreenshotsStep{},
 		&DocumentStep{},
-		&LintStep{},
 		&PushStep{},
 		&PRStep{},
 		&CIStep{},
@@ -219,6 +214,8 @@ func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 			t.Fatalf("covered post-review step %d = %s, want %s from fixed pipeline order", i, step.Name(), want)
 		}
 	}
+	// Lint and Test now run before Review but keep the same entry guard.
+	guardedSteps := append([]pipeline.Step{&LintStep{}, &TestStep{}}, postReviewSteps...)
 
 	resetHeads := []struct {
 		name string
@@ -245,7 +242,7 @@ func TestPostReviewStepsRefuseHeadClobberAtEntry(t *testing.T) {
 		},
 	}
 
-	for _, step := range postReviewSteps {
+	for _, step := range guardedSteps {
 		for _, reset := range resetHeads {
 			t.Run(string(step.Name())+"/"+reset.name, func(t *testing.T) {
 				dir, baseSHA, reviewedHead := setupGitRepo(t)

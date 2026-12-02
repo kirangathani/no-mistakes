@@ -4,7 +4,7 @@ import "testing"
 
 func TestPromptBoundarySnapshot(t *testing.T) {
 	const want = `Gate-step phase boundary:
-- You are the document phase inside an already active no-mistakes run. Inspect, fix, and return only this assigned phase.
+- You are the document phase inside an already active no-mistakes run. Do only this assigned phase's work and return.
 - Never invoke no-mistakes init, axi run, rerun, respond, sync, abort, eject, or directly push a gate. Never initialize or control another pipeline.
 - Delivery requirements in user intent remain authoritative acceptance context for evaluating this change. Do not personally execute other validation, push, PR, or CI phases; the outer executor alone owns every phase other than this assigned one.
 - When this phase is complete, return its requested structured result to the outer executor.

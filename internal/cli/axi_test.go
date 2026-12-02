@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 	toon "github.com/toon-format/toon-go"
 
-	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
@@ -222,7 +221,6 @@ func TestRunObjectRendersActiveStepDiagnostics(t *testing.T) {
 				LastActivity:     "codex started pid=4242",
 				AgentPID:         &pid,
 				FixRoundCount:    0,
-				AutoFixLimit:     3,
 				PendingFixSource: db.RoundSelectionSourceAutoFix,
 				QuietWarning:     10 * time.Minute,
 			},
@@ -234,7 +232,7 @@ func TestRunObjectRendersActiveStepDiagnostics(t *testing.T) {
 		"active_steps[1]{step,status,active_for,round_active_for,last_activity,agent_pid,round}:\n",
 		"review,fixing,20m0s,30s",
 		"quiet 11m0s ago: codex started pid=4242",
-		`,"4242",auto-fix 1/3`,
+		`,"4242",auto-fix 1`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("active diagnostics missing %q in:\n%s", want, out)
@@ -266,61 +264,6 @@ func TestRunObjectRendersLegacyActiveStepWithoutRoundClock(t *testing.T) {
 	}
 }
 
-func TestStatusRendersCurrentAutoFixAttemptWithPersistedLimit(t *testing.T) {
-	database := openTestDB(t)
-	repo, err := database.InsertRepo(t.TempDir(), "origin", "main")
-	if err != nil {
-		t.Fatalf("insert repo: %v", err)
-	}
-	run, err := database.InsertRun(repo.ID, "feature/current", "abcdef1234567890", "base")
-	if err != nil {
-		t.Fatalf("insert run: %v", err)
-	}
-	if err := database.UpdateRunStatus(run.ID, types.RunRunning); err != nil {
-		t.Fatalf("mark run running: %v", err)
-	}
-	step, err := database.InsertStepResult(run.ID, types.StepReview)
-	if err != nil {
-		t.Fatalf("insert step: %v", err)
-	}
-	if err := database.UpdateStepStatus(step.ID, types.StepStatusFixing); err != nil {
-		t.Fatalf("mark step fixing: %v", err)
-	}
-	if err := database.SetStepAutoFixLimit(step.ID, 2); err != nil {
-		t.Fatalf("set auto-fix limit: %v", err)
-	}
-	findings := findingsJSON(t, []types.Finding{{ID: "review-1", Action: types.ActionAutoFix, Description: "x"}}, "one")
-	round, err := database.InsertStepRound(step.ID, 1, "initial", &findings, nil, 10)
-	if err != nil {
-		t.Fatalf("insert round: %v", err)
-	}
-	selected := `["review-1"]`
-	if err := database.SetStepRoundSelection(round.ID, &selected, db.RoundSelectionSourceAutoFix); err != nil {
-		t.Fatalf("set selected findings: %v", err)
-	}
-
-	steps, err := database.GetStepsByRun(run.ID)
-	if err != nil {
-		t.Fatalf("load steps: %v", err)
-	}
-	rv := runViewFromDB(run, steps, database)
-	reviewLimit := 9
-	annotateRunView(&axiEnv{
-		d: database,
-		p: paths.WithRoot(t.TempDir()),
-		cfg: &config.GlobalConfig{
-			AutoFix: config.AutoFixRaw{Review: &reviewLimit},
-		},
-	}, &rv)
-	out := axiDoc(runObjectField(rv))
-	if !strings.Contains(out, `review,fixing`) || !strings.Contains(out, `auto-fix 1/2`) {
-		t.Fatalf("status should render the in-flight first auto-fix attempt with persisted limit, got:\n%s", out)
-	}
-	if strings.Contains(out, `auto-fix 1/9`) {
-		t.Fatalf("status should not use the current global config limit, got:\n%s", out)
-	}
-}
-
 func TestFormatParkedFor(t *testing.T) {
 	restore := nowUnix
 	nowUnix = func() int64 { return 1_000_000 }
@@ -346,24 +289,6 @@ func TestFormatParkedFor(t *testing.T) {
 	}
 }
 
-func TestGateHelpForUnvalidatedTestWorkDoesNotOfferSkip(t *testing.T) {
-	gate := stepView{
-		Name:   "test",
-		Status: "awaiting_approval",
-		FindingsJSON: findingsJSON(t, []types.Finding{
-			{ID: types.FindingIDTestAgentTimeout, Severity: "warning", Action: types.ActionAskUser, Description: "budget cut"},
-			{ID: types.FindingIDTestAgentUnvalidatedWork, Severity: "error", Action: types.ActionAskUser, Description: "uncommitted changes to fix.txt"},
-		}, "Test agent exceeded its invocation budget"),
-	}
-	out := axiDoc(gateFields(gate)...)
-	if strings.Contains(out, "--action skip") || strings.Contains(out, "--action approve") {
-		t.Fatalf("gate help offers a response that would publish unvalidated work:\n%s", out)
-	}
-	if !strings.Contains(out, "Do not skip this step") || !strings.Contains(out, "--action fix") || !strings.Contains(out, "`no-mistakes axi abort`") {
-		t.Fatalf("gate help missing the skip warning, the fix path, or the real abort command:\n%s", out)
-	}
-}
-
 func TestWriteGateShape(t *testing.T) {
 	gate := stepView{
 		Name:   "review",
@@ -382,15 +307,17 @@ func TestWriteGateShape(t *testing.T) {
 		"  findings[1]{id,severity,file,action,description}:\n",
 		`    review-1,warning,main.go,ask-user,"calls os.Exit, leaks fd"`,
 		"no-mistakes axi respond --action approve",
-		"to have the pipeline fix the selected findings (do not edit files yourself)",
-		// Review gate carries the auto-fix-disabled note and the keep-driving
-		// reminder so an agent reads them at the point of use.
-		"Review auto-fix is disabled by default",
-		"auto_fix.review > 0",
+		"fix them yourself in your worktree, commit, and run `no-mistakes axi run --intent",
+		// The keep-driving reminder reaches the agent at the point of use.
 		"the run never advances past a gate on its own",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("gate missing %q in:\n%s", want, out)
+		}
+	}
+	for _, retired := range []string{"--action fix", "--findings", "auto_fix"} {
+		if strings.Contains(out, retired) {
+			t.Errorf("gate still offers the retired %q in:\n%s", retired, out)
 		}
 	}
 }
@@ -410,16 +337,16 @@ func TestRenderDriveResult_ProtectedPathGateHelp(t *testing.T) {
 				want: []string{
 					"explicit operator response", "Approve is rejected",
 					"operator inspect and resolve", "repository's authorized workflow",
-					"no-mistakes axi respond --action fix`", "retry the refused step",
+					"no-mistakes axi respond --action retry`", "re-run the refused step",
 					"including its commit and publication",
 				},
-				absent: []string{"--action approve", "do not edit files yourself"},
+				absent: []string{"--action approve", "--action fix", "fix them yourself"},
 			},
 			{
 				name:     "ordinary",
 				findings: findingsJSON(t, []types.Finding{{ID: "doc-1", Action: types.ActionAskUser, Description: "clarify documentation"}}, "Documentation decision"),
-				want:     []string{"no-mistakes axi respond --action approve", "--action fix --findings <ids>", "do not edit files yourself"},
-				absent:   []string{"protected-path", "Approve is rejected"},
+				want:     []string{"no-mistakes axi respond --action approve", "fix them yourself in your worktree, commit"},
+				absent:   []string{"protected-path", "Approve is rejected", "--action fix", "--action retry"},
 			},
 		} {
 			t.Run(string(status)+"/"+tc.name, func(t *testing.T) {
@@ -439,7 +366,7 @@ func TestRenderDriveResult_ProtectedPathGateHelp(t *testing.T) {
 					t.Fatalf("decode emitted gate help: %v\n%s", err, buf.String())
 				}
 				help := strings.Join(doc.Help, "\n")
-				for _, want := range append(tc.want, "--action skip", "axi logs --step document --full", preserveGateFixCommitsGuidance) {
+				for _, want := range append(tc.want, "--action skip", "axi logs --step document --full", preservePipelineCommitsGuidance) {
 					if !strings.Contains(help, want) {
 						t.Errorf("gate help missing %q:\n%s", want, help)
 					}
@@ -493,10 +420,10 @@ func TestAxiDocEncodingFailureIsNeverSilent(t *testing.T) {
 	}
 }
 
-// TestGateNote_ReviewOnly verifies the review-auto-fix-disabled note appears
-// only at the review gate, while the keep-driving reminder appears at every
-// gate.
-func TestGateNote_ReviewOnly(t *testing.T) {
+// TestGateNote_KeepDrivingOnEveryGate verifies every gate carries the
+// keep-driving reminder and points the coding agent at fixing its own findings,
+// and that no gate still advertises the retired review auto-fix setting.
+func TestGateNote_KeepDrivingOnEveryGate(t *testing.T) {
 	mk := func(step string) string {
 		gate := stepView{
 			Name:   step,
@@ -508,47 +435,17 @@ func TestGateNote_ReviewOnly(t *testing.T) {
 		return axiDoc(gateFields(gate)...)
 	}
 
-	review := mk("review")
-	if !strings.Contains(review, "Review auto-fix is disabled by default") {
-		t.Errorf("review gate missing the auto-fix-disabled note in:\n%s", review)
-	}
-	if !strings.Contains(review, "auto_fix.review > 0") {
-		t.Errorf("review gate missing the auto-fix override note in:\n%s", review)
-	}
-
-	lint := mk("lint")
-	if strings.Contains(lint, "Review auto-fix is disabled") {
-		t.Errorf("non-review gate should not carry the review note in:\n%s", lint)
-	}
-	if !strings.Contains(lint, "the run never advances past a gate on its own") {
-		t.Errorf("every gate should carry the keep-driving reminder in:\n%s", lint)
-	}
-}
-
-func TestParseAddFinding(t *testing.T) {
-	f, err := parseAddFinding(`{"description":"add a nil check","action":"auto-fix","file":"x.go"}`)
-	if err != nil {
-		t.Fatalf("parseAddFinding: %v", err)
-	}
-	if f.Description != "add a nil check" || f.Action != types.ActionAutoFix || f.File != "x.go" {
-		t.Errorf("parsed finding = %+v", f)
-	}
-
-	if _, err := parseAddFinding(`{"action":"auto-fix"}`); err == nil {
-		t.Error("expected error for missing description")
-	}
-	if _, err := parseAddFinding(`not json`); err == nil {
-		t.Error("expected error for invalid JSON")
-	}
-}
-
-func TestSplitCSV(t *testing.T) {
-	got := splitCSV(" a, b ,,c ")
-	if len(got) != 3 || got[0] != "a" || got[1] != "b" || got[2] != "c" {
-		t.Errorf("splitCSV = %#v", got)
-	}
-	if splitCSV("") != nil {
-		t.Error("empty splitCSV should be nil")
+	for _, step := range []string{"review", "lint"} {
+		out := mk(step)
+		if strings.Contains(out, "auto_fix") || strings.Contains(out, "auto-fix is disabled") {
+			t.Errorf("%s gate still advertises the retired auto_fix setting in:\n%s", step, out)
+		}
+		if !strings.Contains(out, "fix them yourself in your worktree, commit") {
+			t.Errorf("%s gate does not send findings back to the coding agent in:\n%s", step, out)
+		}
+		if !strings.Contains(out, "the run never advances past a gate on its own") {
+			t.Errorf("every gate should carry the keep-driving reminder in:\n%s", out)
+		}
 	}
 }
 

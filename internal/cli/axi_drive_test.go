@@ -404,10 +404,6 @@ func TestDriveRun_YesLeavesRefusalGatesAwaitingResponse(t *testing.T) {
 	defer client.Close()
 
 	protectedPath := pipeline.ProtectedPathOutcome(&pipeline.ProtectedPathError{Path: "package.lock", Rule: "*.lock"}).Findings
-	unvalidatedWork := findingsJSON(t, []types.Finding{
-		{ID: types.FindingIDTestAgentTimeout, Severity: "warning", Action: types.ActionAskUser, Description: "budget cut"},
-		{ID: types.FindingIDTestAgentUnvalidatedWork, Severity: "error", Action: types.ActionAskUser, Description: "uncommitted changes to fix_test.go"},
-	}, "Test agent exceeded its invocation budget")
 	for _, refusal := range []struct {
 		step     types.StepName
 		findings string
@@ -415,7 +411,6 @@ func TestDriveRun_YesLeavesRefusalGatesAwaitingResponse(t *testing.T) {
 		want     string
 	}{
 		{types.StepCI, protectedPath, "1 awaiting", "package.lock"},
-		{types.StepTest, unvalidatedWork, "2 awaiting", "fix_test.go"},
 	} {
 		for _, status := range []types.StepStatus{types.StepStatusAwaitingApproval, types.StepStatusFixReview} {
 			t.Run(string(refusal.step)+"/"+string(status), func(t *testing.T) {
@@ -456,86 +451,76 @@ func TestDriveRun_YesLeavesRefusalGatesAwaitingResponse(t *testing.T) {
 	}
 }
 
-func TestGateResolution(t *testing.T) {
+func TestGateHasActionableFindings(t *testing.T) {
 	tests := []struct {
-		name         string
-		gate         stepView
-		alreadyFixed bool
-		wantAction   types.ApprovalAction
-		wantIDs      []string
+		name string
+		gate stepView
+		want bool
+		skip string
 	}{
 		{
-			name: "actionable findings are fixed with every finding selected",
+			name: "actionable findings return the gate to the coding agent",
 			gate: stepView{
 				Name:         "review",
 				Status:       string(types.StepStatusAwaitingApproval),
 				FindingsJSON: `{"findings":[{"id":"review-1","severity":"warning","description":"design choice","action":"ask-user"},{"id":"review-2","severity":"info","description":"fyi","action":"no-op"}],"summary":"2"}`,
 			},
-			wantAction: types.ActionFix,
-			wantIDs:    []string{"review-1", "review-2"},
+			want: true,
 		},
 		{
-			name: "only non-actionable findings are approved",
+			name: "only non-actionable findings are approvable",
 			gate: stepView{
 				Name:         "test",
 				Status:       string(types.StepStatusAwaitingApproval),
 				FindingsJSON: `{"findings":[{"id":"test-1","severity":"info","description":"fyi","action":"no-op"}],"summary":"1"}`,
 			},
-			wantAction: types.ActionApprove,
+			want: false,
 		},
 		{
-			name: "no findings are approved",
+			name: "no findings are approvable",
 			gate: stepView{
 				Name:         "push",
 				Status:       string(types.StepStatusAwaitingApproval),
 				FindingsJSON: ``,
 			},
-			wantAction: types.ActionApprove,
+			want: false,
 		},
 		{
-			name: "already fixed step is approved (no fix loop)",
+			name: "a legacy fix review with an actionable finding is still not approved",
 			gate: stepView{
 				Name:         "review",
 				Status:       string(types.StepStatusFixReview),
 				FindingsJSON: `{"findings":[{"id":"review-1","severity":"warning","description":"still here","action":"ask-user"}],"summary":"1"}`,
 			},
-			alreadyFixed: true,
-			wantAction:   types.ActionApprove,
+			want: true,
 		},
 		{
-			name: "reattached fix review is approved without in-memory fix state",
-			gate: stepView{
-				Name:         "review",
-				Status:       string(types.StepStatusFixReview),
-				FindingsJSON: `{"findings":[{"id":"review-1","severity":"warning","description":"still here","action":"ask-user"}],"summary":"1"}`,
-			},
-			wantAction: types.ActionApprove,
-		},
-		{
-			name: "actionable findings without ids are approved rather than fixing nothing",
+			name: "actionable findings without ids are still actionable",
 			gate: stepView{
 				Name:         "review",
 				Status:       string(types.StepStatusAwaitingApproval),
 				FindingsJSON: `{"findings":[{"severity":"warning","description":"no id","action":"ask-user"}],"summary":"1"}`,
 			},
-			wantAction: types.ActionApprove,
+			want: true,
+		},
+		{
+			name: "an unreadable payload is never approved",
+			gate: stepView{
+				Name:         "review",
+				Status:       string(types.StepStatusAwaitingApproval),
+				FindingsJSON: `{"findings":`,
+			},
+			want: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			action, ids := gateResolution(tt.gate, tt.alreadyFixed)
-			t.Logf("auto-resolution action=%s finding_ids=%v", action, ids)
-			if action != tt.wantAction {
-				t.Fatalf("action = %s, want %s", action, tt.wantAction)
+			if tt.skip != "" {
+				t.Skip(tt.skip)
 			}
-			if len(ids) != len(tt.wantIDs) {
-				t.Fatalf("ids = %v, want %v", ids, tt.wantIDs)
-			}
-			for i := range ids {
-				if ids[i] != tt.wantIDs[i] {
-					t.Fatalf("ids = %v, want %v", ids, tt.wantIDs)
-				}
+			if got := gateHasActionableFindings(tt.gate); got != tt.want {
+				t.Fatalf("gateHasActionableFindings = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -579,11 +564,11 @@ func TestRenderDriveResult_ChecksPassed(t *testing.T) {
 	if strings.Contains(got, "declares no CI") {
 		t.Errorf("all-green path must not claim no_ci declaration:\n%s", got)
 	}
-	// No fixes were applied, so neither the fixes table nor the
-	// acknowledge-your-misses instruction should appear.
-	for _, reject := range []string{"fixes[", "acknowledge"} {
+	// The pipeline committed nothing, so neither the pipeline_commits table
+	// nor the instruction to report those commits should appear.
+	for _, reject := range []string{"pipeline_commits[", "committed on top of your change"} {
 		if strings.Contains(got, reject) {
-			t.Errorf("checks-passed output without fixes must not contain %q:\n%s", reject, got)
+			t.Errorf("checks-passed output without pipeline commits must not contain %q:\n%s", reject, got)
 		}
 	}
 }
@@ -661,11 +646,11 @@ func TestRenderDriveResult_ChecksPassedWithFixes(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		"outcome: checks-passed",
-		"fixes[2]{step,summary}:",
+		"pipeline_commits[2]{step,summary}:",
 		"review,handle nil pointer in executor",
 		"test,fix attempted (no result recorded)",
 		"Summarize this pipeline run for the user",
-		"acknowledge the misses and list each fix so the user can review them",
+		"The pipeline committed on top of your change (see `pipeline_commits`)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("checks-passed output missing %q in:\n%s", want, got)
@@ -716,9 +701,9 @@ func TestRenderDriveResult_TerminalPassedWithFixes(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		"outcome: passed",
-		"fixes[1]{step,summary}:",
+		"pipeline_commits[1]{step,summary}:",
 		"lint,remove unused import",
-		"acknowledge the misses and list each fix so the user can review them",
+		"The pipeline committed on top of your change (see `pipeline_commits`)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("terminal passed output missing %q in:\n%s", want, got)
@@ -744,7 +729,7 @@ func TestRenderDriveResult_NoChangeFixRoundIsNotReportedAsAFix(t *testing.T) {
 		t.Fatalf("terminal passed must exit 0, got error: %v", err)
 	}
 	got := out.String()
-	for _, unwanted := range []string{"fixes[", "acknowledge the misses"} {
+	for _, unwanted := range []string{"pipeline_commits[", "committed on top of your change"} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("a round that changed nothing must not be reported as a fix, found %q in:\n%s", unwanted, got)
 		}
@@ -927,8 +912,8 @@ func TestDriveRun_YesLeavesAnOpenReviewQuestionAwaitingAnAnswer(t *testing.T) {
 	}
 }
 
-// A gate with no review question is unaffected: --yes still resolves ordinary
-// ask-user findings as standing consent, which is what it is for.
+// A gate with no review question is not mistaken for one: only the category,
+// never an ordinary ask-user finding or an ID prefix, triggers the carve-out.
 func TestDriveRun_YesStillResolvesAGateWithoutAReviewQuestion(t *testing.T) {
 	findings := `{"findings":[{"id":"f1","severity":"warning","description":"ordinary finding","action":"ask-user"}],"summary":"one issue"}`
 	parsed, err := types.ParseFindingsJSON(findings)

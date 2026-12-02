@@ -101,7 +101,7 @@ func TestExecutor_RecoveredGateResumerReceivesTheRunsEvidenceDir(t *testing.T) {
 		return &StepOutcome{}, nil
 	}
 
-	exec := NewExecutor(database, p, &config.Config{AutoFix: config.AutoFix{Review: 2}}, newFakeSessionAgent(), []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), []Step{step}, nil)
 	exec.SetGateReconcileTimings(10*time.Millisecond, time.Second)
 
 	done := make(chan error, 1)

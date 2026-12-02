@@ -489,71 +489,15 @@ func findingsJSON(t *testing.T, findings types.Findings) string {
 	return string(raw)
 }
 
-// TestTestFindingsSchema_DoesNotSolicitAbsolutePaths pins the other half of the
-// fix. The renderer only ever accepts an artifact path that resolves under the
-// worktree or the run's evidence directory, but the schema used to ask for
-// "absolute paths for temporary local evidence files when available" - so the
-// pipeline solicited the operator's home directory and then published it.
-// Redacting while still asking for it leaves the tool fighting itself.
-func TestTestFindingsSchema_DoesNotSolicitAbsolutePaths(t *testing.T) {
-	t.Parallel()
-	var schema map[string]any
-	if err := json.Unmarshal(testFindingsSchema, &schema); err != nil {
-		t.Fatalf("test findings schema is not valid JSON: %v", err)
-	}
-	description := artifactPathDescription(t, schema)
-	if strings.Contains(strings.ToLower(description), "absolute") {
-		t.Fatalf("artifact path schema still solicits absolute paths: %q", description)
-	}
-	for _, want := range []string{"repository-relative", "evidence directory"} {
-		if !strings.Contains(description, want) {
-			t.Fatalf("expected artifact path schema to name %q, got: %q", want, description)
-		}
-	}
-}
-
-func artifactPathDescription(t *testing.T, schema map[string]any) string {
-	t.Helper()
-	properties, _ := schema["properties"].(map[string]any)
-	artifacts, _ := properties["artifacts"].(map[string]any)
-	items, _ := artifacts["items"].(map[string]any)
-	itemProperties, _ := items["properties"].(map[string]any)
-	pathProperty, _ := itemProperties["path"].(map[string]any)
-	description, ok := pathProperty["description"].(string)
-	if !ok {
-		t.Fatalf("artifact path property has no description: %#v", pathProperty)
-	}
-	return description
-}
-
-// TestTestFindingsSchema_KeepsEvidenceDirectoryPathsReportable is the other
-// side of the schema contract, and the correction to a first attempt that
-// closed the loop too far.
-//
-// The renderer's allowlist for an absolute artifact path is the worktree or the
-// run's evidence directory (see sanitizeArtifactPath); a path under neither is
+// TestPRBody_EvidenceDirectoryArtifactPathsStayReportable: the renderer's
+// allowlist for an absolute artifact path is the worktree or the run's
+// evidence directory (see sanitizeArtifactPath); a path under neither is
 // dropped rather than rendered. The evidence directory defaults to
-// <NM_HOME>/evidence/<run-id> and NM_HOME defaults to a directory under the
-// operator's home, so a schema clause forbidding home directory paths outright
-// would forbid the one path an evidence artifact has to report - an obedient
-// agent would drop its own evidence.
-//
-// Keeping that path reportable is safe because publication safety belongs to
-// the redaction boundary in pr.go, not to the schema. The schema's job is only
-// to stop soliciting paths from elsewhere on the machine.
-func TestTestFindingsSchema_KeepsEvidenceDirectoryPathsReportable(t *testing.T) {
+// <NM_HOME>/evidence/<run-id> under the operator's home, so it must render
+// (redacted) rather than be dropped: publication safety belongs to the
+// redaction boundary in pr.go.
+func TestPRBody_EvidenceDirectoryArtifactPathsStayReportable(t *testing.T) {
 	t.Parallel()
-
-	var schema map[string]any
-	if err := json.Unmarshal(testFindingsSchema, &schema); err != nil {
-		t.Fatalf("test findings schema is not valid JSON: %v", err)
-	}
-	// Any mention of a home directory here is wrong in both directions: it
-	// either solicits the path the boundary has to strip, or forbids the one
-	// the renderer requires.
-	if description := artifactPathDescription(t, schema); strings.Contains(strings.ToLower(description), "home director") {
-		t.Fatalf("artifact path schema must not rule on home directories, that is the redaction boundary's job: %q", description)
-	}
 
 	t.Run("evidence directory path is rendered, not dropped", func(t *testing.T) {
 		t.Parallel()

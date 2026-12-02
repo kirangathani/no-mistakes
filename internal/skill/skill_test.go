@@ -77,13 +77,18 @@ func TestBodyDocumentsAxiGateGuidance(t *testing.T) {
 		"inspect it with `no-mistakes axi status`",
 		"drive it with `no-mistakes axi respond`",
 		"when it still matches your current `HEAD`",
-		"**Review auto-fix is disabled by default**",
-		"blocking and",
-		"ask-user review findings park for your decision",
-		"`auto_fix.review > 0`",
+		"**No Mistakes has no fixer.**",
+		"You fix every finding yourself.",
+		"There is no `--action fix`.",
+		"`--action retry` exists only at a",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("body should document AXI gate guidance: missing %q", want)
+		}
+	}
+	for _, retired := range []string{"auto_fix", "--findings"} {
+		if strings.Contains(md, retired) {
+			t.Errorf("body still documents the retired %q", retired)
 		}
 	}
 	if strings.Contains(md, "drive it to an outcome with `axi respond`") {

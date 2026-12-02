@@ -12,51 +12,24 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// review-loop role markers. These substrings identify which pipeline duty a
-// captured agent invocation served, by matching the real prompt the running
-// binary issued (not by inspecting source): the initial review, the fixer's
-// review-fix turn, and the post-fix rereview.
-const (
-	reviewTurnMarker   = "Review the code changes and return structured findings"
-	fixTurnMarker      = "Previous review findings to address"
-	rereviewTurnMarker = "Previous rounds for this step"
-)
+// reviewTurnMarker identifies a review turn by the real prompt the running
+// binary issued (not by inspecting source).
+const reviewTurnMarker = "Review the code changes and return structured findings"
 
-// writeReviewAgentsRoutingScenario scripts the fake agent so the review loop
-// exercises all three roles in one run: the initial review reports a single
-// blocking finding (forcing a fix round when the operator responds "fix"), the
-// fixer turn resolves it, and the rereview comes back clean. Every other step
-// gets the clean catch-all so push completes.
+// writeReviewAgentsRoutingScenario scripts the fake agent so the review reports
+// a single blocking finding, parking the run at the review gate. Every other
+// step gets the clean catch-all so push completes once the gate is approved.
 func writeReviewAgentsRoutingScenario(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "review-agents-routing-scenario.yaml")
 	content := `actions:
-  - match: "` + fixTurnMarker + `"
-    text: "addressed the review finding"
-    edits:
-      - path: "feature.txt"
-        old: "seed for review-agents routing\n"
-        new: "fixed for review-agents routing\n"
-    stage: ["feature.txt"]
-    structured:
-      summary: "resolve review finding"
-  - match: "` + rereviewTurnMarker + `"
-    text: "clean after fix"
-    structured:
-      findings: []
-      summary: "clean after fix"
-      risk_level: low
-      risk_rationale: "issue resolved by the fixer"
-      risk_scope: source-or-external
-      reviewed_paths:
-        - "feature.txt"
   - match: "` + reviewTurnMarker + `"
     text: "found one blocking issue"
     structured:
       findings:
         - id: "routing-check"
           severity: warning
-          description: "mechanical issue routed through the fixer role"
+          description: "issue that parks the review gate"
           file: "feature.txt"
           action: auto-fix
           review_scope: source
@@ -93,27 +66,23 @@ func writeReviewAgentsRoutingScenario(t *testing.T) string {
 
 // TestReviewAgentsRouteIndependentProfilesOnRealBinary drives the real
 // no-mistakes binary end to end (init -> git push -> daemon pipeline) and
-// proves the review loop routes each role to its own operator-configured
-// harness profile, while every non-review step keeps the default profile.
+// proves the review turn runs on the operator-configured reviewer profile,
+// while every non-review step keeps the default profile.
 //
-// The three profiles are distinguished by unique --model argv values captured
-// from the real agent subprocess: the reviewer and the post-fix rereviewer both
-// carry the reviewer model, the fixer's review-fix turn carries the fixer
-// model, and document/test/lint carry the default model. Before the run-start
-// wiring fix, a normally-started (push-triggered) run built its agent inline and
-// never applied the review-role router, so every review-loop turn ran on the
-// default profile; this test fails in that world.
+// The profiles are distinguished by unique --model argv values captured from
+// the real agent subprocess. Before the run-start wiring fix, a normally-started
+// (push-triggered) run built its agent inline and never applied the review-role
+// router, so the review turn ran on the default profile; this test fails in
+// that world.
 func TestReviewAgentsRouteIndependentProfilesOnRealBinary(t *testing.T) {
 	const (
 		defaultModel  = "default-sonnet-e2e"
 		reviewerModel = "reviewer-opus-e2e"
-		fixerModel    = "fixer-flash-e2e"
 	)
 	extra := "agent_config:\n" +
 		"  claude: {model: " + defaultModel + "}\n" +
 		"review_agents:\n" +
-		"  reviewer: {agent: claude, model: " + reviewerModel + "}\n" +
-		"  fixer: {agent: claude, model: " + fixerModel + "}\n"
+		"  reviewer: {agent: claude, model: " + reviewerModel + "}\n"
 
 	h := NewHarness(t, SetupOpts{
 		Agent:             "claude",
@@ -129,14 +98,13 @@ func TestReviewAgentsRouteIndependentProfilesOnRealBinary(t *testing.T) {
 	h.CommitChange(branch, "feature.txt", "seed for review-agents routing\n", "add feature for review-agents routing")
 	h.PushToGate(branch)
 
-	// The initial review reports a blocking finding, so the run parks at the
-	// review gate. Respond "fix" to drive the fixer's review-fix turn and the
-	// subsequent rereview through the real pipeline.
+	// The review reports a blocking finding, so the run parks at the review
+	// gate. Approving it drives the remaining steps on the default profile.
 	gated := waitForStepStatus(t, h, branch, types.StepReview, types.StepStatusAwaitingApproval, 90*time.Second)
 	if gated == nil {
 		t.Fatal("run did not park at the review gate")
 	}
-	h.RespondWithFindings(gated.ID, types.StepReview, types.ActionFix, []string{"routing-check"})
+	h.Respond(gated.ID, types.StepReview, types.ActionApprove)
 
 	run := h.WaitForRun(branch, 120*time.Second)
 	if run.Status != types.RunCompleted {
@@ -148,64 +116,33 @@ func TestReviewAgentsRouteIndependentProfilesOnRealBinary(t *testing.T) {
 	}
 
 	invs := h.AgentInvocations()
-
-	initialReview := firstInvocationMatching(invs, func(prompt string) bool {
-		return strings.Contains(prompt, reviewTurnMarker) &&
-			!strings.Contains(prompt, rereviewTurnMarker) &&
-			!strings.Contains(prompt, fixTurnMarker)
-	})
-	// The fix turn is the only one carrying the fix marker, and it is not a
-	// review turn. Its prompt also carries round history, so the marker alone is
-	// not enough to tell it apart from the rereview.
-	fixTurn := firstInvocationMatching(invs, func(prompt string) bool {
-		return strings.Contains(prompt, fixTurnMarker) &&
-			!strings.Contains(prompt, reviewTurnMarker)
-	})
-	// The rereview is a fresh review turn that also carries round history but not
-	// the fixer's fix marker.
-	rereview := firstInvocationMatching(invs, func(prompt string) bool {
-		return strings.Contains(prompt, reviewTurnMarker) &&
-			strings.Contains(prompt, rereviewTurnMarker) &&
-			!strings.Contains(prompt, fixTurnMarker)
+	review := firstInvocationMatching(invs, func(prompt string) bool {
+		return strings.Contains(prompt, reviewTurnMarker)
 	})
 	defaultTurn := firstInvocationMatching(invs, func(prompt string) bool {
-		return !strings.Contains(prompt, reviewTurnMarker) &&
-			!strings.Contains(prompt, fixTurnMarker) &&
-			!strings.Contains(prompt, rereviewTurnMarker)
+		return !strings.Contains(prompt, reviewTurnMarker)
 	})
-
-	if initialReview == nil || fixTurn == nil || rereview == nil || defaultTurn == nil {
-		t.Fatalf("missing a role turn: initialReview=%v fixTurn=%v rereview=%v defaultTurn=%v",
-			initialReview != nil, fixTurn != nil, rereview != nil, defaultTurn != nil)
+	if review == nil || defaultTurn == nil {
+		t.Fatalf("missing a role turn: review=%v defaultTurn=%v", review != nil, defaultTurn != nil)
 	}
 
 	t.Logf("role routing captured from the real agent subprocess argv:")
-	t.Logf("  initial review -> %s", modelArg(initialReview.Args))
-	t.Logf("  fixer review-fix -> %s", modelArg(fixTurn.Args))
-	t.Logf("  post-fix rereview -> %s", modelArg(rereview.Args))
+	t.Logf("  review -> %s", modelArg(review.Args))
 	t.Logf("  non-review step -> %s", modelArg(defaultTurn.Args))
 
-	// The reviewer profile drives the initial review and the fresh rereview;
-	// neither may leak the default or fixer model.
-	assertModelArg(t, "initial review", initialReview.Args, reviewerModel)
-	assertNotModelArg(t, "initial review", initialReview.Args, defaultModel, fixerModel)
-	assertModelArg(t, "post-fix rereview", rereview.Args, reviewerModel)
+	assertModelArg(t, "review", review.Args, reviewerModel)
+	assertNotModelArg(t, "review", review.Args, defaultModel)
 
-	// The fixer profile drives the review-fix turn only.
-	assertModelArg(t, "fixer review-fix", fixTurn.Args, fixerModel)
-	assertNotModelArg(t, "fixer review-fix", fixTurn.Args, defaultModel, reviewerModel)
-
-	// Every non-review step keeps the default profile: the review-loop scope
-	// must not bleed into document/test/lint.
+	// Every non-review step keeps the default profile: the review scope must
+	// not bleed into document/test.
 	assertModelArg(t, "non-review step", defaultTurn.Args, defaultModel)
-	assertNotModelArg(t, "non-review step", defaultTurn.Args, reviewerModel, fixerModel)
+	assertNotModelArg(t, "non-review step", defaultTurn.Args, reviewerModel)
 
-	// The initial review and the post-fix rereview must be session-free: a fresh
-	// review must never resume a prior turn's session (claude spells resume as
-	// "--resume <id>"). review.conversation is off here, as it is by default, so
-	// no review turn starts a reviewer session either.
-	assertNoResume(t, "initial review", initialReview.Args)
-	assertNoResume(t, "post-fix rereview", rereview.Args)
+	// The review must be session-free: it must never resume a prior turn's
+	// session (claude spells resume as "--resume <id>"). review.conversation is
+	// off here, as it is by default, so no review turn starts a reviewer session
+	// either.
+	assertNoResume(t, "review", review.Args)
 }
 
 // assertNoResume fails if args carries a session-resume flag, proving the turn

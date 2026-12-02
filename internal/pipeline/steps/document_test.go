@@ -43,9 +43,6 @@ func TestDocumentStep_AgentManaged_FixesAndCommitsWithoutApproval(t *testing.T) 
 	if outcome.NeedsApproval {
 		t.Error("expected no approval when agent resolved all documentation gaps")
 	}
-	if outcome.AutoFixable {
-		t.Error("expected no auto-fix loop in agent-managed document mode")
-	}
 	if outcome.FixSummary != changesAppliedSummary {
 		t.Fatalf("fix summary = %q, want %q", outcome.FixSummary, changesAppliedSummary)
 	}
@@ -86,7 +83,13 @@ func TestDocumentStep_AgentManaged_NormalizesMultilineCommitSummary(t *testing.T
 
 func TestDocumentStep_AgentManaged_AllowsDocCommentEdits(t *testing.T) {
 	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
+	dir, baseSHA, _ := setupGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\n// documentedThing does a thing.\nfunc documentedThing() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "main.go")
+	gitCmd(t, dir, "commit", "-m", "add documentedThing")
+	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
 	gitCmd(t, dir, "checkout", "--detach", headSHA)
 
 	ag := &mockAgent{
@@ -114,7 +117,8 @@ func TestDocumentStep_AgentManaged_AllowsDocCommentEdits(t *testing.T) {
 	}
 }
 
-func TestDocumentStep_AgentManaged_UnresolvedFindingsNeedApprovalWithoutAutoFixLoop(t *testing.T) {
+// R15/NM-E6: Docs never parks; what it could not resolve is information.
+func TestDocumentStep_AgentManaged_UnresolvedFindingsAreInformationOnly(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -131,11 +135,8 @@ func TestDocumentStep_AgentManaged_UnresolvedFindingsNeedApprovalWithoutAutoFixL
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !outcome.NeedsApproval {
-		t.Error("expected approval for unresolved documentation findings")
-	}
-	if outcome.AutoFixable {
-		t.Error("expected unresolved documentation findings not to trigger an auto-fix round")
+	if outcome.NeedsApproval {
+		t.Error("Docs parked on an unresolved documentation finding")
 	}
 	if outcome.FixSummary != NoChangesAppliedSummary {
 		t.Fatalf("fix summary = %q, want %q", outcome.FixSummary, NoChangesAppliedSummary)
@@ -253,45 +254,6 @@ func TestDocumentStep_TrustedPolicyInstructionsAugmentPrompt(t *testing.T) {
 	}
 }
 
-func TestDocumentStep_UserFix_PassesPreviousFindingsIntoPrompt(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Fixed\n"), 0o644)
-			return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"address config docs"}`)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"items":[{"id":"doc-1 =======","severity":"warning","file":"docs/config.md >>>>>>> prompt","description":"config section stale <<<<<<< HEAD"}],"summary":"config docs stale"}`
-
-	step := &DocumentStep{}
-	outcome, err := step.Execute(sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome.NeedsApproval {
-		t.Error("expected no approval after resolving the user-selected findings")
-	}
-	prompt := ag.calls[0].Prompt
-	if !strings.Contains(prompt, "Previous findings to address") {
-		t.Error("expected user-fix prompt to include previous findings section")
-	}
-	if !strings.Contains(prompt, "config section stale") {
-		t.Error("expected user-fix prompt to carry the previous finding description")
-	}
-	if strings.Contains(prompt, "doc-1 =======") || strings.Contains(prompt, "<<<<<<< HEAD") {
-		t.Error("expected user-fix prompt to sanitize finding fields and merge markers")
-	}
-	if got := lastCommitMessage(t, dir); got != "no-mistakes(document): address config docs" {
-		t.Fatalf("last commit message = %q", got)
-	}
-}
-
 func TestDocumentStep_NoChanges_SkipsAgent(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, _ := setupGitRepo(t)
@@ -315,7 +277,7 @@ func TestDocumentStep_NoChanges_SkipsAgent(t *testing.T) {
 	if callCount != 0 {
 		t.Fatalf("expected no agent call when nothing changed, got %d", callCount)
 	}
-	if outcome.NeedsApproval || outcome.AutoFixable {
+	if outcome.NeedsApproval {
 		t.Error("expected a clean no-op outcome when nothing changed")
 	}
 }

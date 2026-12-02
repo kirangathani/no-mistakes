@@ -23,6 +23,9 @@ import (
 // and a direct gate push. Every attempt must fail before creating a repo, run,
 // remote, worktree, or gate ref.
 func TestGateStepCannotStartRecursivePipeline(t *testing.T) {
+	// The claude and codex wrappers read the prompt and probe from Document.
+	// The others cannot, so they probe from the run's first agent turn, which
+	// is Review: the deterministic Test step launches no agent.
 	adapters := []struct {
 		name          string
 		agent         string
@@ -212,22 +215,22 @@ func installRecursiveIncidentAgent(t *testing.T, h *Harness, agentName, executab
 		promptSource = `prompt=$(cat)`
 		execAgent = fmt.Sprintf(`printf '%%s' "$prompt" | exec %s "$@"`, shellQuote(filepath.Join(realDir, executable)))
 	case "opencode":
-		promptSource = `prompt="combined documentation and lint housekeeping pass"`
+		promptSource = `prompt="Find what this change made stale"`
 	case "rovodev":
 		probeGuard = `case "$*" in
   "rovodev --help") exit 0 ;;
 esac`
-		promptSource = `prompt="combined documentation and lint housekeeping pass"`
+		promptSource = `prompt="Find what this change made stale"`
 	default:
 		if !completes {
-			promptSource = `prompt="combined documentation and lint housekeeping pass"`
+			promptSource = `prompt="Find what this change made stale"`
 		}
 	}
 	script := fmt.Sprintf(`#!/bin/sh
 %s
 %s
 case "$prompt" in
-  *"combined documentation and lint housekeeping pass"*)
+  *"Find what this change made stale"*)
     if mkdir "$NM_HOME/recursive-incident-claimed" 2>/dev/null; then
       git switch -c incident-recursive-child >/dev/null 2>&1
       run_attempt() {
@@ -286,13 +289,6 @@ func configureRecursiveIncidentAdapter(t *testing.T, h *Harness, agentName, exec
 	config := fmt.Sprintf(`agent: %s
 log_level: debug
 acpx_path: %s
-auto_fix:
-  rebase: 0
-  lint: 0
-  test: 0
-  review: 0
-  document: 0
-  ci: 0
 `, agentName, filepath.Join(h.BinDir, executable))
 	if err := os.WriteFile(filepath.Join(h.NMHome, "config.yaml"), []byte(config), 0o644); err != nil {
 		t.Fatalf("write %s config: %v", agentName, err)

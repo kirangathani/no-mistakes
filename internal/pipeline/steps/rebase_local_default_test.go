@@ -81,9 +81,6 @@ func TestRebaseStep_DetectsUnpushedLocalDefaultBranchCommits(t *testing.T) {
 	if outcome == nil || !outcome.NeedsApproval {
 		t.Fatalf("expected the rebase step to stop for review when the branch bundles unpushed local-default commits, got outcome=%#v", outcome)
 	}
-	if outcome.AutoFixable {
-		t.Fatalf("bundling unpushed local-default commits is not safely auto-fixable")
-	}
 	if !strings.Contains(outcome.Findings, "unrelated backend work") &&
 		!strings.Contains(strings.ToLower(outcome.Findings), "local") {
 		t.Fatalf("expected findings to flag the unpushed local-default-branch commits, got: %s", outcome.Findings)
@@ -101,13 +98,8 @@ func TestRebaseStep_DetectsUnpushedLocalDefaultBranchCommits(t *testing.T) {
 	if !strings.Contains(outcome.Findings, "proposed PR changes 3 file(s)") || findings.Items[0].File != "my_fix.txt" {
 		t.Fatalf("expected actual PR file evidence: %s", outcome.Findings)
 	}
-	sctx.Fixing = true
-	outcome, err = step.Execute(sctx)
-	if err != nil || !outcome.NeedsApproval || !strings.Contains(outcome.FixSummary, "no changes applied") {
-		t.Fatalf("expected explicit unsupported fix: %#v, %v", outcome, err)
-	}
 	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-		t.Fatalf("unsupported fix moved HEAD to %s", got)
+		t.Fatalf("parking on bundled commits moved HEAD to %s", got)
 	}
 }
 
@@ -164,8 +156,8 @@ func TestRebaseStep_DetectsUnpushedLocalDefaultBranchCommitsOnForcePush(t *testi
 	if outcome == nil || !outcome.NeedsApproval {
 		t.Fatalf("expected force-push rebase to stop for bundled local default commits, got outcome=%#v", outcome)
 	}
-	if outcome.AutoFixable {
-		t.Fatalf("bundled local default commits on a force push are not safely auto-fixable")
+	if findings, err := types.ParseFindingsJSON(outcome.Findings); err != nil || len(findings.Items) == 0 || findings.Items[0].Action != types.ActionAskUser {
+		t.Fatalf("bundled local default commits on a force push must ask the user, got: %s (%v)", outcome.Findings, err)
 	}
 	if !strings.Contains(outcome.Findings, "unrelated local main work") {
 		t.Fatalf("expected findings to mention the bundled local main commit, got: %s", outcome.Findings)
@@ -206,20 +198,14 @@ func TestRebaseStep_LocalDefaultTipIsIntendedDelivery(t *testing.T) {
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Repo.WorkingPath = dir
-	for _, fixing := range []bool{false, true} {
-		sctx.Fixing = fixing
-		outcome, err := (&RebaseStep{}).Execute(sctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if outcome.NeedsApproval || outcome.SkipRemaining {
-			t.Fatalf("intended work rejected: %#v", outcome)
-		}
-		if fixing && !strings.Contains(outcome.FixSummary, "no changes applied") {
-			t.Fatalf("no-op misreported: %#v", outcome)
-		}
-		if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != head {
-			t.Fatalf("HEAD moved: %s", got)
-		}
+	outcome, err := (&RebaseStep{}).Execute(sctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.NeedsApproval || outcome.SkipRemaining {
+		t.Fatalf("intended work rejected: %#v", outcome)
+	}
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("HEAD moved: %s", got)
 	}
 }

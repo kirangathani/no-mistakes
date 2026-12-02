@@ -12,63 +12,6 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-func TestExecutor_ApprovalFix(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	// Step that needs approval on first call, passes on second
-	callCount := 0
-	var step Step = &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			callCount++
-			if callCount == 1 {
-				return &StepOutcome{NeedsApproval: true, Findings: `{"issues":["bug"]}`}, nil
-			}
-			// After fix, re-evaluate passes
-			return &StepOutcome{NeedsApproval: false, ExitCode: 0}, nil
-		},
-	}
-
-	steps := []Step{step, newPassStep(types.StepTest)}
-	exec := NewExecutor(database, p, nil, nil, steps, nil)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- exec.Execute(context.Background(), run, repo, workDir)
-	}()
-
-	// Wait for awaiting_approval
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-
-	// Send fix action
-	exec.Respond(types.StepReview, types.ActionFix, nil)
-
-	// Wait for step to re-execute and complete (it passes on second call)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected no error, got: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("executor timed out")
-	}
-
-	// Both steps should be completed
-	dbSteps, _ := database.GetStepsByRun(run.ID)
-	if dbSteps[0].Status != types.StepStatusCompleted {
-		t.Errorf("review: expected %q, got %q", types.StepStatusCompleted, dbSteps[0].Status)
-	}
-	if dbSteps[1].Status != types.StepStatusCompleted {
-		t.Errorf("test: expected %q, got %q", types.StepStatusCompleted, dbSteps[1].Status)
-	}
-
-	// Step should have been called twice (initial + after fix)
-	if callCount != 2 {
-		t.Errorf("expected step to be called 2 times, got %d", callCount)
-	}
-}
-
 func TestExecutor_AwaitingAgentMarkerSetOnGateClearedOnRespond(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	workDir := t.TempDir()
@@ -102,7 +45,7 @@ func TestExecutor_AwaitingAgentMarkerSetOnGateClearedOnRespond(t *testing.T) {
 
 	// Responding clears it as the run resumes, so the marker is non-nil only
 	// while the run is actually parked awaiting the agent.
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepReview, types.ActionApprove); err != nil {
 		t.Fatalf("respond: %v", err)
 	}
 	select {
@@ -123,6 +66,11 @@ func TestExecutor_AwaitingAgentMarkerSetOnGateClearedOnRespond(t *testing.T) {
 	}
 }
 
+// A review gate parked on its reviewer's open question survives a daemon
+// restart: Resume re-parks it without re-running the completed review pass,
+// and the answer re-enters the step as a finalize turn that resumes the
+// persisted reviewer session. A legacy fixer session row left by an older
+// daemon must not break recovery.
 func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	if err := database.UpdateRunStatus(run.ID, types.RunRunning); err != nil {
@@ -140,7 +88,7 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 		t.Fatalf("read initial step timing: step=%+v err=%v", initial, err)
 	}
 	initialStartedAt := *initial.StartedAt
-	findings := `{"findings":[{"id":"review-1","severity":"warning","description":"needs a fix","action":"ask-user"}],"summary":"one issue"}`
+	findings := `{"findings":[{"id":"question-q1","severity":"warning","description":"Review question awaiting an answer: keep the legacy route?","action":"ask-user","category":"review-question"}],"summary":"one open question"}`
 	if err := database.SetStepFindings(stepResult.ID, findings); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +104,7 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 	if err := database.UpsertRunAgentSession(run.ID, string(SessionRoleReviewer), "fake", "reviewer-session"); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.UpsertRunAgentSession(run.ID, string(SessionRoleFixer), "fake", "fixer-session"); err != nil {
+	if err := database.UpsertRunAgentSession(run.ID, "review-fixer", "fake", "fixer-session"); err != nil {
 		t.Fatal(err)
 	}
 	run, err = database.GetRun(run.ID)
@@ -165,37 +113,32 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 	}
 
 	fake := newFakeSessionAgent()
-	fixStarted := make(chan struct{})
-	releaseFix := make(chan struct{})
+	finalizeStarted := make(chan struct{})
+	releaseFinalize := make(chan struct{})
 	step := &adaptiveCallStep{
 		name: types.StepReview,
 		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			if !sctx.Fixing {
+			if !sctx.FinalizingAnswers {
 				return nil, fmt.Errorf("recovered gate must not rerun its completed review pass")
 			}
-			close(fixStarted)
-			<-releaseFix
-			if _, err := sctx.RunAgentSession(SessionRoleFixer, agent.RunOpts{Prompt: "fix"}); err != nil {
-				return nil, err
-			}
-			// The rereview is deliberately session-free (see ReviewStep): it
-			// must never resume the session that prescribed the fixes.
-			if _, err := sctx.Agent.Run(sctx.Ctx, agent.RunOpts{Prompt: "rereview"}); err != nil {
+			close(finalizeStarted)
+			<-releaseFinalize
+			if _, err := sctx.RunAgentSession(SessionRoleReviewer, agent.RunOpts{Prompt: "finalize"}); err != nil {
 				return nil, err
 			}
 			return &StepOutcome{ReviewApprovedHeadSHA: "2222222222222222222222222222222222222222"}, nil
 		},
 	}
-	exec := NewExecutor(database, p, &config.Config{
-		SessionReuse: true,
-		AutoFix:      config.AutoFix{Review: 2},
-	}, fake, []Step{step}, nil)
+	exec := NewExecutor(database, p, &config.Config{SessionReuse: true}, fake, []Step{step}, nil)
+	// The finalize turn goes through the no-write guard, which needs a repository.
+	workDir := t.TempDir()
+	initGitRepo(t, workDir)
 	done := make(chan error, 1)
 	released := false
 	finished := false
 	defer func() {
 		if !released {
-			close(releaseFix)
+			close(releaseFinalize)
 		}
 		if finished {
 			return
@@ -215,12 +158,12 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	go func() {
-		done <- exec.Resume(context.Background(), run, repo, t.TempDir())
+		done <- exec.Resume(context.Background(), run, repo, workDir)
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		err := exec.Respond(types.StepReview, types.ActionFix, []string{"review-1"})
+		err := exec.Respond(types.StepReview, types.ActionAnswer)
 		if err == nil {
 			break
 		}
@@ -230,37 +173,22 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	select {
-	case <-fixStarted:
+	case <-finalizeStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("recovered fix did not start")
+		t.Fatal("recovered finalize turn did not start")
 	}
-	fixing, err := database.GetStepResult(stepResult.ID)
-	if err != nil || fixing == nil {
-		t.Fatalf("read recovered fixing step: step=%+v err=%v", fixing, err)
+	running, err := database.GetStepResult(stepResult.ID)
+	if err != nil || running == nil {
+		t.Fatalf("read recovered running step: step=%+v err=%v", running, err)
 	}
-	if fixing.Status != types.StepStatusFixing {
-		t.Errorf("recovered fixing step status = %s, want %s", fixing.Status, types.StepStatusFixing)
+	if running.Status != types.StepStatusRunning {
+		t.Errorf("recovered finalize step status = %s, want %s", running.Status, types.StepStatusRunning)
 	}
-	if fixing.StartedAt == nil || *fixing.StartedAt != initialStartedAt {
-		t.Errorf("recovered fixing step started_at = %v, want preserved %d", fixing.StartedAt, initialStartedAt)
+	if running.StartedAt == nil || *running.StartedAt != initialStartedAt {
+		t.Errorf("recovered finalize step started_at = %v, want preserved %d", running.StartedAt, initialStartedAt)
 	}
-	if fixing.RoundStartedAt == nil || *fixing.RoundStartedAt <= initialStartedAt {
-		t.Errorf("recovered fixing round_started_at = %v, want after %d", fixing.RoundStartedAt, initialStartedAt)
-	}
-	if fixing.AutoFixLimit == nil || *fixing.AutoFixLimit != 2 {
-		t.Errorf("recovered fixing auto-fix limit = %v, want 2", fixing.AutoFixLimit)
-	}
-	close(releaseFix)
+	close(releaseFinalize)
 	released = true
-	// The resumed rereview reports no new findings, and because the pending
-	// verification set is not recoverable across a restart it cannot positively
-	// clear the selected finding either. The append-only carry keeps it
-	// outstanding, so the gate parks again for the operator rather than the run
-	// completing on a fix that nothing verified.
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusFixReview)
-	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
-		t.Fatalf("respond to re-parked gate: %v", err)
-	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -271,16 +199,11 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 		t.Fatal("recovered executor timed out")
 	}
 
-	if len(fake.calls) != 2 {
-		t.Fatalf("agent invocations = %d, want fixer and rereviewer", len(fake.calls))
+	if len(fake.calls) != 1 {
+		t.Fatalf("agent invocations = %d, want the finalize turn only", len(fake.calls))
 	}
-	if fake.calls[0].session == nil || fake.calls[0].session.ID != "fixer-session" {
-		t.Fatalf("fixer session = %+v, want fixer-session", fake.calls[0].session)
-	}
-	// The legacy persisted reviewer row must not break recovery, and the
-	// rereview must not resume it.
-	if fake.calls[1].session != nil {
-		t.Fatalf("rereview session = %+v, want session-free", fake.calls[1].session)
+	if fake.calls[0].session == nil || fake.calls[0].session.ID != "reviewer-session" {
+		t.Fatalf("finalize session = %+v, want the persisted reviewer-session", fake.calls[0].session)
 	}
 	resumed, err := database.GetRun(run.ID)
 	if err != nil {
@@ -290,7 +213,7 @@ func TestExecutor_ResumeRestoresParkedGateAndReviewSessions(t *testing.T) {
 		t.Fatalf("recovered run = status %s awaiting %v, want completed and unparked", resumed.Status, resumed.AwaitingAgentSince)
 	}
 	if resumed.ReviewApprovedHeadSHA == nil || *resumed.ReviewApprovedHeadSHA != "2222222222222222222222222222222222222222" {
-		t.Fatalf("recovered rereview approval = %#v", resumed.ReviewApprovedHeadSHA)
+		t.Fatalf("recovered finalize approval = %#v", resumed.ReviewApprovedHeadSHA)
 	}
 }
 
@@ -331,7 +254,7 @@ func TestExecutor_ResumePromotesDurableReviewedCandidateOnApproval(t *testing.T)
 	go func() { done <- exec.Resume(context.Background(), run, repo, workDir) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err == nil {
+		if err := exec.Respond(types.StepReview, types.ActionApprove); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -381,7 +304,7 @@ func TestExecutor_CustomGateTelemetryRedactsLabel(t *testing.T) {
 
 	waitForStepStatus(t, database, run.ID, stepName, types.StepStatusAwaitingApproval)
 
-	if err := exec.Respond(stepName, types.ActionFix, nil); err != nil {
+	if err := exec.Respond(stepName, types.ActionApprove); err != nil {
 		t.Fatalf("respond error: %v", err)
 	}
 
@@ -394,26 +317,12 @@ func TestExecutor_CustomGateTelemetryRedactsLabel(t *testing.T) {
 		t.Fatal("executor timed out")
 	}
 
-	approvalEvent := recorder.find("approval", "action", "fix")
+	approvalEvent := recorder.find("approval", "action", "approve")
 	if approvalEvent == nil {
 		t.Fatal("expected approval telemetry event")
 	}
 	if got := approvalEvent.fields["step"]; got != "gate" {
 		t.Fatalf("approval step = %v, want gate", got)
-	}
-	if got := approvalEvent.fields["selected_findings_count"]; fmt.Sprint(got) != "2" {
-		t.Fatalf("approval selected_findings_count = %v, want 2", got)
-	}
-
-	fixEvent := recorder.find("fix", "source", "user")
-	if fixEvent == nil {
-		t.Fatal("expected user fix telemetry event")
-	}
-	if got := fixEvent.fields["step"]; got != "gate" {
-		t.Fatalf("fix step = %v, want gate", got)
-	}
-	if got := fixEvent.fields["selected_findings_count"]; fmt.Sprint(got) != "2" {
-		t.Fatalf("fix selected_findings_count = %v, want 2", got)
 	}
 
 	stepEvent := recorder.find("step", "status", string(types.StepStatusAwaitingApproval))
@@ -428,50 +337,5 @@ func TestExecutor_CustomGateTelemetryRedactsLabel(t *testing.T) {
 	}
 	if got := stepEvent.fields["agent"]; got != string(types.AgentClaude) {
 		t.Fatalf("step agent = %v, want %q", got, types.AgentClaude)
-	}
-}
-
-func TestExecutor_TracksAutoFixTelemetry(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	recorder := &telemetryRecorder{}
-	restore := telemetry.SetDefaultForTesting(recorder)
-	defer restore()
-
-	callCount := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			callCount++
-			if callCount == 1 {
-				return &StepOutcome{
-					AutoFixable: true,
-					Findings:    `{"findings":[{"severity":"error","file":"main.go","description":"fix me","action":"auto-fix"}],"summary":"1 issue"}`,
-				}, nil
-			}
-			return &StepOutcome{ExitCode: 0, ReviewedPaths: []string{"main.go"}, ReviewablePaths: []string{"main.go"}}, nil
-		},
-	}
-
-	cfg := &config.Config{Agent: types.AgentClaude, AutoFix: config.AutoFix{Review: 1}}
-	exec := NewExecutor(database, p, cfg, nil, []Step{step}, nil)
-
-	if err := exec.Execute(context.Background(), run, repo, workDir); err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-
-	fixEvent := recorder.find("fix", "source", "auto")
-	if fixEvent == nil {
-		t.Fatal("expected auto-fix telemetry event")
-	}
-	if got := fixEvent.fields["step"]; got != string(types.StepReview) {
-		t.Fatalf("fix step = %v, want %q", got, types.StepReview)
-	}
-	if got := fixEvent.fields["selected_findings_count"]; fmt.Sprint(got) != "1" {
-		t.Fatalf("fix selected_findings_count = %v, want 1", got)
-	}
-	if got := fixEvent.fields["attempt"]; fmt.Sprint(got) != "1" {
-		t.Fatalf("fix attempt = %v, want 1", got)
 	}
 }

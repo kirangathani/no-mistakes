@@ -804,8 +804,7 @@ func TestRecoverPreservesInterruptedCIMonitorWorktree(t *testing.T) {
 // TestSkipWorktreeCleanup_CIMonitorInterrupted covers the reclamation rule for
 // runs marked RunCIMonitorInterrupted (issue #361): reclaim the worktree when
 // its HEAD is the already-pushed head, but preserve it when it may hold an
-// unpushed CI auto-fix commit (see steps/ci_fix.go) so recoverable work is
-// never discarded.
+// unpushed commit so recoverable work is never discarded.
 func TestSkipWorktreeCleanup_CIMonitorInterrupted(t *testing.T) {
 	tmpDir := t.TempDir()
 	p := paths.WithRoot(tmpDir)

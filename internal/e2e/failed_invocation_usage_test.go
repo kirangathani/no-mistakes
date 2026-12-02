@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,8 +25,6 @@ import (
 //     row stored a fabricated 0.
 //   - a review round killed by its wall-clock budget never reported usage at
 //     all, so its row reads "-" (unknown), never 0.
-//   - a review fix round that failed keeps its usage too, and a failure alone
-//     is never read as a session fallback.
 //
 // The aggregate follows the same rule as every other nullable column: one
 // invocation without usage blanks that purpose's total rather than silently
@@ -35,25 +32,6 @@ import (
 func TestFailedInvocationUsageJourney(t *testing.T) {
 	scenario := filepath.Join(t.TempDir(), "failed-invocation-usage.yaml")
 	content := `actions:
-  # The fixer turn is claimed first: its prompt also carries the branch line
-  # the rereview rule below matches on.
-  - match: "Previous review findings to address:"
-    text: "fix round ran and spent tokens, but cannot produce structured output"
-    structured_raw: 'null'
-  - match: "branch: usage-on-failed-review-fix"
-    text: "one auto-fixable finding"
-    structured:
-      findings:
-        - id: "seeded-finding"
-          severity: warning
-          file: "fix.txt"
-          line: 1
-          description: "seeded so the pipeline spends a review fix round"
-          action: auto-fix
-          review_scope: source
-      risk_level: low
-      risk_rationale: "seeded finding"
-      risk_scope: source-or-external
   - match: "branch: usage-on-rejected-review"
     text: "review ran and spent tokens, but cannot produce structured output"
     structured_raw: 'null'
@@ -100,11 +78,6 @@ func TestFailedInvocationUsageJourney(t *testing.T) {
 			`review_agent_timeout: "5s"`,
 		}, "\n"),
 	})
-	// A review fix round only happens when the repository budgets one.
-	h.CommitChange("main", ".no-mistakes.yaml", "auto_fix:\n  review: 1\n", "budget one review fix round")
-	if out, err := h.runGit(context.Background(), h.WorkDir, "push", "origin", "main"); err != nil {
-		t.Fatalf("push trusted repo config: %v\n%s", err, out)
-	}
 	if out, err := h.Run("init"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
@@ -179,41 +152,6 @@ func TestFailedInvocationUsageJourney(t *testing.T) {
 	t.Logf("stock `no-mistakes stats --agents` surface once one review row lacks usage:\n%s", agentsAfterKilled)
 	if in := aggregateInputTokens(t, agentsAfterKilled, "review"); in != "-" {
 		t.Fatalf("review aggregate summed a partially-known set as if it were complete (IN TOK = %s):\n%s", in, agentsAfterKilled)
-	}
-
-	// Round 3: a fix-mode turn, which is never retried, so its single failed
-	// round is the only record of what the fix cost. Failed turns now return a
-	// result, so the session label must still follow what the adapter reported
-	// about the session rather than being inferred from the failure.
-	h.CommitChange("usage-on-failed-review-fix", "fix.txt", "change\n", "exercise a failed review fix round")
-	h.PushToGate("usage-on-failed-review-fix")
-	fixRun := h.WaitForRun("usage-on-failed-review-fix", 120*time.Second)
-	if fixRun.Status != types.RunFailed {
-		t.Fatalf("review-fix run status = %s, want failed (error=%v)", fixRun.Status, deref(fixRun.Error))
-	}
-
-	fixStats, err := h.Run("stats", "--run", fixRun.ID)
-	if err != nil {
-		t.Fatalf("stats --run %s: %v\n%s", fixRun.ID, err, fixStats)
-	}
-	t.Logf("stock `no-mistakes stats --run` surface after a failed review fix round:\n%s", fixStats)
-
-	fixRows := tokenRows(t, fixStats, "review")
-	var sawFixRound bool
-	for _, row := range fixRows {
-		if row.purpose != "review-fix" {
-			continue
-		}
-		sawFixRound = true
-		if row.rawIn == "0" || row.rawIn == "-" {
-			t.Fatalf("a failed review fix round lost its usage (in=%s):\n%s", row.rawIn, fixStats)
-		}
-		if row.session == "fallback" {
-			t.Fatalf("a failed round with no session evidence was recorded as a session fallback:\n%s", fixStats)
-		}
-	}
-	if !sawFixRound {
-		t.Fatalf("the pipeline never ran a review fix round:\n%s", fixStats)
 	}
 }
 

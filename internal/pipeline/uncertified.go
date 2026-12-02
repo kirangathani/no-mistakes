@@ -13,11 +13,12 @@ import (
 )
 
 // BindUncertifiedPipelineRange copies a persisted uncertified fixer range
+// (written by an older daemon's fix rounds; nothing writes one any more)
 // onto the review step context when this run's head is that range's tip or a
 // descendant of it. Missing objects fail open: the run continues without the
 // provenance clause and a bounded warning is logged. Never blocks the run.
 func BindUncertifiedPipelineRange(sctx *StepContext) {
-	if sctx == nil || sctx.DB == nil || sctx.Repo == nil || sctx.Run == nil || sctx.Fixing {
+	if sctx == nil || sctx.DB == nil || sctx.Repo == nil || sctx.Run == nil {
 		return
 	}
 	rng, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
@@ -40,34 +41,6 @@ func BindUncertifiedPipelineRange(sctx *StepContext) {
 	sctx.UncertifiedToSHA = rng.ToSHA
 	sctx.UncertifiedSourceRunID = rng.SourceRunID
 	sctx.UncertifiedPriorRounds = loadUncertifiedPriorRounds(sctx.DB, rng.SourceRunID)
-}
-
-// PersistUncertifiedPipelineRange records the fixer commit span after a
-// review fix round commits and before its re-review completes.
-func PersistUncertifiedPipelineRange(sctx *StepContext, fromSHA, toSHA string) {
-	if sctx == nil || sctx.DB == nil || sctx.Repo == nil || sctx.Run == nil {
-		return
-	}
-	fromSHA = strings.TrimSpace(fromSHA)
-	toSHA = strings.TrimSpace(toSHA)
-	if fromSHA == "" || toSHA == "" || fromSHA == toSHA {
-		return
-	}
-	existing, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
-	if err != nil {
-		slog.Warn("failed to read uncertified pipeline range before persist", "run_id", sctx.Run.ID, "error", err)
-		existing = nil
-	}
-	if existing != nil && strings.TrimSpace(existing.FromSHA) != "" &&
-		uncertifiedRangeStillInLineage(sctx, existing.ToSHA, fromSHA, toSHA) {
-		fromSHA = existing.FromSHA
-	}
-	if err := sctx.DB.UpsertUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch, fromSHA, toSHA, sctx.Run.ID); err != nil {
-		slog.Warn("failed to persist uncertified pipeline range", "run_id", sctx.Run.ID, "error", err)
-		if sctx.Log != nil {
-			sctx.Log("warning: failed to persist uncertified fixer commit range")
-		}
-	}
 }
 
 // ClearUncertifiedPipelineRangeIfCertified drops the branch marker once a
@@ -152,14 +125,6 @@ func RemapUncertifiedPipelineRangeAfterRebase(sctx *StepContext, oldHead, newHea
 			sctx.Log("warning: failed to remap uncertified fixer commit range after rebase")
 		}
 	}
-}
-
-func uncertifiedRangeStillInLineage(sctx *StepContext, existingTo, newFrom, newTo string) bool {
-	if sctx == nil {
-		return false
-	}
-	return commitIsSelfOrAncestor(sctx.Ctx, sctx.WorkDir, existingTo, newFrom) ||
-		commitIsSelfOrAncestor(sctx.Ctx, sctx.WorkDir, existingTo, newTo)
 }
 
 func warnUncertifiedRemapSkipped(sctx *StepContext, rng *db.UncertifiedPipelineRange) {

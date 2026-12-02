@@ -75,7 +75,7 @@ func TestExecutor_AcceptedApprovalWinsReconciliationRace(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("gate reconciliation did not start")
 	}
-	if err := exec.Respond(types.StepCI, types.ActionAbort, nil); err != nil {
+	if err := exec.Respond(types.StepCI, types.ActionAbort); err != nil {
 		t.Fatalf("Respond() error = %v", err)
 	}
 	close(step.release)
@@ -175,7 +175,7 @@ func TestExecutor_ReconcileErrorPreservesGateFailClosed(t *testing.T) {
 		t.Fatalf("reconcile calls = %d, want repeated bounded checks", step.calls.Load())
 	}
 
-	if err := exec.Respond(types.StepCI, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepCI, types.ActionApprove); err != nil {
 		t.Fatal(err)
 	}
 	step.release <- struct{}{}
@@ -208,7 +208,7 @@ func TestExecutor_FatalReconcileErrorFailsRun(t *testing.T) {
 	if got.Status != types.RunFailed || got.AwaitingAgentSince != nil {
 		t.Fatalf("run after fatal reconciliation = status %s awaiting %v", got.Status, got.AwaitingAgentSince)
 	}
-	if err := exec.Respond(types.StepCI, types.ActionApprove, nil); err == nil {
+	if err := exec.Respond(types.StepCI, types.ActionApprove); err == nil {
 		t.Fatal("fatal reconciliation left the gate approvable")
 	}
 }
@@ -282,7 +282,7 @@ func TestExecutor_GateRecheckIsBoundedAndApprovalWinsAfterTimeout(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatal("gate reconciliation did not start")
 	}
-	if err := exec.Respond(types.StepCI, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepCI, types.ActionApprove); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -337,7 +337,7 @@ func TestExecutor_AppliesGateReconcileTimingsFromGlobalConfig(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("gate reconciliation did not start")
 	}
-	if err := exec.Respond(types.StepCI, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepCI, types.ActionApprove); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -384,7 +384,7 @@ func TestExecutor_AppliesGateReconcileIntervalFromGlobalConfig(t *testing.T) {
 		t.Fatalf("reconcile calls = %d within 500ms, want >= 2 from configured 10ms interval (default 2m would not recheck yet)", step.calls.Load())
 	}
 
-	if err := exec.Respond(types.StepCI, types.ActionApprove, nil); err != nil {
+	if err := exec.Respond(types.StepCI, types.ActionApprove); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -405,7 +405,7 @@ func TestExecutor_GateRecheckStopsAfterApprovalCancelAndShutdown(t *testing.T) {
 		{
 			name: "approval",
 			finish: func(exec *Executor, _ context.CancelCauseFunc) error {
-				return exec.Respond(types.StepCI, types.ActionApprove, nil)
+				return exec.Respond(types.StepCI, types.ActionApprove)
 			},
 		},
 		{

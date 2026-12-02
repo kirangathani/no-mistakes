@@ -98,30 +98,14 @@ func TestIntentJourney(t *testing.T) {
 		t.Errorf("review prompt does not contain the canned intent body; review prompt was:\n%s", truncate(reviewPrompt, 2000))
 	}
 
-	// 4. The Test step receives the same intent through the real executor and
-	// persists the live-validation contract returned by the evidence turn.
-	testPrompt := findInvocationContaining(invocations, "You are validating a code change by driving the product itself")
-	if testPrompt == "" {
-		t.Fatalf("no test-step evidence prompt observed; agent invocations:\n%s", dumpPrompts(invocations))
+	// 4. The Test step is deterministic: it runs configured commands only,
+	// so with none configured it skips and the intent never reaches an agent
+	// through it.
+	if testPrompt := findInvocationContaining(invocations, "You are validating a code change by driving the product itself"); testPrompt != "" {
+		t.Errorf("the Test step launched an evidence agent:\n%s", truncate(testPrompt, 2000))
 	}
-	for _, want := range []string{"Bar()", "scenarios", "verdict", `"live": true`} {
-		if !strings.Contains(testPrompt, want) {
-			t.Errorf("test prompt missing %q; prompt was:\n%s", want, truncate(testPrompt, 3000))
-		}
-	}
-	testStep, ok := findStep(run.Steps, types.StepTest)
-	if !ok || testStep.FindingsJSON == nil {
-		t.Fatalf("completed run has no persisted Test findings: %+v", testStep)
-	}
-	testFindings, err := types.ParseFindingsJSON(*testStep.FindingsJSON)
-	if err != nil {
-		t.Fatalf("parse persisted Test findings: %v", err)
-	}
-	if len(testFindings.Scenarios) == 0 || testFindings.Verdict != types.TestVerdictGo {
-		t.Fatalf("persisted Test contract = scenarios %+v, verdict %q", testFindings.Scenarios, testFindings.Verdict)
-	}
-	if testFindings.TestedHeadSHA != run.HeadSHA {
-		t.Fatalf("Test validated head %q, want run head %q", testFindings.TestedHeadSHA, run.HeadSHA)
+	if testStep, ok := findStep(run.Steps, types.StepTest); !ok || testStep.Status != types.StepStatusSkipped {
+		t.Fatalf("Test step with no command configured = %+v, want skipped", testStep)
 	}
 
 	// 5. Every agent invocation - including the summarizer - must have run

@@ -2,51 +2,16 @@ package steps
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/kunchenguid/no-mistakes/internal/agent"
-	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
-
-type fixExecutionOptions struct {
-	RequirePreviousFindings bool
-	MissingFindingsError    string
-	LogMessage              string
-	Prompt                  string
-	ErrorPrefix             string
-	FallbackSummary         string
-	AfterAgentRun           func(*agent.Result) error
-	AgentContext            context.Context
-	// RunAgent overrides the agent-call seam while leaving preparation and
-	// post-agent commit work on the step context. Review uses it to create a
-	// fresh review_agent_timeout context at the instant each fixer starts.
-	RunAgent func(agent.RunOpts) (*agent.Result, error)
-	// SessionRole, when set, runs the fix turn in that durable review-loop
-	// session (the review step's fixer role). Steps outside the review loop
-	// leave it empty and stay session-isolated.
-	SessionRole pipeline.SessionRole
-	// Purpose labels the invocation for local performance telemetry.
-	Purpose string
-	// Workload records the bounded size of the change under fix for local
-	// telemetry. Optional; nil leaves the invocation's workload unknown.
-	Workload *agent.InvocationWorkload
-}
-
-type commitSummary struct {
-	Summary string `json:"summary"`
-}
-
-var errRejectedCommitSummary = errors.New("rejected commit summary")
 
 const (
 	// NoChangesAppliedSummary is the fix result of a round that changed
@@ -54,28 +19,6 @@ const (
 	NoChangesAppliedSummary = "no changes applied"
 	changesAppliedSummary   = "changes applied"
 )
-
-const fixerRemovalRule = `
-
-Removal-first rule:
-- When a problem can be solved by removing a code path that is not strictly required to satisfy the intent - an extra acceptance or matching branch, a fallback, an alias, a second definition of something the code already defines once, or handling for an input nobody intends - fix it by removing that path, not by validating, hardening, or documenting it. Judge what the intent strictly requires against the User intent section when present, otherwise against the change's own stated purpose. Later recorded human fix decisions supersede conflicting original intent. Removal is the smallest fix for such a path: hardening it leaves the unrequired path in place for the next review to find another hole in.`
-
-// fixerPrompt wraps every shared fix-turn prompt with the two rules that apply
-// to all of them: the removal-first rule and the limit on independently
-// initiated memory-file edits. Review, Test, Lint, and custom-gate fix turns
-// route through executeFixMode, and the Lint agent pass and the CI repair wrap
-// their prompts the same way, so this is the insertion point for fix-turn rules.
-func fixerPrompt(prompt string) string {
-	return prompt + fixerRemovalRule + agent.MemoryFilesRule
-}
-
-var commitSummarySchema = json.RawMessage(fmt.Sprintf(`{
-	"type": "object",
-	"properties": {
-		"summary": {"type": "string", "maxLength": %d}
-	},
-	"required": ["summary"]
-}`, config.MaxFixMessageSummaryBytes))
 
 // hasBlockingFindings returns true if any finding has error or warning severity.
 func hasBlockingFindings(items []Finding) bool {
@@ -375,15 +318,36 @@ func commitAgentFixes(sctx *pipeline.StepContext, stepName types.StepName, summa
 }
 
 func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
+	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, true)
+}
+
+// commitStagedEdits commits only what the caller already staged. The Document
+// step stages exactly its agent's verified edits, so files an earlier command
+// left in the worktree are never committed with them.
+func commitStagedEdits(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
+	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, false)
+}
+
+func commitPipelineChanges(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string, stageAll bool) (bool, error) {
 	ctx := sctx.Ctx
 	if err := assertPipelineHeadContinuity(sctx, stepName); err != nil {
 		return false, err
 	}
-	status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
-	if err != nil {
-		return false, fmt.Errorf("check %s changes: %w", stepName, err)
+	var changed bool
+	if stageAll {
+		status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
+		if err != nil {
+			return false, fmt.Errorf("check %s changes: %w", stepName, err)
+		}
+		changed = strings.TrimSpace(status) != ""
+	} else {
+		staged, err := stagedChangesPresent(func(args ...string) (string, error) { return git.Run(ctx, sctx.WorkDir, args...) })
+		if err != nil {
+			return false, fmt.Errorf("check %s changes: %w", stepName, err)
+		}
+		changed = staged
 	}
-	if strings.TrimSpace(status) == "" {
+	if !changed {
 		sctx.Log("no agent changes to commit")
 		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
 		if err != nil {
@@ -401,8 +365,10 @@ func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepN
 	if err != nil {
 		return false, fmt.Errorf("render %s fix commit message: %w", stepName, err)
 	}
-	if err := stagePipelineChanges(sctx); err != nil {
-		return false, fmt.Errorf("stage %s changes: %w", stepName, err)
+	if stageAll {
+		if err := stagePipelineChanges(sctx); err != nil {
+			return false, fmt.Errorf("stage %s changes: %w", stepName, err)
+		}
 	}
 	headBeforeCommit, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {
@@ -438,17 +404,10 @@ func recordAgentFixHead(sctx *pipeline.StepContext, stepName types.StepName, hea
 	if err := updateNonSharedBranchRef(sctx, headSHA); err != nil {
 		return err
 	}
-	startingHead := strings.TrimSpace(sctx.ReviewStartingHeadSHA)
-	if startingHead == "" {
-		startingHead = sctx.Run.HeadSHA
-	}
 	if err := sctx.DB.UpdateRunHeadSHA(sctx.Run.ID, headSHA); err != nil {
 		return err
 	}
 	sctx.Run.HeadSHA = headSHA
-	if stepName == types.StepReview {
-		pipeline.PersistUncertifiedPipelineRange(sctx, startingHead, headSHA)
-	}
 	return nil
 }
 
@@ -457,83 +416,6 @@ func fixResultSummary(committed bool) string {
 		return changesAppliedSummary
 	}
 	return NoChangesAppliedSummary
-}
-
-func extractCommitSummary(result *agent.Result) (string, error) {
-	var summary commitSummary
-	if result.Output == nil {
-		return "", fmt.Errorf("agent returned no structured summary")
-	}
-	if !utf8.Valid(result.Output) {
-		return "", fmt.Errorf("%w: agent output must contain valid UTF-8", errRejectedCommitSummary)
-	}
-	if err := json.Unmarshal(result.Output, &summary); err != nil {
-		return "", fmt.Errorf("parse commit summary: %w", err)
-	}
-	if len(summary.Summary) > config.MaxFixMessageSummaryBytes {
-		return "", fmt.Errorf("%w: commit summary must not exceed %d bytes", errRejectedCommitSummary, config.MaxFixMessageSummaryBytes)
-	}
-	cleaned := strings.Join(strings.Fields(summary.Summary), " ")
-	cleaned = strings.Trim(cleaned, " \t\r\n\"'.;:,-")
-	return cleaned, nil
-}
-
-func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fixExecutionOptions) (string, error) {
-	if !sctx.Fixing {
-		return "", nil
-	}
-	if opts.RequirePreviousFindings && sctx.PreviousFindings == "" {
-		return "", errors.New(opts.MissingFindingsError)
-	}
-	if opts.LogMessage != "" {
-		sctx.Log(opts.LogMessage)
-	}
-	purpose := opts.Purpose
-	if purpose == "" {
-		purpose = string(stepName) + "-fix"
-	}
-	runOpts := agent.RunOpts{
-		Prompt:     fixerPrompt(opts.Prompt),
-		CWD:        sctx.WorkDir,
-		JSONSchema: commitSummarySchema,
-		OnChunk:    sctx.LogChunk,
-		Purpose:    purpose,
-		Workload:   opts.Workload,
-	}
-	var result *agent.Result
-	var err error
-	if opts.RunAgent != nil {
-		result, err = opts.RunAgent(runOpts)
-	} else {
-		agentCtx := sctx.Ctx
-		if opts.AgentContext != nil {
-			agentCtx = opts.AgentContext
-		}
-		result, err = sctx.RunAgentSessionContext(agentCtx, opts.SessionRole, runOpts)
-	}
-	if err != nil {
-		if opts.ErrorPrefix == "" {
-			return "", err
-		}
-		return "", fmt.Errorf("%s: %w", opts.ErrorPrefix, err)
-	}
-	if opts.AfterAgentRun != nil {
-		if err := opts.AfterAgentRun(result); err != nil {
-			return "", err
-		}
-	}
-	summary, err := extractCommitSummary(result)
-	if err != nil {
-		if errors.Is(err, errRejectedCommitSummary) {
-			return "", fmt.Errorf("validate %s fix summary: %w", stepName, err)
-		}
-		sctx.Log(fmt.Sprintf("warning: could not parse fix summary: %v", err))
-	}
-	committed, err := commitAgentFixesWithResult(sctx, stepName, summary, opts.FallbackSummary)
-	if err != nil {
-		return "", err
-	}
-	return fixResultSummary(committed), nil
 }
 
 func updateNonSharedBranchRef(sctx *pipeline.StepContext, headSHA string) error {

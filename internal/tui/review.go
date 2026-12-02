@@ -213,17 +213,11 @@ func renderFindings(raw string, width int) string {
 	if err != nil || f == nil {
 		return ""
 	}
-	selected := make(map[string]bool, len(f.Items))
-	for _, item := range f.Items {
-		if item.ID != "" {
-			selected[item.ID] = true
-		}
-	}
-	content, _ := renderFindingsWithSelection(raw, width, 0, selected, 0)
+	content, _ := renderFindingsWithSelection(raw, width, 0, 0)
 	return content
 }
 
-func renderFindingsRange(f *findings, width int, cursor int, selected map[string]bool, start int, end int) (string, string) {
+func renderFindingsRange(f *findings, width int, cursor int, start int, end int) (string, string) {
 	if f == nil {
 		return "", ""
 	}
@@ -266,7 +260,6 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
 	// Individual findings.
-	greenStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiGreen))
 	blueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBlue))
 	for idx := start; idx < end; idx++ {
 		item := f.Items[idx]
@@ -277,11 +270,6 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 
 		icon := severityIcon(item.Severity)
 		style := severityStyle(item.Severity)
-		// Checkbox: green when selected, dim when not (per DESIGN.md Color Roles).
-		checkbox := dimStyle.Render("[ ]")
-		if selected == nil || selected[item.ID] {
-			checkbox = greenStyle.Render("[x]")
-		}
 		// Cursor: blue per DESIGN.md "Primary action/focus" for interactive elements.
 		pointer := " "
 		if idx == cursor {
@@ -293,7 +281,7 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 		if idx != cursor {
 			iconStyled = dimStyle.Render(icon)
 		}
-		line := pointer + " " + checkbox + " " + iconStyled
+		line := pointer + " " + iconStyled
 
 		// Tag user-authored findings right after the icon so they remain
 		// visible when unfocused and do not shift alignment of the ref.
@@ -307,8 +295,8 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 			if item.Line > 0 {
 				ref = fmt.Sprintf("%s:%d", item.File, item.Line)
 			}
-			// Gutter prefix: cursor(1) + sp(1) + checkbox(3) + sp(1) + icon(1) + sp(1) = 8
-			maxRefWidth := width - 8 - 1 // -1 for space before ref
+			// Gutter prefix: cursor(1) + sp(1) + icon(1) + sp(1) = 4
+			maxRefWidth := width - 4 - 1 // -1 for space before ref
 			if maxRefWidth > 0 && lipgloss.Width(ref) > maxRefWidth {
 				ref, _ = cutText(ref, maxRefWidth)
 			}
@@ -322,7 +310,8 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 		b.WriteString(line + "\n")
 
 		// Description indented. Unfocused descriptions are dim to create contrast.
-		// Gutter width: cursor(1) + sp(1) + checkbox(3) + sp(1) + icon(1) + sp(1) = 8
+		// Hanging indent: descriptions sit 8 columns in, under the file
+		// reference, so a long description never reads as a new finding.
 		desc := wrapIndentedText(item.Description, width, 8)
 		if idx != cursor {
 			desc = dimStyle.Render(desc)
@@ -348,36 +337,6 @@ func renderFindingsRange(f *findings, width int, cursor int, selected map[string
 		scrollFooter = "(j/k)"
 	}
 
-	// Selection count by severity when not all findings are selected.
-	if selected != nil && len(f.Items) > 0 {
-		selCounts := map[string]int{}
-		for _, item := range f.Items {
-			if selected[item.ID] {
-				selCounts[item.Severity]++
-			}
-		}
-		totalSelected := 0
-		for _, c := range selCounts {
-			totalSelected += c
-		}
-		if totalSelected < len(f.Items) {
-			var selParts []string
-			for _, sev := range []string{"error", "warning", "info"} {
-				if c, ok := selCounts[sev]; ok && c > 0 {
-					selParts = append(selParts, severityStyle(sev).Render(fmt.Sprintf("%s %d", severityIcon(sev), c)))
-				}
-			}
-			if len(selParts) > 0 {
-				selText := strings.Join(selParts, " ") + " selected"
-				if scrollFooter != "" {
-					scrollFooter += "  ·  " + selText
-				} else {
-					scrollFooter = selText
-				}
-			}
-		}
-	}
-
 	return b.String(), scrollFooter
 }
 
@@ -395,15 +354,15 @@ func trimRenderedLines(s string, maxLines int) string {
 	return strings.Join(lines[:maxLines], "\n")
 }
 
-func renderFindingsWithSelectionHeight(raw string, width int, cursor int, selected map[string]bool, maxLines int) (string, string) {
+func renderFindingsWithSelectionHeight(raw string, width int, cursor int, maxLines int) (string, string) {
 	f, err := parseFindings(raw)
 	if err != nil || f == nil {
 		return "", ""
 	}
-	return renderParsedFindingsHeight(f, width, cursor, selected, maxLines)
+	return renderParsedFindingsHeight(f, width, cursor, maxLines)
 }
 
-func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map[string]bool, maxLines int) (string, string) {
+func renderParsedFindingsHeight(f *findings, width int, cursor int, maxLines int) (string, string) {
 	if f == nil {
 		return "", ""
 	}
@@ -415,7 +374,7 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 	}
 
 	if len(f.Items) == 0 {
-		content, footer := renderFindingsRange(f, width, 0, selected, 0, 0)
+		content, footer := renderFindingsRange(f, width, 0, 0, 0)
 		return trimRenderedLines(content, maxLines), footer
 	}
 
@@ -426,7 +385,7 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 		cursor = len(f.Items) - 1
 	}
 
-	fullContent, fullFooter := renderFindingsRange(f, width, cursor, selected, 0, len(f.Items))
+	fullContent, fullFooter := renderFindingsRange(f, width, cursor, 0, len(f.Items))
 	if lipgloss.Height(fullContent) <= maxLines {
 		return fullContent, fullFooter
 	}
@@ -444,13 +403,13 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 				start = 0
 			}
 		}
-		content, footer := renderFindingsRange(f, width, cursor, selected, start, end)
+		content, footer := renderFindingsRange(f, width, cursor, start, end)
 		if lipgloss.Height(content) <= maxLines {
 			return content, footer
 		}
 	}
 
-	content, footer := renderFindingsRange(f, width, cursor, selected, cursor, cursor+1)
+	content, footer := renderFindingsRange(f, width, cursor, cursor, cursor+1)
 	return trimRenderedLines(content, maxLines), footer
 }
 
@@ -458,15 +417,15 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 // viewport limiting. maxVisible <= 0 means show all items (no viewport).
 // Returns (content, scrollFooter) where scrollFooter is a hint for the bottom border
 // (non-empty when items exist below the viewport).
-func renderFindingsWithSelection(raw string, width int, cursor int, selected map[string]bool, maxVisible int) (string, string) {
+func renderFindingsWithSelection(raw string, width int, cursor int, maxVisible int) (string, string) {
 	f, err := parseFindings(raw)
 	if err != nil || f == nil {
 		return "", ""
 	}
-	return renderParsedFindingsViewport(f, width, cursor, selected, maxVisible)
+	return renderParsedFindingsViewport(f, width, cursor, maxVisible)
 }
 
-func renderParsedFindingsViewport(f *findings, width int, cursor int, selected map[string]bool, maxVisible int) (string, string) {
+func renderParsedFindingsViewport(f *findings, width int, cursor int, maxVisible int) (string, string) {
 	if f == nil {
 		return "", ""
 	}
@@ -493,5 +452,5 @@ func renderParsedFindingsViewport(f *findings, width int, cursor int, selected m
 		}
 	}
 
-	return renderFindingsRange(f, width, cursor, selected, start, end)
+	return renderFindingsRange(f, width, cursor, start, end)
 }

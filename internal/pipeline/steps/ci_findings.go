@@ -3,7 +3,6 @@ package steps
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -120,27 +119,15 @@ func ciObservationFindings(issues ciIssues) Findings {
 	return Findings{Summary: strings.Join(parts, "; "), Items: items}
 }
 
-// ciObservationOutcome is the step outcome for a settled observation. A
-// blocking severity parks the step unless the executor auto-fixes first;
-// AutoFixable is what lets the executor's auto_fix.ci loop pick up the
-// auto-fix findings, and it is false when nothing here is one, so a poll
-// with only ask-user findings never starts a round.
+// ciObservationOutcome is the step outcome for a settled observation: it
+// always parks, because an observation reaches here only with at least one
+// issue present, and the coding agent is who fixes it.
 func ciObservationOutcome(findings Findings) *pipeline.StepOutcome {
 	encoded, _ := json.Marshal(findings)
 	return &pipeline.StepOutcome{
-		NeedsApproval: hasBlockingFindings(findings.Items),
-		AutoFixable:   hasAutoFixFindings(findings.Items),
+		NeedsApproval: true,
 		Findings:      string(encoded),
 	}
-}
-
-func hasAutoFixFindings(items []Finding) bool {
-	for _, item := range items {
-		if item.ActionOrDefault() == types.ActionAutoFix {
-			return true
-		}
-	}
-	return false
 }
 
 func selectedFailingChecks(checks []scm.Check, names []string) []scm.Check {
@@ -335,117 +322,4 @@ type ciFixTargets struct {
 	Findings      Findings
 	Checks        []scm.CheckTarget
 	MergeConflict bool
-}
-
-func parseCIFixTargets(raw string) (ciFixTargets, error) {
-	if strings.TrimSpace(raw) == "" {
-		return ciFixTargets{}, nil
-	}
-	findings, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		return ciFixTargets{}, err
-	}
-	targets := ciFixTargets{Findings: findings}
-	seen := map[string]bool{}
-	for _, item := range findings.Items {
-		if item.Category == types.FindingCategoryCIMergeConflict {
-			targets.MergeConflict = true
-		}
-		name := strings.TrimSpace(item.Check)
-		id := strings.TrimSpace(item.CheckID)
-		if name == "" || id != "" && seen[id] {
-			continue
-		}
-		if id != "" {
-			seen[id] = true
-		}
-		targets.Checks = append(targets.Checks, scm.CheckTarget{Name: name, ProviderID: id})
-	}
-	sort.Slice(targets.Checks, func(i, j int) bool {
-		if targets.Checks[i].Name == targets.Checks[j].Name {
-			return targets.Checks[i].ProviderID < targets.Checks[j].ProviderID
-		}
-		return targets.Checks[i].Name < targets.Checks[j].Name
-	})
-	return targets, nil
-}
-
-func (t ciFixTargets) empty() bool { return len(t.Findings.Items) == 0 }
-
-// description names the round's targets the way the CI step log always has.
-func (t ciFixTargets) checkNames() []string {
-	names := make([]string, 0, len(t.Checks))
-	for _, check := range t.Checks {
-		names = append(names, check.Name)
-	}
-	return names
-}
-
-func (t ciFixTargets) description() string {
-	desc := strings.Join(t.checkNames(), ", ")
-	switch {
-	case t.MergeConflict && desc != "":
-		desc += " + merge conflict"
-	case t.MergeConflict:
-		desc = "merge conflict"
-	case desc == "":
-		count := len(t.Findings.Items)
-		if count == 1 {
-			return "1 selected finding"
-		}
-		desc = fmt.Sprintf("%d selected findings", count)
-	}
-	return desc
-}
-
-// ciRepairParkOutcome parks the step over the findings a repair round could
-// not clear, re-labelled ask-user: the fix agent has already concluded that
-// no code change is warranted, or the repair could not be settled, so
-// letting the auto_fix.ci loop pick the same findings up again would spend a
-// round on a question only a human can answer. summary carries the agent's
-// conclusion or the settlement error.
-func ciRepairParkOutcome(findings Findings, deferredRaw, summary string) *pipeline.StepOutcome {
-	parked := types.FindingsMetadata(findings)
-	parked.Summary = summary
-	encoded, _ := json.Marshal(parked)
-	return ciTerminalRepairOutcome(&pipeline.StepOutcome{NeedsApproval: true, Findings: string(encoded)}, findings, deferredRaw)
-}
-
-func ciTerminalRepairOutcome(outcome *pipeline.StepOutcome, selected Findings, deferredRaw string) *pipeline.StepOutcome {
-	parked, err := types.ParseFindingsJSON(outcome.Findings)
-	if err != nil {
-		parked = Findings{}
-	}
-	seenIDs := make(map[string]bool, len(parked.Items))
-	seenItems := make(map[Finding]bool, len(parked.Items))
-	for _, item := range parked.Items {
-		if item.ID != "" {
-			seenIDs[item.ID] = true
-		}
-		seenItems[item] = true
-	}
-	appendFinding := func(item Finding) {
-		if item.ID != "" && seenIDs[item.ID] || seenItems[item] {
-			return
-		}
-		parked.Items = append(parked.Items, item)
-		if item.ID != "" {
-			seenIDs[item.ID] = true
-		}
-		seenItems[item] = true
-	}
-	for _, item := range selected.Items {
-		item.Action = types.ActionAskUser
-		appendFinding(item)
-	}
-	if deferred, err := types.ParseFindingsJSON(deferredRaw); err == nil {
-		for _, item := range deferred.Items {
-			appendFinding(item)
-		}
-	}
-	encoded, _ := json.Marshal(parked)
-	outcome.NeedsApproval = true
-	outcome.AutoFixable = false
-	outcome.Findings = string(encoded)
-	return outcome
 }

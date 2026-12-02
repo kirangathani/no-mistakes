@@ -14,6 +14,13 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
+// rejectedStructuredOutputError is an adapter error marked as a schema
+// rejection (agent.IsStructuredOutputRejected).
+type rejectedStructuredOutputError struct{ message string }
+
+func (e rejectedStructuredOutputError) Error() string                { return e.message }
+func (rejectedStructuredOutputError) StructuredOutputRejected() bool { return true }
+
 const (
 	blockingReviewJSON = `{"findings":[{"severity":"error","action":"auto-fix","description":"nil dereference when the config file is empty","file":"a.txt","line":1,"review_scope":"source"}],"risk_level":"high","risk_rationale":"one defect","risk_scope":"source-or-external"}`
 	cleanReviewJSON    = `{"findings":[],"risk_level":"low","risk_rationale":"clean","risk_scope":"source-or-external","reviewed_paths":["feature.txt"]}`
@@ -194,50 +201,5 @@ func TestReviewStep_NonSchemaFailuresAreNotRetried(t *testing.T) {
 				t.Fatalf("error = %q, want the unchanged failure %q", err, tc.wantError)
 			}
 		})
-	}
-}
-
-func TestReviewStep_RereviewSchemaRejectionRerunsAFreshReview(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	gitCmd(t, dir, "checkout", "--detach", headSHA)
-	reviews := 0
-	ag := &mockAgent{
-		name: "pi",
-		runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			if strings.Contains(opts.Prompt, "Investigate previous review findings") {
-				return &agent.Result{Output: json.RawMessage(`{"summary":"address review findings"}`)}, nil
-			}
-			reviews++
-			if reviews == 1 {
-				return nil, rejectedStructuredOutputError{message: `pi output parse: JSON output missing required field "risk_level"`}
-			}
-			return &agent.Result{Output: json.RawMessage(cleanReviewJSON)}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"id":"review-1","severity":"warning","action":"auto-fix","description":"nil dereference in helper","file":"a.txt","line":1}],"summary":"1 issue"}`
-
-	outcome, err := (&ReviewStep{}).Execute(sctx)
-	if err != nil {
-		t.Fatalf("a rereview schema slip must rerun the review: %v", err)
-	}
-	if outcome == nil || outcome.NeedsApproval {
-		t.Fatalf("outcome = %+v, want the rereview completed by its rerun", outcome)
-	}
-	if len(ag.calls) != 3 {
-		t.Fatalf("agent calls = %d, want fixer, rejected rereview, and one rerun", len(ag.calls))
-	}
-	for i, want := range []string{"review-fix", "review", "review"} {
-		if ag.calls[i].Purpose != want {
-			t.Fatalf("call %d purpose = %q, want %q", i+1, ag.calls[i].Purpose, want)
-		}
-	}
-	if ag.calls[1].Session != nil || ag.calls[2].Session != nil {
-		t.Fatal("a rereview attempt ran with a session")
-	}
-	if !strings.HasPrefix(ag.calls[2].Prompt, ag.calls[1].Prompt) {
-		t.Fatalf("rerun prompt is not the original rereview prompt plus a note:\n%s", ag.calls[2].Prompt)
 	}
 }

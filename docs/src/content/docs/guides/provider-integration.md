@@ -10,16 +10,16 @@ self-hosted). Everything else short-circuits the PR and CI steps with
 `skipped`.
 
 Provider integration is optional for the local gate. You only need it for the
-steps that happen after validation: opening or updating the PR, watching hosted
-CI, and fixing remote-only failures.
+steps that happen after validation: opening or updating the PR and watching hosted
+CI and mergeability.
 
 Without any provider setup, `no-mistakes` still gives you the local gate:
 
-- rebase
-- review
-- test
-- document
+- the base check (rebase)
 - lint
+- test
+- review
+- document
 - push through normal Git transport
 
 What you do not get is PR automation and CI monitoring.
@@ -29,10 +29,8 @@ What you do not get is PR automation and CI monitoring.
 | Step | GitHub | GitLab | Forgejo | Bitbucket Cloud | Azure DevOps | Gitea |
 | --- | --- | --- | --- | --- | --- | --- |
 | **PR** (create/update) | `gh` CLI, authenticated | `glab` CLI, authenticated | `forgejo-axi`, authenticated | `NO_MISTAKES_BITBUCKET_EMAIL` + `NO_MISTAKES_BITBUCKET_API_TOKEN` | `az` CLI + `azure-devops` extension, authenticated | `tea` CLI, authenticated |
-| **CI** (polling, auto-fix) | `gh` CLI | `glab` CLI | `forgejo-axi` | same env vars | `az` CLI | `tea` CLI |
-| **Merge conflict auto-fix** | `gh` CLI | `glab` CLI | `forgejo-axi` | not supported | `az` CLI | not supported |
+| **CI** (polling) | `gh` CLI | `glab` CLI | `forgejo-axi` | same env vars | `az` CLI | `tea` CLI |
 | **Mergeability polling** | `gh` CLI | `glab` CLI | `forgejo-axi` | not supported | `az` CLI | not supported |
-| **Failed check log fetching** | `gh` CLI | `glab` CLI | `forgejo-axi` when runtime routes are available | supported | not yet | supported |
 | **Review-bot findings and comments at the CI gate** | GitHub via `gh` CLI | not supported | not supported | not supported | not supported | not supported |
 | **[Transient-check rerun](/no-mistakes/reference/repo-config/#cirerun_transient)** (cancellations and pre-run infra failures) | `gh` CLI | not supported | not supported | not supported | not supported | not supported |
 
@@ -43,8 +41,10 @@ pushes to the configured target:
 
 - create or update the PR automatically
 - keep polling hosted CI until the PR is merged, closed, declined, or the configured `ci_timeout` idle window elapses
-- fetch failing job logs for the CI auto-fix loop when the provider exposes them
-- on GitHub, GitLab, Forgejo, and Azure DevOps, watch mergeability and fix merge conflicts when possible
+- on GitHub, GitLab, Forgejo, and Azure DevOps, watch mergeability
+- park the CI step with a finding for each failing check or merge conflict, for the coding agent to fix, commit, and re-attach
+
+The CI step never repairs, rebases, revalidates, or re-pushes the branch, and it fetches no failed-job logs. Its only remedial action is a [transient-check rerun](/no-mistakes/reference/repo-config/#cirerun_transient) where the provider supports it and the budget authorizes it.
 
 Draft PR and MR creation is configurable for supported providers. The [global](/no-mistakes/reference/global-config/#providersgithubdraft_pull_requests) and [per-repo](/no-mistakes/reference/repo-config/#providersgithubdraft_pull_requests) config references own provider support and behavior.
 
@@ -79,9 +79,8 @@ If one daemon serves repositories that require non-overlapping accounts, give ea
 
 - PR creation and update on pushes
 - CI check polling with exponential backoff (30s → 60s → 120s) until the PR is merged, closed, or the configured `ci_timeout` idle window elapses
-- Failed job log fetching (`gh run view --log-failed`) for the CI auto-fix step
-- A red Greptile check parked as `ask-user` CI findings carrying its unresolved review-thread comments, which are also supplied to CI repair prompts; see the [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) for filtering and prompt-safety details
-- PR mergeability polling, and agent-driven resolution when the provider reports an actual merge conflict
+- A red Greptile check parked as `ask-user` CI findings carrying its unresolved review-thread comments; see the [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) for filtering and prompt-safety details
+- PR mergeability polling; an actual merge conflict parks the CI step with a finding
 
 ### GitHub fork contributions
 
@@ -93,7 +92,7 @@ git remote set-url origin git@github.com:parent-owner/repo.git
 no-mistakes init --fork-url git@github.com:your-user/repo.git
 ```
 
-With this setup, pipeline pushes update the fork, including CI repairs whether they are published immediately or first revalidated under [`ci.revalidate_repairs`](/no-mistakes/reference/repo-config/#cirevalidate_repairs), while the PR and CI steps stay scoped to the parent repository.
+With this setup, pipeline pushes update the fork, while the PR and CI steps stay scoped to the parent repository.
 The GitHub PR step opens PRs with a fork-qualified head such as `your-user:feature-branch`.
 Re-running `no-mistakes init` later preserves the stored fork URL unless you pass a new `--fork-url`.
 
@@ -123,8 +122,7 @@ glab auth login
 
 - PR (merge request) creation and update
 - CI pipeline status polling until the merge request is merged, closed, or the configured `ci_timeout` idle window elapses
-- Failed job trace fetching (`glab ci trace`) for the CI auto-fix step
-- Merge-conflict polling and auto-fix, same as GitHub
+- Merge-conflict polling, same as GitHub
 
 When no-mistakes updates an existing merge request, it reads the live title and preserves any GitLab draft marker. If `glab mr view` fails or returns an empty title, the update stops instead of risking a change from draft to ready.
 
@@ -142,7 +140,7 @@ FORGEJO_BASE_URL=https://forgejo.example forgejo-axi status --json
 
 `no-mistakes` delegates PR identity, lifecycle, commit-status and required-context evaluation, mergeability, and merged proof to forgejo-axi's stable JSON commands. Capabilities are runtime-probed from the server instead of guessed from a major version.
 
-Failed-log retrieval uses forgejo-axi's stable `run view --log-failed --json` command only when the runtime probe advertises commit statuses, Actions runs, run jobs, and job logs. `no-mistakes` accepts only a failing status's canonical native Actions target, verifies the exact run and freshly polled PR head, validates every returned job's run identity, and returns non-empty failed-job logs in deterministic order under the aggregate 1 MiB ceiling. Live testing against Forgejo 16.0.1 proves identity-matched retrieval through those routes. On Forgejo 15.0.5, commit-status gating, mergeability checks, and merged-state proof remain available when job and log routes are unavailable.
+Commit-status gating, mergeability checks, and merged-state proof do not need the Actions job or log routes, so they work on Forgejo 15.0.5.
 
 Fork PR routing is not implemented for Forgejo; a configured `fork_url` makes the PR step skip rather than opening a self PR.
 
@@ -164,12 +162,10 @@ Get an API token from [Bitbucket account settings](https://bitbucket.org/account
 
 - PR creation and update
 - CI pipeline status polling until the PR is merged, declined, or the configured `ci_timeout` idle window elapses
-- Failed pipeline step log fetching for the CI auto-fix step
 
 **What you don't get (yet):**
 
-- PR mergeability polling
-- Merge-conflict auto-fix
+- PR mergeability polling and merge-conflict detection
 
 These are GitHub, GitLab, Forgejo, and Azure DevOps only right now.
 
@@ -211,12 +207,10 @@ well as their SSH forms (`git@ssh.dev.azure.com:v3/...`).
 - CI status polling - Azure branch policy evaluations (build validation and
   status checks) are read via `az repos pr policy list` until the PR is
   completed, abandoned, or the configured `ci_timeout` idle window elapses
-- Merge-conflict polling and auto-fix from the PR's `mergeStatus`
+- Merge-conflict polling from the PR's `mergeStatus`
 
 **What you don't get (yet):**
 
-- Failed check log fetching for the CI auto-fix step (the `az` CLI has no
-  first-class build-log command)
 - Fork PR routing (same as GitLab, Forgejo, and Bitbucket)
 
 ## Gitea
@@ -241,11 +235,10 @@ tea logins list
 
 - PR creation and update (`tea pulls create`/`edit`)
 - CI status polling through Gitea Actions until the PR is merged or closed, or the configured `ci_timeout` idle window elapses. Job-level pass/fail comes from Gitea's Actions REST API (`GET .../actions/runs/{run}/jobs`), reached through `tea api` (which reuses the same stored login/token, so no separate HTTP client or credential is needed) - `tea`'s own `--output json` on `actions runs view --jobs` reports each job's run/queued/completed status but not its pass/fail conclusion.
-- Failed job log fetching (`tea actions runs logs`) for the CI auto-fix step
 
 **What you don't get (yet):**
 
-- PR mergeability polling and merge-conflict auto-fix. Gitea's PR `mergeable` field has a documented upstream reliability bug ([go-gitea/gitea#25849](https://github.com/go-gitea/gitea/issues/25849)) that can stick `false` after a conflict is actually resolved, so no-mistakes declines the capability rather than trust it - the same posture as Bitbucket Cloud.
+- PR mergeability polling and merge-conflict detection. Gitea's PR `mergeable` field has a documented upstream reliability bug ([go-gitea/gitea#25849](https://github.com/go-gitea/gitea/issues/25849)) that can stick `false` after a conflict is actually resolved, so no-mistakes declines the capability rather than trust it - the same posture as Bitbucket Cloud.
 - Fork PR routing (same as GitLab, Bitbucket Cloud, and Azure DevOps)
 - [Transient-check rerun](/no-mistakes/reference/repo-config/#cirerun_transient)
 
@@ -295,7 +288,7 @@ If your upstream isn't GitHub, GitLab, Forgejo, Bitbucket Cloud, Azure DevOps, o
 - The **PR** step marks itself as `skipped`.
 - The **CI** step marks itself as `skipped`.
 
-Everything before push (rebase, review, test, document, lint) still works regardless of host. If your host has a CLI that exposes CI status and PR state, open an issue - new providers are straightforward to add.
+Everything before push (rebase, lint, test, review, document) still works regardless of host. If your host has a CLI that exposes CI status and PR state, open an issue - new providers are straightforward to add.
 
 ## Checking what's wired up
 

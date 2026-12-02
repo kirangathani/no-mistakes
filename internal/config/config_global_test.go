@@ -634,25 +634,6 @@ func TestLoadGlobal_LegacyBabysitTimeout(t *testing.T) {
 	}
 }
 
-func TestLoadGlobal_LegacyAutoFixBabysit(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("auto_fix:\n  babysit: 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := LoadGlobal(path)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.AutoFix.CI == nil {
-		t.Fatal("ci auto-fix override was not loaded")
-	}
-	if *cfg.AutoFix.CI != 0 {
-		t.Fatalf("ci auto-fix = %d, want 0", *cfg.AutoFix.CI)
-	}
-}
-
 func TestDefaultConfigYAML_MatchesGoDefaults(t *testing.T) {
 	var raw globalConfigRaw
 	if err := yaml.Unmarshal([]byte(defaultConfigYAML), &raw); err != nil {
@@ -724,92 +705,15 @@ func TestDefaultConfigYAML_MatchesGoDefaults(t *testing.T) {
 	if raw.SessionReuse == nil || !*raw.SessionReuse {
 		t.Errorf("YAML session_reuse = %v, Go default = true", raw.SessionReuse)
 	}
-	defaults := autoFixDefaults()
-	if raw.AutoFix.Lint == nil || *raw.AutoFix.Lint != defaults.Lint {
-		t.Errorf("YAML auto_fix.lint = %v, Go default = %d", raw.AutoFix.Lint, defaults.Lint)
+	// The shipped config must not set a retired tombstone key: every load of
+	// it would warn about a setting that has no effect.
+	if raw.AutoFix != (AutoFixRaw{}) {
+		t.Errorf("YAML sets the retired auto_fix block: %+v", raw.AutoFix)
 	}
-	if raw.AutoFix.Test == nil || *raw.AutoFix.Test != defaults.Test {
-		t.Errorf("YAML auto_fix.test = %v, Go default = %d", raw.AutoFix.Test, defaults.Test)
-	}
-	if raw.AutoFix.Review == nil || *raw.AutoFix.Review != defaults.Review {
-		t.Errorf("YAML auto_fix.review = %v, Go default = %d", raw.AutoFix.Review, defaults.Review)
-	}
-	if raw.AutoFix.Document == nil || *raw.AutoFix.Document != defaults.Document {
-		t.Errorf("YAML auto_fix.document = %v, Go default = %d", raw.AutoFix.Document, defaults.Document)
-	}
-	if raw.AutoFix.CI == nil || *raw.AutoFix.CI != defaults.CI {
-		t.Errorf("YAML auto_fix.ci = %v, Go default = %d", raw.AutoFix.CI, defaults.CI)
-	}
-	if raw.AutoFix.Rebase == nil || *raw.AutoFix.Rebase != defaults.Rebase {
-		t.Errorf("YAML auto_fix.rebase = %v, Go default = %d", raw.AutoFix.Rebase, defaults.Rebase)
+	if raw.CI.RevalidateRepairs != nil {
+		t.Errorf("YAML sets the retired ci.revalidate_repairs = %v", *raw.CI.RevalidateRepairs)
 	}
 	if raw.CI.RerunTransient == nil || *raw.CI.RerunTransient != ciDefaults().RerunTransient {
 		t.Errorf("YAML ci.rerun_transient = %v, Go default = %d", raw.CI.RerunTransient, ciDefaults().RerunTransient)
-	}
-}
-
-func TestLoadGlobal_AutoFixDefaults(t *testing.T) {
-	cfg, err := LoadGlobal("/nonexistent/config.yaml")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// AutoFix should be nil (unset) in GlobalConfig
-	if cfg.AutoFix.Lint != nil || cfg.AutoFix.Test != nil || cfg.AutoFix.Review != nil ||
-		cfg.AutoFix.Document != nil || cfg.AutoFix.CI != nil || cfg.AutoFix.Rebase != nil {
-		t.Errorf("expected all AutoFix fields to be nil for defaults, got %+v", cfg.AutoFix)
-	}
-}
-
-func TestLoadGlobal_AutoFixFromFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	data := `auto_fix:
-  lint: 5
-  test: 0
-  review: 2
-  ci: 1
-`
-	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := LoadGlobal(path)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.AutoFix.Lint == nil || *cfg.AutoFix.Lint != 5 {
-		t.Errorf("lint = %v, want 5", cfg.AutoFix.Lint)
-	}
-	if cfg.AutoFix.Test == nil || *cfg.AutoFix.Test != 0 {
-		t.Errorf("test = %v, want 0", cfg.AutoFix.Test)
-	}
-	if cfg.AutoFix.Review == nil || *cfg.AutoFix.Review != 2 {
-		t.Errorf("review = %v, want 2", cfg.AutoFix.Review)
-	}
-	if cfg.AutoFix.CI == nil || *cfg.AutoFix.CI != 1 {
-		t.Errorf("ci =%v, want 1", cfg.AutoFix.CI)
-	}
-}
-
-func TestLoadGlobal_AutoFixPartial(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	data := `auto_fix:
-  lint: 1
-`
-	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := LoadGlobal(path)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.AutoFix.Lint == nil || *cfg.AutoFix.Lint != 1 {
-		t.Errorf("lint = %v, want 1", cfg.AutoFix.Lint)
-	}
-	// Unset fields should remain nil
-	if cfg.AutoFix.Test != nil {
-		t.Errorf("test = %v, want nil", cfg.AutoFix.Test)
 	}
 }

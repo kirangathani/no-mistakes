@@ -145,8 +145,7 @@ func TestRenderFindings_FocusedFileRefNotDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"other text"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f1 focused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f1 focused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
@@ -169,8 +168,7 @@ func TestRenderFindings_UnfocusedFileRefDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f2 unfocused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f2 unfocused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
@@ -188,11 +186,10 @@ func TestRenderFindings_FocusChangesFileRefStyle(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
 	// Cursor at 0: f1 focused (non-dim ref), f2 unfocused (dim ref).
-	content0, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
+	content0, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 	if strings.Contains(content0, dimStyle.Render("src/handler.go:42")) {
 		t.Error("with cursor=0, handler.go ref should NOT be dim")
 	}
@@ -201,7 +198,7 @@ func TestRenderFindings_FocusChangesFileRefStyle(t *testing.T) {
 	}
 
 	// Cursor at 1: f2 focused (non-dim ref), f1 unfocused (dim ref).
-	content1, _ := renderFindingsWithSelection(raw, 80, 1, selected, 0)
+	content1, _ := renderFindingsWithSelection(raw, 80, 1, 0)
 	if !strings.Contains(content1, dimStyle.Render("src/handler.go:42")) {
 		t.Error("with cursor=1, handler.go ref should be dim")
 	}
@@ -219,8 +216,7 @@ func TestRenderFindings_FocusedSeverityIconNotDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"other text"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f1 focused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f1 focused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
@@ -244,8 +240,7 @@ func TestRenderFindings_UnfocusedSeverityIconDim(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
-	content, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0) // cursor=0, f2 unfocused
+	content, _ := renderFindingsWithSelection(raw, 80, 0, 0) // cursor=0, f2 unfocused
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 
@@ -268,13 +263,12 @@ func TestRenderFindings_FocusChangesSeverityIconStyle(t *testing.T) {
 		{"id":"f2","severity":"warning","file":"src/config.go","line":17,"description":"second issue"}
 	],"summary":"2 issues"}`
 
-	selected := map[string]bool{"f1": true, "f2": true}
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiBrightBlack))
 	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiRed))
 	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ansiYellow))
 
 	// Cursor at 0: f1 focused (colored E), f2 unfocused (dim W).
-	content0, _ := renderFindingsWithSelection(raw, 80, 0, selected, 0)
+	content0, _ := renderFindingsWithSelection(raw, 80, 0, 0)
 	if !strings.Contains(content0, errStyle.Render("E")) {
 		t.Error("with cursor=0, error icon should be colored red")
 	}
@@ -283,7 +277,7 @@ func TestRenderFindings_FocusChangesSeverityIconStyle(t *testing.T) {
 	}
 
 	// Cursor at 1: f2 focused (colored W), f1 unfocused (dim E).
-	content1, _ := renderFindingsWithSelection(raw, 80, 1, selected, 0)
+	content1, _ := renderFindingsWithSelection(raw, 80, 1, 0)
 	if !strings.Contains(content1, dimStyle.Render("E")) {
 		t.Error("with cursor=1, error icon should be dim")
 	}

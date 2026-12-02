@@ -38,9 +38,6 @@ const (
 
 type approvalResponse struct {
 	action         types.ApprovalAction
-	findingIDs     []string
-	instructions   map[string]string
-	addedFindings  []types.Finding
 	approvalReason string
 }
 
@@ -61,12 +58,18 @@ type Executor struct {
 	sessions *RunSessions
 	shared   *RunShared
 	workDir  string
+	// resume is the fence-approved resume of the previous run (resume.go),
+	// confirmed once this run's base check saw the same base tip. Steps see it
+	// only after that confirmation.
+	resume          *ResumeContext
+	resumeConfirmed bool
 
 	mu                     sync.Mutex
 	approvalCh             chan approvalResponse // buffered channel for approval responses
 	waiting                bool                  // true when blocked on approval
 	waitingStep            types.StepName        // which step is currently awaiting approval
 	waitingApprovalRefusal string                // non-empty: why Approve is rejected at the waiting gate
+	waitingRetryAllowed    bool                  // the waiting gate accepts ActionRetry (see RetryAllowed)
 
 	gateReconcileInterval time.Duration
 	gateReconcileTimeout  time.Duration
@@ -163,15 +166,18 @@ func (e *Executor) SetGateReconcileTimings(interval, timeout time.Duration) {
 // Respond sends a user approval action to the currently waiting step.
 // The step parameter must match the step currently awaiting approval.
 // Returns an error if no step is awaiting approval or if the step name doesn't match.
-func (e *Executor) Respond(step types.StepName, action types.ApprovalAction, findingIDs []string) error {
-	return e.RespondWithOverrides(step, action, findingIDs, nil, nil, "")
+func (e *Executor) Respond(step types.StepName, action types.ApprovalAction) error {
+	return e.RespondWithOverrides(step, action, "")
 }
 
-// RespondWithOverrides is like Respond but also carries per-finding user
-// instructions and user-authored findings. Both are merged into the round's
-// findings on a fix action before the fix agent runs. approvalReason is only
-// accepted for Test approval and is never passed to a fix agent.
-func (e *Executor) RespondWithOverrides(step types.StepName, action types.ApprovalAction, findingIDs []string, instructions map[string]string, addedFindings []types.Finding, approvalReason string) error {
+// RespondWithOverrides is like Respond but also carries the approval reason a
+// Test approval may record. approvalReason is only accepted for Test approval.
+//
+// There is no fix action: the coding agent fixes every finding itself, commits,
+// and re-attaches, which starts a new run. A response naming "fix" is refused
+// with that instruction rather than as an unknown word, so an operator or an
+// older client learns where the work went.
+func (e *Executor) RespondWithOverrides(step types.StepName, action types.ApprovalAction, approvalReason string) error {
 	if approvalReason != "" && (step != types.StepTest || action != types.ActionApprove) {
 		return fmt.Errorf("an approval reason applies only to Test approval")
 	}
@@ -194,9 +200,11 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 	// refuses the handler's own release, and the gate parks forever with every
 	// question answered.
 	switch action {
-	case types.ActionApprove, types.ActionFix, types.ActionSkip, types.ActionAbort, types.ActionAnswer:
+	case types.ActionApprove, types.ActionRetry, types.ActionSkip, types.ActionAbort, types.ActionAnswer:
+	case types.ApprovalAction("fix"):
+		return errors.New(types.FixActionRemoved)
 	default:
-		return fmt.Errorf("unrecognized approval action %q (valid: approve, fix, skip, abort, answer)", action)
+		return fmt.Errorf("unrecognized approval action %q (valid: approve, retry, skip, abort, answer)", action)
 	}
 	e.mu.Lock()
 	if !e.waiting {
@@ -212,14 +220,15 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 		e.mu.Unlock()
 		return errors.New(refusal)
 	}
+	if action == types.ActionRetry && !e.waitingRetryAllowed {
+		e.mu.Unlock()
+		return fmt.Errorf("retry applies only to a protected-path refusal or to leftover Test work; %s", types.FixActionRemoved)
+	}
 	e.waiting = false
 	e.mu.Unlock()
 
 	e.approvalCh <- approvalResponse{
 		action:         action,
-		findingIDs:     findingIDs,
-		instructions:   instructions,
-		addedFindings:  addedFindings,
 		approvalReason: approvalReason,
 	}
 	return nil
@@ -259,9 +268,10 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		stepRecords[step.Name()] = sr
 	}
 
-	// Execute steps sequentially. A late repair may send the same run back
-	// through validation before any new head is published.
-	revalidating := false
+	e.prepareResume(ctx, run, workDir)
+
+	// Execute steps sequentially. There is no restart: no step can send a run
+	// back to an earlier step, so once a step completes nothing re-runs it.
 	for i := 0; i < len(e.steps); i++ {
 		step := e.steps[i]
 		if ctx.Err() != nil {
@@ -280,13 +290,12 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		if err != nil {
 			return e.failRun(run, repo, fmt.Errorf("restore step %s execution state: %w", step.Name(), err), ctx)
 		}
-		if revalidating && step.Name() == types.StepReview {
-			state.outstandingFindings = ""
-			state.selectedOutstandingIDs = nil
-		}
-		skipRemaining, restartFrom, err := e.executeStep(ctx, step, sr, run, repo, workDir, logDir, state)
+		skipRemaining, err := e.executeStep(ctx, step, sr, run, repo, workDir, logDir, state)
 		if err != nil {
 			return e.failRun(run, repo, err, ctx)
+		}
+		if step.Name() == types.StepRebase {
+			e.confirmResume(run)
 		}
 		if skipRemaining {
 			// Mark all subsequent steps as skipped
@@ -299,14 +308,6 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 			}
 			break
 		}
-		if restartFrom != "" {
-			restartIndex, err := e.prepareRestart(run.ID, restartFrom, i)
-			if err != nil {
-				return e.failRun(run, repo, fmt.Errorf("step %s requested invalid restart from %s", step.Name(), restartFrom), ctx)
-			}
-			revalidating = true
-			i = restartIndex - 1
-		}
 	}
 
 	// Mark run as completed. A failure here must emit a terminal failure rather
@@ -317,26 +318,6 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 	return nil
 }
 
-func (e *Executor) stepIndex(name types.StepName) (int, error) {
-	for index, step := range e.steps {
-		if step.Name() == name {
-			return index, nil
-		}
-	}
-	return 0, fmt.Errorf("step %s is not in the pipeline", name)
-}
-
-func (e *Executor) prepareRestart(runID string, name types.StepName, currentIndex int) (int, error) {
-	index, err := e.stepIndex(name)
-	if err != nil || index >= currentIndex {
-		return 0, fmt.Errorf("invalid restart boundary")
-	}
-	if err := e.db.ResetStepsFrom(runID, e.steps[index].Name().Order()); err != nil {
-		return 0, err
-	}
-	return index, nil
-}
-
 func (e *Executor) initializeRunScopes(runID string) {
 	sessionsEnabled := e.config != nil && e.config.SessionReuse && e.agent != nil
 	e.sessions = NewRunSessions(e.db, runID, e.agent, sessionsEnabled)
@@ -344,24 +325,14 @@ func (e *Executor) initializeRunScopes(runID string) {
 }
 
 type stepExecutionState struct {
-	fixing bool
-	// skipFixExecution replays an already-completed fix round's review turn
-	// only, mirroring what the live loop sets alongside an answer. It exists so
-	// a recovered answer round can inherit its gate's fix-round context without
-	// re-running the fixer over already-fixed code.
-	skipFixExecution bool
 	// answering re-enters a review step whose gate parked on its reviewer's own
-	// open questions, now that every one of them has an answer. No code changed
-	// by the answer itself, but it CAN be set together with fixing: the question
-	// may have been asked by a rereview inside a fix round, in which case the
-	// gate parked as fix_review and the answer round has to keep that context or
-	// the two answer paths disagree about the step's durable status. That is
-	// what skipFixExecution above is for.
-	answering              bool
-	previousFindings       string
-	deferredFindings       string
+	// open questions, now that every one of them has an answer. No code changed.
+	answering bool
+	// reentering marks a step that already started and is executing again at
+	// its own gate's request (an answer or a retry), so its start is not
+	// recorded a second time.
+	reentering             bool
 	roundNum               int
-	autoFixAttempts        int
 	executionMS            int64
 	currentRoundID         string
 	selectedOutstandingIDs []string
@@ -384,9 +355,6 @@ func (e *Executor) durableExecutionState(stepResultID string) (stepExecutionStat
 	state := stepExecutionState{}
 	for _, round := range rounds {
 		state.roundNum = max(state.roundNum, round.Round)
-		if round.SelectionSource != nil && *round.SelectionSource == db.RoundSelectionSourceAutoFix {
-			state.autoFixAttempts++
-		}
 		if round.FindingsJSON != nil {
 			state.outstandingFindings = *round.FindingsJSON
 		} else {
@@ -407,7 +375,6 @@ type recoveredGate struct {
 	stepResult             *db.StepResult
 	findings               string
 	round                  int
-	autoFixes              int
 	lastRoundID            string
 	reviewedHeadSHA        string
 	selectedOutstandingIDs []string
@@ -465,7 +432,7 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			return e.failRun(run, repo, fmt.Errorf("complete reconciled step %s: %w", gate.step.Name(), err), ctx)
 		}
 		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusCompleted), "", "", &duration)
-		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1, false)
+		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1)
 	}
 	reconcileCtx := &StepContext{
 		Ctx:          ctx,
@@ -515,6 +482,7 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 	e.waiting = true
 	e.waitingStep = gate.step.Name()
 	e.waitingApprovalRefusal = approvalRefusal(gate.step.Name(), gate.findings)
+	e.waitingRetryAllowed = RetryAllowed(gate.findings)
 	e.mu.Unlock()
 	e.emitStepEventWithFindingsAndError(
 		ipc.EventStepCompleted,
@@ -543,15 +511,11 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 	}
 
 	approvalFields := telemetry.Fields{
-		"step":       telemetry.StepName(gate.step.Name()),
-		"action":     string(response.action),
-		"fix_review": gate.stepResult.Status == types.StepStatusFixReview,
+		"step":   telemetry.StepName(gate.step.Name()),
+		"action": string(response.action),
 	}
 	if agentName := e.telemetryAgentName(); agentName != "" {
 		approvalFields["agent"] = agentName
-	}
-	if selectedCount := selectedFindingCount(gate.findings, response.findingIDs); selectedCount > 0 {
-		approvalFields["selected_findings_count"] = selectedCount
 	}
 	telemetry.Track("approval", approvalFields)
 	switch response.action {
@@ -564,14 +528,14 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			return e.failRun(run, repo, fmt.Errorf("complete recovered step %s: %w", gate.step.Name(), err), ctx)
 		}
 		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusCompleted), "", "", &duration)
-		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1, false)
+		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1)
 	case types.ActionSkip:
 		e.recordDeclinedRound(gate.lastRoundID, gate.findings, gate.step.Name(), gate.round)
 		if err := e.db.CompleteStepWithStatus(gate.stepResult.ID, types.StepStatusSkipped, recoveredExitCode(gate.stepResult), duration, recoveredLogPath(gate.stepResult)); err != nil {
 			return e.failRun(run, repo, fmt.Errorf("skip recovered step %s: %w", gate.step.Name(), err), ctx)
 		}
 		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusSkipped), "", "", &duration)
-		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1, false)
+		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1)
 	case types.ActionAbort:
 		e.recordDeclinedRound(gate.lastRoundID, gate.findings, gate.step.Name(), gate.round)
 		if dbErr := e.db.FailStep(gate.stepResult.ID, "aborted by user", duration); dbErr != nil {
@@ -579,16 +543,16 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 		}
 		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusFailed), "", "aborted by user", &duration)
 		return e.failRun(run, repo, fmt.Errorf("step %s: aborted by user", gate.step.Name()), ctx)
-	// A fix round and an answered review question re-enter the same step the
-	// same way; only the bookkeeping before it and the state handed in differ.
-	// An answer is not a verdict, so it records no selection on the round -
-	// leaving one would read as the human declining the round's findings.
-	case types.ActionFix, types.ActionAnswer:
+	// An answered review question and a retry re-enter the same step the same
+	// way; only the state handed in differs. Neither is a verdict, so neither
+	// records a selection on the round - leaving one would read as the human
+	// declining the round's findings.
+	case types.ActionAnswer, types.ActionRetry:
 		state := stepExecutionState{
-			roundNum:        gate.round,
-			autoFixAttempts: gate.autoFixes,
-			executionMS:     duration,
-			currentRoundID:  gate.lastRoundID,
+			reentering:     true,
+			roundNum:       gate.round,
+			executionMS:    duration,
+			currentRoundID: gate.lastRoundID,
 		}
 		if response.action == types.ActionAnswer {
 			state.answering = true
@@ -597,88 +561,28 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			// answer there never loses it; this path rebuilds the state from
 			// scratch, and seeding it empty would let the finalize round start
 			// with nothing outstanding and complete a review clean over
-			// findings no rereview ever verified - the exact failure the
-			// append-only set exists to prevent. An answer resolves the
+			// findings no rereview ever verified. An answer resolves the
 			// question it answers, never the code findings beside it.
 			state.outstandingFindings = gate.findings
 			state.selectedOutstandingIDs = gate.selectedOutstandingIDs
-			// Inherit the parked gate's fix-round context, or the two answer
-			// paths disagree. A question can be asked by a rereview INSIDE a
-			// fix round, which parks as fix_review; the live path leaves
-			// sctx.Fixing set and adds SkipFixExecution, so it re-parks as
-			// fix_review again. Without this the recovered path re-parked as
-			// awaiting_approval for the identical state, and that label is what
-			// the automatic resolvers branch on - they approve a fix_review
-			// gate but send FIX for an awaiting_approval one, so a restart cost
-			// an extra pipeline-authored fix round on a gate that had already
-			// converged. skipFixExecution is not optional here: fixing alone
-			// would re-run the fixer over already-fixed code.
-			if gate.stepResult.Status == types.StepStatusFixReview {
-				state.fixing = true
-				state.skipFixExecution = true
-			}
-			if dbErr := e.db.UpdateStepStatus(gate.stepResult.ID, types.StepStatusRunning); dbErr != nil {
-				return e.failRun(run, repo, fmt.Errorf("return recovered step %s to running: %w", gate.step.Name(), dbErr), ctx)
-			}
-			e.emitStepEvent(ipc.EventStepStarted, run, repo, gate.step.Name(), string(types.StepStatusRunning))
-		} else {
-			telemetry.Track("fix", e.fixTelemetryFields("user", gate.step.Name(), selectedFindingCount(gate.findings, response.findingIDs), 0))
-			selected := filterFindingsJSON(gate.findings, response.findingIDs)
-			merged := mergeUserOverridesJSON(selected, response.instructions, response.addedFindings)
-			selectedForPersistence := merged
-			outstandingFindings := gate.findings
-			selectedOutstandingIDs := gate.selectedOutstandingIDs
-			if gate.step.Name() == types.StepReview {
-				// APPEND-ONLY: mirror the live path (see the ActionFix case in
-				// executeStep) so a resumed fix round carries the same merged
-				// outstanding set and post-remap selected IDs as an in-process
-				// one. Resuming with the pre-response gate.findings/
-				// gate.selectedOutstandingIDs would strand a newly selected
-				// finding without verification and could silently drop a
-				// remapped user-added finding from the outstanding set.
-				outstandingFindings = mergeOutstandingFindingsJSON(gate.findings, merged, nil)
-				selectedForPersistence = remapFindingIDsJSON(outstandingFindings, merged)
-				newSelectedIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
-				selectedOutstandingIDs = combineFindingIDLists(gate.selectedOutstandingIDs, newSelectedIDs)
-			}
-			if gate.lastRoundID != "" {
-				allSelectedIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
-				if idsJSON := marshalFindingIDs(allSelectedIDs); idsJSON != "" {
-					var userFindingsJSON *string
-					if merged != "" && merged != selected {
-						userFindingsJSON = &selectedForPersistence
-					}
-					if dbErr := e.db.SetStepRoundUserDecision(gate.lastRoundID, &idsJSON, db.RoundSelectionSourceUser, userFindingsJSON); dbErr != nil {
-						slog.Warn("failed to record recovered user decision", "step", gate.step.Name(), "round", gate.round, "error", dbErr)
-					}
-				}
-			}
-			if dbErr := e.db.StartStepFixRound(gate.stepResult.ID, e.autoFixLimit(gate.step.Name())); dbErr != nil {
-				return e.failRun(run, repo, fmt.Errorf("mark recovered step %s fixing: %w", gate.step.Name(), dbErr), ctx)
-			}
-			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusFixing), "", "", nil)
-			state.fixing = true
-			state.previousFindings = merged
-			state.deferredFindings = removeMatchingFindingsJSON(gate.findings, selected)
-			state.outstandingFindings = outstandingFindings
-			state.selectedOutstandingIDs = selectedOutstandingIDs
 		}
+		returnToRunning := e.db.UpdateStepStatus
+		if response.action == types.ActionRetry {
+			returnToRunning = func(id string, _ types.StepStatus) error { return e.db.RestartStepRound(id) }
+		}
+		if dbErr := returnToRunning(gate.stepResult.ID, types.StepStatusRunning); dbErr != nil {
+			return e.failRun(run, repo, fmt.Errorf("return recovered step %s to running: %w", gate.step.Name(), dbErr), ctx)
+		}
+		e.emitStepEvent(ipc.EventStepStarted, run, repo, gate.step.Name(), string(types.StepStatusRunning))
 		state.recovered = true
-		skipRemaining, restartFrom, err := e.executeStep(ctx, gate.step, gate.stepResult, run, repo, workDir, logDir, state)
+		skipRemaining, err := e.executeStep(ctx, gate.step, gate.stepResult, run, repo, workDir, logDir, state)
 		if err != nil {
 			return e.failRun(run, repo, err, ctx)
 		}
 		if skipRemaining {
 			return e.skipRecoveredRemainder(run, repo, gate.index+1)
 		}
-		if restartFrom != "" {
-			restartIndex, indexErr := e.prepareRestart(run.ID, restartFrom, gate.index)
-			if indexErr != nil {
-				return e.failRun(run, repo, fmt.Errorf("step %s requested invalid restart from %s", gate.step.Name(), restartFrom), ctx)
-			}
-			return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, restartIndex, true)
-		}
-		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1, false)
+		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1)
 	default:
 		return e.failRun(run, repo, fmt.Errorf("step %s: unsupported approval action %q", gate.step.Name(), response.action), ctx)
 	}
@@ -717,12 +621,8 @@ func (e *Executor) recoveredGate(runID string) (*recoveredGate, error) {
 			if latest.FindingsJSON == nil || *latest.FindingsJSON != *result.FindingsJSON {
 				return nil, fmt.Errorf("recovered approval gate findings are incomplete")
 			}
-			autoFixes := 0
 			selectedOutstandingIDs := []string{}
 			for _, round := range rounds {
-				if round.SelectionSource != nil && *round.SelectionSource == db.RoundSelectionSourceAutoFix {
-					autoFixes++
-				}
 				if round.SelectedFindingIDs != nil {
 					selectedOutstandingIDs = combineFindingIDLists(selectedOutstandingIDs, findingIDsFromSelectionJSON(*round.SelectedFindingIDs))
 				}
@@ -734,7 +634,6 @@ func (e *Executor) recoveredGate(runID string) (*recoveredGate, error) {
 				stepResult:             result,
 				findings:               *result.FindingsJSON,
 				round:                  latest.Round,
-				autoFixes:              autoFixes,
 				lastRoundID:            latest.ID,
 				selectedOutstandingIDs: retainFindingIDsByIdentity(*result.FindingsJSON, selectedOutstandingIDs, identity),
 			}
@@ -759,7 +658,7 @@ func (e *Executor) recoveredGate(runID string) (*recoveredGate, error) {
 	return gate, nil
 }
 
-func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, repo *db.Repo, workDir, logDir string, start int, revalidating bool) error {
+func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, repo *db.Repo, workDir, logDir string, start int) error {
 	results, err := e.db.GetStepsByRun(run.ID)
 	if err != nil {
 		return e.failRun(run, repo, fmt.Errorf("get recovered steps: %w", err), ctx)
@@ -768,7 +667,7 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 		if ctx.Err() != nil {
 			return e.failRun(run, repo, context.Cause(ctx), ctx)
 		}
-		if index >= len(results) || results[index].StepName != e.steps[index].Name() || (!revalidating && results[index].Status != types.StepStatusPending && results[index].Status != types.StepStatusSkipped) {
+		if index >= len(results) || results[index].StepName != e.steps[index].Name() || (results[index].Status != types.StepStatusPending && results[index].Status != types.StepStatusSkipped) {
 			return e.failRun(run, repo, fmt.Errorf("recovered step plan changed at %d", index), ctx)
 		}
 		if results[index].Status == types.StepStatusSkipped {
@@ -778,25 +677,13 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 		if stateErr != nil {
 			return e.failRun(run, repo, fmt.Errorf("restore step %s execution state: %w", e.steps[index].Name(), stateErr), ctx)
 		}
-		if revalidating && e.steps[index].Name() == types.StepReview {
-			state.outstandingFindings = ""
-			state.selectedOutstandingIDs = nil
-		}
 		state.recovered = true
-		skipRemaining, restartFrom, err := e.executeStep(ctx, e.steps[index], results[index], run, repo, workDir, logDir, state)
+		skipRemaining, err := e.executeStep(ctx, e.steps[index], results[index], run, repo, workDir, logDir, state)
 		if err != nil {
 			return e.failRun(run, repo, err, ctx)
 		}
 		if skipRemaining {
 			return e.skipRecoveredRemainder(run, repo, index+1)
-		}
-		if restartFrom != "" {
-			restartIndex, indexErr := e.prepareRestart(run.ID, restartFrom, index)
-			if indexErr != nil {
-				return e.failRun(run, repo, fmt.Errorf("step %s requested invalid restart from %s", e.steps[index].Name(), restartFrom), ctx)
-			}
-			revalidating = true
-			index = restartIndex - 1
 		}
 	}
 	if err := e.completeRun(run, repo); err != nil {
@@ -846,25 +733,16 @@ func recoveredLogPath(step *db.StepResult) string {
 	return ""
 }
 
-func (e *Executor) autoFixLimit(stepName types.StepName) int {
-	if e.config == nil {
-		return 0
-	}
-	return e.config.AutoFixLimit(stepName)
-}
-
 // executeStep runs a single step with approval coordination.
-// Returns whether to skip the remainder, an optional earlier restart step,
-// and any execution error.
-func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult, run *db.Run, repo *db.Repo, workDir, logDir string, state stepExecutionState) (bool, types.StepName, error) {
+// Returns whether to skip the remainder and any execution error.
+func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult, run *db.Run, repo *db.Repo, workDir, logDir string, state stepExecutionState) (bool, error) {
 	stepName := step.Name()
 	logPath := filepath.Join(logDir, string(stepName)+".log")
 	finalExitCode := 0
-	autoFixLimit := e.autoFixLimit(stepName)
 
-	if !state.fixing {
-		if err := e.db.StartStepWithAutoFixLimit(sr.ID, autoFixLimit); err != nil {
-			return false, "", fmt.Errorf("start step %s: %w", stepName, err)
+	if !state.reentering {
+		if err := e.db.StartStep(sr.ID); err != nil {
+			return false, fmt.Errorf("start step %s: %w", stepName, err)
 		}
 		e.emitStepEvent(ipc.EventStepStarted, run, repo, stepName, string(types.StepStatusRunning))
 	}
@@ -877,7 +755,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	// Open log file for persistent step logging
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return false, "", fmt.Errorf("create step log file %s: %w", stepName, err)
+		return false, fmt.Errorf("create step log file %s: %w", stepName, err)
 	}
 	defer logFile.Close()
 
@@ -976,7 +854,6 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	}
 	// roundNum is shared with the perf wrapper's round closure below: an
 	// invocation during execution of round N+1 sees roundNum still at N.
-	autoFixAttempts := state.autoFixAttempts
 	roundNum := state.roundNum
 
 	// The review step is the one step whose gate decides on an append-only
@@ -1016,6 +893,12 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		// Innermost: default-by-construction invocation deadline so a step
 		// that calls Agent.Run directly cannot hang the run.
 		stepAgent = &timeoutAgent{inner: stepAgent, timeout: AgentTimeout(e.config)}
+		// Every agent turn outside Document must leave the worktree and HEAD
+		// exactly as it found them (nowrite.go). It wraps the timeout backstop
+		// so the after-snapshot is taken once the agent process is gone.
+		if stepName != types.StepDocument {
+			stepAgent = &noWriteAgent{inner: stepAgent, workDir: workDir, step: stepName}
+		}
 		stepAgent = &gateStepBoundaryAgent{inner: stepAgent, phase: stepName}
 		stepAgent = &lifecycleAgent{inner: stepAgent, onLifecycle: onAgentLifecycle}
 		stepAgent = &perfRecordingAgent{
@@ -1041,11 +924,8 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		ciReadyNoCI = declaredNoCI
 		e.emitCIReadinessEvent(run, repo, ready, declaredNoCI)
 	}
-	// A fix round is marked fixing before the step re-executes and only
-	// changes status when Execute returns. A step whose fix round ends with
-	// ordinary execution (the CI monitor after a published repair) reports
-	// that here, so the durable status and every subscriber see running
-	// again; step_started is the event the TUI already maps to running.
+	// markRunning returns a parked step to running when an answer re-enters
+	// it; step_started is the event the TUI already maps to running.
 	markRunning := func() error {
 		if err := e.db.UpdateStepStatus(sr.ID, types.StepStatusRunning); err != nil {
 			return fmt.Errorf("return step status to running: %w", err)
@@ -1070,12 +950,9 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		Shared:            e.shared,
 		EvidenceDir:       e.runEvidenceDir(run.ID),
 		ConversationDir:   e.conversationDir(),
-		Fixing:            state.fixing,
-		SkipFixExecution:  state.skipFixExecution,
 		FinalizingAnswers: state.answering,
+		Resume:            e.confirmedResume(),
 		CarriedFindings:   answerRoundCarriedFindings(state.answering, outstandingFindings),
-		PreviousFindings:  state.previousFindings,
-		DeferredFindings:  state.deferredFindings,
 		Log:               writeLog,
 		LogChunk:          writeLogChunk,
 		LogFile: func(text string) {
@@ -1083,7 +960,6 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 			touchLogActivity(text, true)
 		},
 		CIReadinessChanged: ciReadinessChanged,
-		MarkRunning:        markRunning,
 		OnPRMerged:         e.onPRMerged,
 	}
 	if stepName == types.StepReview {
@@ -1096,39 +972,27 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	// change were precisely the ones a decision never reached.
 	BindBranchDecisions(sctx)
 
-	// The entry trigger has to read BOTH pieces of state, not just Fixing.
-	// Resume's ActionAnswer branch sets answering and deliberately leaves
-	// fixing false (no code changed), so deriving the label from Fixing alone
-	// persisted a finalize turn delivered through daemon-restart recovery as
-	// "initial" - claiming the run had two initial review rounds, durably, in
-	// the round-history prompt sections and the PR pipeline summary, with no
-	// error anywhere. A park lasts tens of minutes to hours, which is exactly
-	// the window recovery exists for. The live loop already labels this
-	// "answer" when it re-enters the step itself.
+	// The entry trigger is persisted on the round, so a finalize turn delivered
+	// through daemon-restart recovery must read as "answer" exactly as the live
+	// loop labels it, and a retry as "retry"; neither is a second initial round.
 	nextTrigger := "initial"
-	switch {
-	// answering is tested FIRST because the two are not exclusive: an answer
-	// round that inherits a fix_review gate's context carries fixing too, and
-	// labelling it "auto_fix" would persist a human's answer as a pipeline fix
-	// round - which IsFixRound then reads as one.
-	case state.answering:
+	if state.answering {
 		nextTrigger = "answer"
-	case sctx.Fixing:
-		nextTrigger = "auto_fix"
+	} else if state.reentering {
+		nextTrigger = "retry"
 	}
 	skipRemaining := false
 	stepSkipped := false
 	var skipReason string
 	currentRoundID := state.currentRoundID
 	var reviewApprovedHeadSHA string
-	var restartFrom types.StepName
 
 	// Execute with possible fix loop
 rounds:
 	for {
 		reviewStartingHeadSHA := run.HeadSHA
 		sctx.ReviewStartingHeadSHA = reviewStartingHeadSHA
-		sctx.FirstReviewRound = stepName == types.StepReview && roundNum == 0 && !state.recovered && !sctx.Fixing && !sctx.FinalizingAnswers
+		sctx.FirstReviewRound = stepName == types.StepReview && roundNum == 0 && !state.recovered && !state.reentering && !sctx.FinalizingAnswers
 		outcome, err := step.Execute(sctx)
 		if refusal := ProtectedPathOutcome(err); refusal != nil {
 			outcome, err = refusal, nil
@@ -1150,9 +1014,8 @@ rounds:
 				slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
 			}
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", redactedErr, &durationMS)
-			return false, "", fmt.Errorf("step %s failed: %s", stepName, redactedErr)
+			return false, fmt.Errorf("step %s failed: %s", stepName, redactedErr)
 		}
-		restartFrom = outcome.RestartFrom
 
 		if stepName == types.StepReview {
 			reviewApprovedHeadSHA = outcome.ReviewApprovedHeadSHA
@@ -1255,48 +1118,6 @@ rounds:
 			e.emitRunEvent(ipc.EventRunUpdated, run, repo)
 		}
 
-		// Check if auto-fix should be attempted.
-		// Only auto-fix findings whose action is "auto-fix".
-		// This runs before the NeedsApproval check so that all severity
-		// levels (including "info") get a chance at automatic fixing.
-		if outcome.AutoFixable && autoFixLimit > 0 && autoFixAttempts < autoFixLimit {
-			fixableFindings := autoFixableFindingsJSON(roundFindings)
-			if carryFindings {
-				fixableFindings = remapFindingIDsJSON(effectiveFindings, fixableFindings)
-			}
-			if fixableFindings != "" {
-				autoFixAttempts++
-				telemetry.Track("fix", e.fixTelemetryFields("auto", stepName, findingsCount(fixableFindings), autoFixAttempts))
-				slog.Info("auto-fixing step", "step", stepName, "attempt", autoFixAttempts, "max", autoFixLimit)
-				executionMS += time.Since(phaseStart).Milliseconds()
-				fixCount := findingsCount(fixableFindings)
-				writeLog(fmt.Sprintf("auto-fix round %d/%d starting after round %d (%d %s)", autoFixAttempts, autoFixLimit, roundNum, fixCount, pluralize(fixCount, "finding", "findings")))
-				if dbErr := e.db.StartStepFixRound(sr.ID, autoFixLimit); dbErr != nil {
-					slog.Warn("failed to start step fix round in db", "step", stepName, "error", dbErr)
-				}
-				if currentRoundID != "" {
-					if idsJSON := findingIDsJSON(fixableFindings); idsJSON != "" {
-						if dbErr := e.db.SetStepRoundSelection(currentRoundID, &idsJSON, db.RoundSelectionSourceAutoFix); dbErr != nil {
-							slog.Warn("failed to record selected finding ids", "step", stepName, "round", roundNum, "error", dbErr)
-						}
-					}
-				}
-				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFixing), "", "", nil)
-				phaseStart = time.Now()
-				sctx.Fixing = true
-				sctx.FinalizingAnswers = false
-				sctx.SkipFixExecution = false
-				sctx.PreviousFindings = fixableFindings
-				sctx.DeferredFindings = removeMatchingFindingsJSON(effectiveFindings, fixableFindings)
-				if carryFindings {
-					pendingVerificationIDs = combineFindingIDLists(pendingVerificationIDs, findingIDList(fixableFindings))
-					selectedOutstandingIDs = combineFindingIDLists(selectedOutstandingIDs, findingIDList(fixableFindings))
-				}
-				nextTrigger = "auto_fix"
-				continue rounds
-			}
-		}
-
 		if !outcome.NeedsApproval && !hasAskUserFindingsJSON(effectiveFindings) && !hasBlockingFindingsJSON(effectiveFindings) && (!carryFindings || !hasSelectedFindingsJSON(effectiveFindings, selectedOutstandingIDs)) {
 			// Step completed without needing approval.
 			// Any remaining info-only or non-blocking findings
@@ -1311,16 +1132,12 @@ rounds:
 		executionMS += time.Since(phaseStart).Milliseconds()
 
 		for {
-			// Determine approval status: fix_review after a fix cycle, awaiting_approval otherwise.
 			// The working-tree diff that shows what the agent changed is NOT
 			// attached here: it is unbounded, and one frame over the transport
 			// limit kills the whole subscription and hides every event after it.
 			// Consumers fetch it on demand from the run's worktree instead
 			// (ipc.MethodGetStepDiff).
 			approvalStatus := types.StepStatusAwaitingApproval
-			if sctx.Fixing {
-				approvalStatus = types.StepStatusFixReview
-			}
 
 			// Mark executor as ready to receive approval before updating DB or
 			// emitting events, so that callers who poll the DB status can
@@ -1329,6 +1146,7 @@ rounds:
 			e.waiting = true
 			e.waitingStep = stepName
 			e.waitingApprovalRefusal = approvalRefusal(stepName, effectiveFindings)
+			e.waitingRetryAllowed = RetryAllowed(effectiveFindings)
 			e.mu.Unlock()
 
 			// Parking starts before the gate becomes observable. This includes the
@@ -1345,7 +1163,7 @@ rounds:
 				e.waiting = false
 				e.waitingStep = ""
 				e.mu.Unlock()
-				return false, "", fmt.Errorf("persist %s approval gate: %w", stepName, dbErr)
+				return false, fmt.Errorf("persist %s approval gate: %w", stepName, dbErr)
 			}
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(approvalStatus), effectiveFindings, "", &executionMS)
 
@@ -1358,7 +1176,7 @@ rounds:
 					slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
 				}
 				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", err.Error(), &executionMS)
-				return false, "", fmt.Errorf("step %s: waiting for approval: %w", stepName, err)
+				return false, fmt.Errorf("step %s: waiting for approval: %w", stepName, err)
 			}
 			if reconciled {
 				phaseStart = time.Now()
@@ -1366,15 +1184,11 @@ rounds:
 			}
 
 			approvalFields := telemetry.Fields{
-				"step":       telemetry.StepName(stepName),
-				"action":     string(response.action),
-				"fix_review": sctx.Fixing,
+				"step":   telemetry.StepName(stepName),
+				"action": string(response.action),
 			}
 			if agentName := e.telemetryAgentName(); agentName != "" {
 				approvalFields["agent"] = agentName
-			}
-			if selectedCount := selectedFindingCount(effectiveFindings, response.findingIDs); selectedCount > 0 {
-				approvalFields["selected_findings_count"] = selectedCount
 			}
 			telemetry.Track("approval", approvalFields)
 
@@ -1384,7 +1198,7 @@ rounds:
 				// so the done label computes no additional elapsed.
 				e.recordDeclinedRound(currentRoundID, effectiveFindings, stepName, roundNum)
 				if err := e.applyApprovalOverride(step, sctx, sr.ID, response.approvalReason); err != nil {
-					return false, "", err
+					return false, err
 				}
 				phaseStart = time.Now()
 				goto done
@@ -1393,10 +1207,10 @@ rounds:
 				// Skip - mark step skipped and return (not an error)
 				e.recordDeclinedRound(currentRoundID, effectiveFindings, stepName, roundNum)
 				if err := e.db.CompleteStepWithStatus(sr.ID, types.StepStatusSkipped, finalExitCode, executionMS, logPath); err != nil {
-					return false, "", fmt.Errorf("complete step %s (skip): %w", stepName, err)
+					return false, fmt.Errorf("complete step %s (skip): %w", stepName, err)
 				}
 				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusSkipped), "", "", &executionMS)
-				return false, "", nil
+				return false, nil
 
 			case types.ActionAbort:
 				e.recordDeclinedRound(currentRoundID, effectiveFindings, stepName, roundNum)
@@ -1404,55 +1218,22 @@ rounds:
 					slog.Warn("failed to mark step as aborted", "step", stepName, "error", dbErr)
 				}
 				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", "aborted by user", &executionMS)
-				return false, "", fmt.Errorf("step %s: aborted by user", stepName)
+				return false, fmt.Errorf("step %s: aborted by user", stepName)
 
-			case types.ActionFix:
-				telemetry.Track("fix", e.fixTelemetryFields("user", stepName, selectedFindingCount(effectiveFindings, response.findingIDs), 0))
-				// Fix - mark step as fixing, resume execution timer, re-execute.
+			case types.ActionRetry:
+				// Re-run the step from the top with nothing handed to an agent:
+				// the gate's own refusal (a protected-path edit the operator has
+				// since resolved, or a Test budget cut) is what is retried.
 				phaseStart = time.Now()
-				selectedCount := selectedFindingCount(effectiveFindings, response.findingIDs)
-				writeLog(fmt.Sprintf("user-fix round starting after round %d (%d %s selected)", roundNum, selectedCount, pluralize(selectedCount, "finding", "findings")))
-				if dbErr := e.db.StartStepFixRound(sr.ID, autoFixLimit); dbErr != nil {
-					slog.Warn("failed to start step fix round in db", "step", stepName, "error", dbErr)
+				writeLog(fmt.Sprintf("retry requested; re-running %s after round %d", stepName, roundNum))
+				if dbErr := e.db.RestartStepRound(sr.ID); dbErr != nil {
+					slog.Warn("failed to restart step round", "step", stepName, "error", dbErr)
 				}
-				sctx.Fixing = true
-				// A genuine fix round always executes its fixer, even when the
-				// round before it was an answer replay that suppressed one.
+				e.emitStepEvent(ipc.EventStepStarted, run, repo, stepName, string(types.StepStatusRunning))
 				sctx.FinalizingAnswers = false
-				sctx.SkipFixExecution = false
-				selectedFindings := filterFindingsJSON(effectiveFindings, response.findingIDs)
-				mergedFindings := mergeUserOverridesJSON(selectedFindings, response.instructions, response.addedFindings)
-				sctx.PreviousFindings = mergedFindings
-				sctx.DeferredFindings = removeMatchingFindingsJSON(effectiveFindings, selectedFindings)
-				selectedForPersistence := mergedFindings
-				if carryFindings {
-					// APPEND-ONLY: the selection is additionally handed to the fixer
-					// but is NOT subtracted from the outstanding set. It leaves only
-					// when a later round positively verifies it, or when the operator
-					// approves, skips, or aborts this gate. Subtracting it here is the
-					// P1 that let a no-op fix complete a run with the defect
-					// unresolved.
-					outstandingFindings = mergeOutstandingFindingsJSON(effectiveFindings, mergedFindings, nil)
-					selectedForPersistence = remapFindingIDsJSON(outstandingFindings, mergedFindings)
-					newPendingIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
-					pendingVerificationIDs = combineFindingIDLists(pendingVerificationIDs, newPendingIDs)
-					selectedOutstandingIDs = combineFindingIDLists(selectedOutstandingIDs, newPendingIDs)
-				}
-				nextTrigger = "auto_fix"
-				if currentRoundID != "" {
-					allSelectedIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
-					if idsJSON := marshalFindingIDs(allSelectedIDs); idsJSON != "" {
-						var userFindingsJSON *string
-						if mergedFindings != "" && mergedFindings != selectedFindings {
-							userFindingsJSON = &selectedForPersistence
-						}
-						if dbErr := e.db.SetStepRoundUserDecision(currentRoundID, &idsJSON, db.RoundSelectionSourceUser, userFindingsJSON); dbErr != nil {
-							slog.Warn("failed to record user decision", "step", stepName, "round", roundNum, "error", dbErr)
-						}
-					}
-				}
-				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFixing), "", "", nil)
-				slog.Info("step fix requested, re-executing", "step", stepName)
+				sctx.CarriedFindings = ""
+				nextTrigger = "retry"
+				slog.Info("step retry requested, re-executing", "step", stepName)
 				continue rounds
 
 			case types.ActionAnswer:
@@ -1467,7 +1248,7 @@ rounds:
 				// receiving this action would re-execute with review semantics
 				// it does not implement, so it fails closed instead.
 				if stepName != types.StepReview {
-					return false, "", fmt.Errorf("step %s: %q is only a review response", stepName, types.ActionAnswer)
+					return false, fmt.Errorf("step %s: %q is only a review response", stepName, types.ActionAnswer)
 				}
 				phaseStart = time.Now()
 				writeLog(fmt.Sprintf("answers received; resuming the review after round %d", roundNum))
@@ -1483,12 +1264,6 @@ rounds:
 				if carryFindings {
 					sctx.CarriedFindings = answerRoundCarriedFindings(true, outstandingFindings)
 				}
-				// A question can be asked by a rereview inside a fix round too.
-				// That round's fixes are already applied and committed, so the
-				// re-execution must replay its REVIEW turn only; running the
-				// fixer again would re-apply the same findings to already-fixed
-				// code.
-				sctx.SkipFixExecution = true
 				nextTrigger = "answer"
 				slog.Info("review answers received, re-executing", "step", stepName)
 				continue rounds
@@ -1503,7 +1278,7 @@ rounds:
 					slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
 				}
 				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", err.Error(), &executionMS)
-				return false, "", fmt.Errorf("step %s: %w", stepName, err)
+				return false, fmt.Errorf("step %s: %w", stepName, err)
 			}
 		}
 	}
@@ -1524,20 +1299,20 @@ done:
 	// Completion and authority replacement are one DB transaction.
 	if stepName == types.StepReview && status == types.StepStatusCompleted && reviewApprovedHeadSHA != "" {
 		if err := e.db.CompleteReviewStep(sr.ID, run.ID, reviewApprovedHeadSHA, finalExitCode, durationMS, logPath); err != nil {
-			return false, "", fmt.Errorf("complete step %s: %w", stepName, err)
+			return false, fmt.Errorf("complete step %s: %w", stepName, err)
 		}
 		reviewedHead := reviewApprovedHeadSHA
 		run.ReviewApprovedHeadSHA = &reviewedHead
 		ClearUncertifiedPipelineRangeIfCertified(ctx, e.db, repo.ID, run.Branch, reviewedHead, workDir)
 	} else if stepSkipped {
 		if err := e.db.CompleteSkippedStep(sr.ID, finalExitCode, durationMS, logPath, skipReason); err != nil {
-			return false, "", fmt.Errorf("complete skipped step %s: %w", stepName, err)
+			return false, fmt.Errorf("complete skipped step %s: %w", stepName, err)
 		}
 	} else if err := e.db.CompleteStepWithStatus(sr.ID, status, finalExitCode, durationMS, logPath); err != nil {
-		return false, "", fmt.Errorf("complete step %s: %w", stepName, err)
+		return false, fmt.Errorf("complete step %s: %w", stepName, err)
 	}
 	e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(status), "", "", &durationMS)
-	return skipRemaining, restartFrom, nil
+	return skipRemaining, nil
 }
 
 // recordDeclinedRound persists an approve, skip, or abort resolution as a real
@@ -1727,13 +1502,6 @@ func truncateActivity(text string) string {
 		runeCount++
 	}
 	return text
-}
-
-func pluralize(n int, singular, plural string) string {
-	if n == 1 {
-		return singular
-	}
-	return plural
 }
 
 // waitForApprovalOrReconcile blocks until a user action arrives, the parked
@@ -2153,34 +1921,12 @@ func (e *Executor) telemetryAgentName() string {
 	return string(e.config.Agent)
 }
 
-func (e *Executor) fixTelemetryFields(source string, stepName types.StepName, selectedCount int, attempt int) telemetry.Fields {
-	fields := telemetry.Fields{
-		"source":                  source,
-		"step":                    telemetry.StepName(stepName),
-		"selected_findings_count": selectedCount,
-	}
-	if agentName := e.telemetryAgentName(); agentName != "" {
-		fields["agent"] = agentName
-	}
-	if attempt > 0 {
-		fields["attempt"] = attempt
-	}
-	return fields
-}
-
 func findingsCount(raw string) int {
 	findings, err := types.ParseFindingsJSON(raw)
 	if err != nil {
 		return 0
 	}
 	return len(findings.Items)
-}
-
-func selectedFindingCount(raw string, ids []string) int {
-	if len(ids) > 0 {
-		return len(ids)
-	}
-	return findingsCount(raw)
 }
 
 // ReviewConversationDir is where a run's review conversation files live, or
@@ -2258,4 +2004,55 @@ func (e *Executor) ReviewConversationAnswerDir(runID string) string {
 		return ""
 	}
 	return dir
+}
+
+// prepareResume records the facts a later run's fence reads and evaluates the
+// fence against the previous run (resume.go). Best effort: a failure to record
+// or read leaves the run validating everything.
+func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir string) {
+	trusted := ""
+	cfgResume := false
+	if e.config != nil {
+		trusted = e.config.TrustedConfigSHA
+		cfgResume = e.config.ResumeAfterFix
+	}
+	skips := encodeSkips(e.skips)
+	if err := e.db.RecordRunResumeFacts(run.ID, trusted, skips); err != nil {
+		slog.Warn("failed to record resume facts", "run_id", run.ID, "error", err)
+		return
+	}
+	resume, reason := evaluateResume(ctx, e.db, cfgResume, trusted, skips, run, workDir)
+	if resume == nil {
+		slog.Info("not resuming a previous run", "run_id", run.ID, "reason", reason)
+		return
+	}
+	e.resume = resume
+	slog.Info("resuming previous run after the coding agent's fix", "run_id", run.ID, "from_run_id", resume.FromRunID, "prev_head", resume.PrevHead)
+}
+
+// confirmResume keeps the resume only when this run's base check verified the
+// same base tip the previous run did; a moved base validates everything.
+func (e *Executor) confirmResume(run *db.Run) {
+	if e.resume == nil {
+		return
+	}
+	facts, err := e.db.GetRunResumeFacts(run.ID)
+	if err != nil || facts == nil || facts.BaseTipSHA == "" || facts.BaseTipSHA != e.resume.BaseTip {
+		slog.Info("base moved or unverified; not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID)
+		e.resume = nil
+		return
+	}
+	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID); err != nil {
+		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
+	}
+	e.resumeConfirmed = true
+}
+
+// confirmedResume is what a step sees: the resume only once this run's base
+// check confirmed it.
+func (e *Executor) confirmedResume() *ResumeContext {
+	if !e.resumeConfirmed {
+		return nil
+	}
+	return e.resume
 }

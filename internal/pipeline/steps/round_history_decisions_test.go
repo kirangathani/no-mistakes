@@ -153,11 +153,12 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reviewStep, err := f.db.InsertStepResult(currentRun.ID, types.StepReview)
+	// Test runs before Review, so its decline is the earlier decision.
+	testStep, err := f.db.InsertStepResult(currentRun.ID, types.StepTest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	testStep, err := f.db.InsertStepResult(currentRun.ID, types.StepTest)
+	reviewStep, err := f.db.InsertStepResult(currentRun.ID, types.StepReview)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,19 +168,19 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	}
 
 	findings := `{"findings":[{"id":"same-run-reversal","severity":"error","description":"same concern","action":"ask-user"}]}`
-	reviewRound, err := f.db.InsertStepRound(reviewStep.ID, 1, "initial", &findings, nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.SetStepRoundDeclined(reviewRound.ID); err != nil {
-		t.Fatal(err)
-	}
 	testRound, err := f.db.InsertStepRound(testStep.ID, 1, "initial", &findings, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := f.db.SetStepRoundDeclined(testRound.ID); err != nil {
+		t.Fatal(err)
+	}
+	reviewRound, err := f.db.InsertStepRound(reviewStep.ID, 1, "initial", &findings, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	selected := `["same-run-reversal"]`
-	if err := f.db.SetStepRoundUserDecision(testRound.ID, &selected, db.RoundSelectionSourceUser, nil); err != nil {
+	if err := f.db.SetStepRoundUserDecision(reviewRound.ID, &selected, db.RoundSelectionSourceUser, nil); err != nil {
 		t.Fatal(err)
 	}
 	ownFindings := `{"findings":[{"id":"current-step-history","severity":"warning","description":"current","action":"auto-fix"}]}`
@@ -191,8 +192,8 @@ func TestSameRunChoiceToFixSupersedesEarlierStepDecline(t *testing.T) {
 	pipeline.BindBranchDecisions(sctx)
 	got := roundHistoryPromptSection(sctx)
 
-	declinedAt := strings.Index(got, "review round 1 declined: {\"id\":\"same-run-reversal\"")
-	fixedAt := strings.Index(got, "test round 1 user chose to fix: {\"id\":\"same-run-reversal\"")
+	declinedAt := strings.Index(got, "test round 1 declined: {\"id\":\"same-run-reversal\"")
+	fixedAt := strings.Index(got, "review round 1 user chose to fix: {\"id\":\"same-run-reversal\"")
 	if declinedAt < 0 || fixedAt < 0 {
 		t.Fatalf("expected both same-run decisions to remain visible:\n%s", got)
 	}
@@ -567,75 +568,6 @@ func TestDocumentPromptCarriesRecordedHumanDecisions(t *testing.T) {
 		t.Fatalf("expected one document agent call, got %d", len(ag.calls))
 	}
 	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
-func TestLintAgentPassPromptCarriesRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"clean"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepLint)
-
-	if _, err := (&LintStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected one lint agent call, got %d", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
-func TestLintFixPromptCarriesRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		return &agent.Result{Output: json.RawMessage(`{"summary":"fixed lint"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Lint: "true"})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepLint)
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"warning","description":"gofmt drift","action":"auto-fix"}]}`
-
-	if _, err := (&LintStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("expected one lint fix agent call, got %d", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-}
-
-// Both Test agent turns - the repair turn and the evidence turn - must carry
-// the recorded decisions, since each can change the tree.
-func TestTestPromptsCarryRecordedHumanDecisions(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	call := 0
-	ag := &mockAgent{name: "test", runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-		call++
-		if call == 1 {
-			return &agent.Result{Output: json.RawMessage(`{"summary":"fixed tests"}`)}, nil
-		}
-		return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"ok","scenarios":[{"name":"s","result":"pass","live":true,"evidence":"e","reason":"drove it"}],"verdict":"go","tested":["x"],"artifacts":[],"testing_summary":"ok"}`)}, nil
-	}}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	recordHumanReviewDecision(t, sctx)
-	bindStepResult(t, sctx, types.StepTest)
-	sctx.Fixing = true
-	sctx.PreviousFindings = `{"findings":[{"severity":"error","description":"failing case","action":"auto-fix"}]}`
-
-	if _, err := (&TestStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 2 {
-		t.Fatalf("expected a repair turn and an evidence turn, got %d calls", len(ag.calls))
-	}
-	requireRecordedDecisionsInPrompt(t, ag.calls[0].Prompt)
-	requireRecordedDecisionsInPrompt(t, ag.calls[1].Prompt)
 }
 
 // A step's own earlier gate decisions bind its later rounds just as another

@@ -18,17 +18,26 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// canonicalStaleMonitorPhrases are the load-bearing claims of the corrected
-// "PR fell behind / conflicted after checks pass" guidance: the live CI monitor
-// auto-rebases and re-pushes such a PR, so the agent runs no command and never
-// hand-rebases, and `no-mistakes rerun` is only the dead-monitor recovery,
-// subject to its clean caller-head check.
+// canonicalStaleMonitorPhrases are the load-bearing claims of the "PR failed a
+// check / conflicted after checks pass" guidance: the live CI monitor parks and
+// repairs nothing, so the coding agent fixes it itself (merging the default
+// branch for a conflict), commits, and re-attaches, and `no-mistakes rerun` is
+// only the dead-monitor recovery, subject to its clean caller-head check.
 var canonicalStaleMonitorPhrases = []string{
-	"never hand-rebase",
-	"revalidates from Review",
-	"cannot prove continuity with the reviewed head",
-	"re-pushes",
+	"repairs nothing",
+	"fix it yourself",
+	"merge the default branch",
+	"re-attach",
 	"no-mistakes rerun",
+}
+
+// discardedStaleMonitorPhrases are the retired claim that the CI monitor
+// rebases, revalidates, and re-pushes a stale PR itself. It no longer does.
+var discardedStaleMonitorPhrases = []string{
+	"rebase step integrates the latest",
+	"revalidates from Review",
+	"re-pushes",
+	"never hand-rebase",
 }
 
 var canonicalRerunRecoveryPhrases = []string{
@@ -41,10 +50,11 @@ var canonicalRerunRecoveryPhrases = []string{
 	"custody",
 }
 
-var canonicalPreserveGateFixPhrases = []string{
-	"post-pipeline",
+var canonicalPreservePipelineCommitsPhrases = []string{
 	"on top",
-	"every pipeline fix commit",
+	"every pipeline commit",
+	"axi sync",
+	"Never abort-and-restart",
 }
 
 const canonicalPipelineAgentPrerequisite = "a supported native agent binary, the `agent: cursor` or `agent: devin` ACP alias, or an explicit `acp:<target>` through `acpx`"
@@ -72,8 +82,10 @@ func TestStaleMonitorGuidance_SyncedAcrossSurfaces(t *testing.T) {
 
 	// The discarded wrong framing must not creep back into any surface.
 	for name, content := range surfaces {
-		if strings.Contains(content, "rebase step integrates the latest") {
-			t.Errorf("%s still carries the discarded 'rebase step integrates the latest default branch' wording", name)
+		for _, phrase := range discardedStaleMonitorPhrases {
+			if strings.Contains(content, phrase) {
+				t.Errorf("%s still carries the discarded stale-monitor wording %q", name, phrase)
+			}
 		}
 	}
 
@@ -124,7 +136,7 @@ func TestStaleMonitorGuidance_InChecksPassedOutput(t *testing.T) {
 	}
 }
 
-func TestPreserveGateFixGuidance_SyncedAcrossSurfaces(t *testing.T) {
+func TestPreservePipelineCommitsGuidance_SyncedAcrossSurfaces(t *testing.T) {
 	surfaces := map[string]string{
 		"skill body":       skill.Markdown(),
 		"agents guide":     readAgentsGuide(t),
@@ -133,9 +145,9 @@ func TestPreserveGateFixGuidance_SyncedAcrossSurfaces(t *testing.T) {
 		"axi abort help":   newAxiAbortCmd().Long,
 	}
 	for name, content := range surfaces {
-		for _, phrase := range canonicalPreserveGateFixPhrases {
+		for _, phrase := range canonicalPreservePipelineCommitsPhrases {
 			if !strings.Contains(content, phrase) {
-				t.Errorf("%s is missing the canonical preserve-gate-fix guidance phrase %q", name, phrase)
+				t.Errorf("%s is missing the canonical preserve-pipeline-commits guidance phrase %q", name, phrase)
 			}
 		}
 	}
@@ -220,7 +232,7 @@ func TestNormalDriveOutputDoesNotFloodBranchSyncGuidance(t *testing.T) {
 	}
 }
 
-func TestPreserveGateFixGuidance_InPointOfUseOutputs(t *testing.T) {
+func TestPreservePipelineCommitsGuidance_InPointOfUseOutputs(t *testing.T) {
 	gate := stepView{
 		Name:   "review",
 		Status: "awaiting_approval",
@@ -234,9 +246,9 @@ func TestPreserveGateFixGuidance_InPointOfUseOutputs(t *testing.T) {
 		"failed output":        renderDriveResultForGuidanceTest(t, false, types.RunFailed),
 	}
 	for name, content := range surfaces {
-		for _, phrase := range canonicalPreserveGateFixPhrases {
+		for _, phrase := range canonicalPreservePipelineCommitsPhrases {
 			if !strings.Contains(content, phrase) {
-				t.Errorf("%s is missing the canonical preserve-gate-fix guidance phrase %q in:\n%s", name, phrase, content)
+				t.Errorf("%s is missing the canonical preserve-pipeline-commits guidance phrase %q in:\n%s", name, phrase, content)
 			}
 		}
 	}

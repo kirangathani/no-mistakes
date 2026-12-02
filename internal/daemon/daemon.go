@@ -915,9 +915,9 @@ func removeOrphanWorktree(ctx context.Context, wt orphanWorktree) {
 // A run marked RunCIMonitorInterrupted (the daemon restarted while monitoring
 // CI for an already-open PR, issue #361) is terminal and would otherwise leak
 // its checkout on every future restart. Such a worktree is reclaimed like any
-// other terminal-run leftover EXCEPT when it may hold unpushed work: a CI
-// auto-fix commits locally before pushing (see steps/ci_fix.go), so a crash in
-// that window leaves the only copy of the fix commit in this checkout. We
+// other terminal-run leftover EXCEPT when it may hold unpushed work: the
+// Document step commits locally before Push publishes, so a crash in that
+// window leaves the only copy of that commit in this checkout. We
 // reclaim only when the worktree HEAD equals the head the run already pushed -
 // run.HeadSHA advances solely after a verified push, so a match proves nothing
 // local is unpushed - and fail safe to preservation on any mismatch or
@@ -1227,11 +1227,15 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 		if strings.TrimSpace(p.Gate) == "" {
 			return nil, fmt.Errorf("gate path is required")
 		}
-		if _, err := ownedGateRepoID(mgr.paths, p.Gate); err != nil {
+		repoID, err := ownedGateRepoID(mgr.paths, p.Gate)
+		if err != nil {
 			return nil, err
 		}
 		result, err := classify(ctx, "", false, true)
 		if err != nil {
+			return nil, err
+		}
+		if err := refuseWhileUnpublished(mgr.db, repoID, p.Updates); err != nil {
 			return nil, err
 		}
 		return &ipc.AdmitPushResult{Context: gateContextResult(result)}, nil
@@ -1393,7 +1397,7 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("invalid params: %w", err)
 		}
-		if err := mgr.HandleRespondWithOverrides(p.RunID, p.Step, p.Action, p.FindingIDs, p.Instructions, p.AddedFindings, p.ApprovalReason); err != nil {
+		if err := mgr.HandleRespondWithOverrides(p.RunID, p.Step, p.Action, p.ApprovalReason); err != nil {
 			return nil, err
 		}
 		return &ipc.RespondResult{OK: true}, nil
@@ -1560,9 +1564,6 @@ func stepToInfo(d *db.DB, s *db.StepResult) ipc.StepResultInfo {
 	}
 	if s.SkipReason != nil {
 		info.SkipReason = *s.SkipReason
-	}
-	if s.AutoFixLimit != nil {
-		info.AutoFixLimit = *s.AutoFixLimit
 	}
 	if stats, err := d.StepFindingStats(s); err == nil {
 		info.ReportedFindings = stats.ReportedFindings

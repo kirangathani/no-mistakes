@@ -8,12 +8,12 @@ Per-repo configuration lives in `.no-mistakes.yaml` at the root of your reposito
 :::caution[Security: gate-control fields are read from the default branch]
 `commands.*` and `gates[].command` execute arbitrary shell on the daemon host via `sh -c` / `cmd.exe /c`, and `agent` selects which process launches there (including ordered fallback lists, ACP aliases such as `cursor` and `devin`, and `acp:` targets) with the maintainer's credentials.
 To prevent a supply-chain attack where a contributor lands a hostile value on a gated branch, the daemon always reads **`commands` and `agent` from your default branch** (e.g. `origin/main`), never from the pushed SHA, and reads them at the exact commit a fresh fetch resolved (so a stale `origin/<default>` ref cannot serve a value the live default branch removed).
-The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `ci.revalidate_repairs`, `rebase.strategy`, `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
+The daemon also reads `document.instructions`, `review.conversation`, `review.deep`, `review.path_instructions`, `gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `test.instructions`, `test.allow_approve_over_failure`, `test.mode`, `test.evidence.branch`, `pr.template`, `pr.publish_intent`, and `pr.appendix` only from that trusted copy.
 `pr.base_branch` is trusted-default-branch-only as well, but unlike those fields it follows the same `allow_repo_commands: true` opt-in exception as `commands`/`agent` (see [`pr.base_branch`](#prbase_branch) below).
 If the default branch cannot be fetched and resolved to a readable commit, or its present `.no-mistakes.yaml` cannot be read and parsed, the run aborts before launching an agent.
 A readable default-branch tree with no `.no-mistakes.yaml` is valid and uses defaults.
 Commit the gate-control settings you want to your default branch.
-Non-executing fields (`ignore_patterns`, `auto_fix`, `commit`, `intent`, `test`, `pr.title_format`, and `providers`) are still read from the pushed branch, except `test.prepare`, `test.instructions`, `test.allow_approve_over_failure`, `test.non_product_paths`, `test.mode`, and `test.evidence.branch`.
+Non-executing fields (`ignore_patterns`, `commit`, `intent`, `test`, `pr.title_format`, and `providers`) are still read from the pushed branch, except `test.instructions`, `test.allow_approve_over_failure`, `test.mode`, and `test.evidence.branch`.
 
 If you genuinely want per-branch `commands` and `agent` (for example, a single-developer repo where you trust your own feature branches), opt in with [`allow_repo_commands: true`](#allow_repo_commands) in this same file on your default branch. This re-enables the previous behavior with eyes open. The switch is read only from the trusted default-branch copy, so a contributor cannot self-enable it from a pushed branch.
 :::
@@ -25,9 +25,11 @@ agent: codex
 
 commands:
   prepare: "go mod download"
-  lint: "golangci-lint run ./..."
-  # Targeted local validation only - not a full-repo CI-parity suite.
-  test: "go test ./internal/cli -run '^TestDoctor' -count=1"
+  lint_program: "go build ./..."     # whole-program prong; runs first
+  lint: "golangci-lint run ./..."    # per-file prong; may name {files}
+  test: "go test ./..."
+  # Browser tests; screenshots go to $NO_MISTAKES_SCREENSHOT_DIR.
+  test_browser: "npx playwright test"
   format: "gofmt -w ."
 
 ignore_patterns:
@@ -72,24 +74,9 @@ pr:
   # appendix: collapsed # full | collapsed | minimal
   # title_format: "{{.Branch}}: {{.Title}}"
 
-auto_fix:
-  rebase: 3
-  review: 3
-  test: 3
-  document: 3
-  lint: 5
-  ci: 3
-
-# Read only from the trusted default branch: each rerun is another workflow run,
-# and revalidation decides whether a CI repair may ship without review.
+# Read only from the trusted default branch: each rerun is another workflow run.
 ci:
   rerun_transient: 0
-  revalidate_repairs: false
-
-# How a base branch that moved under your branch is integrated.
-# Read only from the trusted default branch.
-rebase:
-  strategy: rebase # or: merge
 
 commit:
   fix_message: "chore(no-mistakes-{{.Step}}): {{.Summary}}"
@@ -104,9 +91,9 @@ intent:
   disabled_readers: []
 
 test:
-  # Product startup and live-validation runbook, read only from the trusted default branch.
+  # Screenshot judging guidance, read only from the trusted default branch.
   instructions: |
-    Start the app with `make dev`, then drive the checkout flow in a browser.
+    Ignore the clock and the avatar in the header; they change between runs.
   evidence:
     store_in_repo: true
     attach_media: true
@@ -148,7 +135,7 @@ This per-repo `agent` value, including every fallback entry, is still read from 
 
 ### allow_repo_commands
 
-Opt in to honoring the code-executing selection fields (`commands.{prepare,test,lint,format}` and `agent`) from a contributor's pushed branch instead of the trusted default-branch copy.
+Opt in to honoring the code-executing selection fields (`commands.*` and `agent`) from a contributor's pushed branch instead of the trusted default-branch copy.
 
 | | |
 | --- | --- |
@@ -210,12 +197,12 @@ Select the branch that newly created pull requests target.
 | Trust | Trusted default branch, unless `allow_repo_commands: true` is explicitly enabled there |
 
 Use this when the repository's integration branch differs from its forge default branch, for example `develop` instead of `main`.
-The configured branch is used for PR creation, and as the integration base for the rebase step.
+The configured branch is used for PR creation, and as the base the [base check](/no-mistakes/reference/pipeline-steps/#rebase) and Push dry-merge the branch against.
 When unset, no-mistakes preserves the existing behavior and targets `Repo.DefaultBranch`.
 
 PR lookup matches an existing PR by branch alone, never filtered by base, so a `pr.base_branch` change after a PR was opened updates that PR instead of opening a duplicate against the new base.
 A per-run `--base-branch` override is different: if the run's already-open PR targets another branch, the PR step retargets that PR (GitHub, GitLab, and Gitea) so title, body, and CI follow the requested integration branch. A discovered PR that is not the run's persisted identity, or a provider that cannot retarget, fails closed rather than moving another review object. See [PR](/no-mistakes/reference/pipeline-steps/#pr).
-Once a PR exists, its actual forge base branch is authoritative over `pr.base_branch` for the CI step's merge-conflict auto-fix and base-branch tip monitoring, protecting a resumed run from a configuration change made after the PR was created.
+Once a PR exists, its actual forge base branch is authoritative over `pr.base_branch` for the CI step's base-branch tip monitoring, protecting a resumed run from a configuration change made after the PR was created.
 
 Because this setting controls where a PR lands, a pushed branch cannot redirect its own PR target by changing `pr.base_branch`.
 It is read from the trusted default-branch copy regardless of `allow_repo_commands` by default.
@@ -265,11 +252,11 @@ Ownership is never inferred from a heading's name. An existing author-only body 
 
 Updates read the live raw body before deciding which publication path applies. Missing/null/malformed content is not treated as an empty description. Without `pr.title_format`, body-only updates omit title and draft flags rather than reading and resending a possibly stale author title. Template updates re-read immediately before writing and verify the body afterward; observed pre-write edits are retried from the latest body up to three times. Write/readback errors and body divergence fail visibly, without replaying a possibly applied write. This is **not atomic compare-and-swap**: an edit in the provider's final read/write gap can still be lost. New template creations are read back too; a created PR identity may be recorded even if verification then fails, so it remains discoverable for recovery.
 
-If the complete author text, closing references, and evidence selected by [`pr.appendix`](#prappendix) cannot fit the publication budget, the step fails instead of truncating them. Evidence rendering retains its existing artifact presentation limits; this adds no body-level eviction to make a template fit. Pre-push and CI-repair restamping update the appendix's integrity guard together with its head-bound attestation, without changing author text.
+If the complete author text, closing references, and evidence selected by [`pr.appendix`](#prappendix) cannot fit the publication budget, the step fails instead of truncating them. Evidence rendering retains its existing artifact presentation limits; this adds no body-level eviction to make a template fit. Pre-push restamping updates the appendix's integrity guard together with its head-bound attestation, without changing author text.
 
 Unconfigured, unowned descriptions retain ordinary narrative/fallback/size behavior; existing owned bodies retain author-safe updates even after the setting is removed. Providers without a raw content contract reject configured templates.
 
-**Provider caveats:** Azure DevOps' 4,000-character budget is checked conservatively in UTF-16 units before every owned write, including pre-push/CI-repair restamping. Oversize fails; ordinary Azure truncation must never cut an ownership marker or author evidence. The 16 KiB source-template allowance does not imply a filled Azure description will fit. Bitbucket keeps Markdown evidence (no HTML folds) and carries the exact existing attestation in a visible text code fence; ownership comments may also be visible. Ordinary, unowned Bitbucket descriptions still omit attestation. These are presentation differences, not a new attestation protocol. The bundled enforcement action remains GitHub-specific; no native enforcement workflow for other providers is installed.
+**Provider caveats:** Azure DevOps' 4,000-character budget is checked conservatively in UTF-16 units before every owned write, including pre-push restamping. Oversize fails; ordinary Azure truncation must never cut an ownership marker or author evidence. The 16 KiB source-template allowance does not imply a filled Azure description will fit. Bitbucket keeps Markdown evidence (no HTML folds) and carries the exact existing attestation in a visible text code fence; ownership comments may also be visible. Ordinary, unowned Bitbucket descriptions still omit attestation. These are presentation differences, not a new attestation protocol. The bundled enforcement action remains GitHub-specific; no native enforcement workflow for other providers is installed.
 
 Provider contract tests use fake CLI/API responses and local HTTP fixtures, not live server acceptance. Exact server byte roundtrips, rendering, consistency and instance-specific limits remain unverified; a differing body readback fails visibly rather than being normalized into success.
 
@@ -285,7 +272,7 @@ Control publication of the **generated `Intent` section**, independently of inte
 
 `false` suppresses that section in ordinary drafting, fallback output, and template appendices. It works without `pr.template` and does not otherwise enable template mode. It never removes full intent from review or PR-drafting context, changes evidence/attestation policy, or erases author-written sections named `Intent`. Unconfigured defaults remain unchanged.
 
-A contributor can keep the section off for their own runs without touching this repository policy: `axi run --no-publish-intent` records a tighten-only omission on the run, and an operator can set the global `intent.publish_intent: false` default. Both compose with this field and can only reduce publication: the trusted repository policy is the ceiling, and a caller can never publish intent on a repository whose trusted config disabled it. Neither signal changes what review, test, document, lint, or CI auto-fix prompts receive. The caller-side omission goes one step further than this repository policy: the PR-drafting turns (ordinary narrative, title-only fallback, and repository-template narrative) receive no intent text at all and draft from the diff and commit messages only, so no paraphrase of the withheld intent can reach the public PR. The intent is withheld, never scanned for: there is no output filter.
+A contributor can keep the section off for their own runs without touching this repository policy: `axi run --no-publish-intent` records a tighten-only omission on the run, and an operator can set the global `intent.publish_intent: false` default. Both compose with this field and can only reduce publication: the trusted repository policy is the ceiling, and a caller can never publish intent on a repository whose trusted config disabled it. Neither signal changes what the review, test, or document prompts receive. The caller-side omission goes one step further than this repository policy: the PR-drafting turns (ordinary narrative, title-only fallback, and repository-template narrative) receive no intent text at all and draft from the diff and commit messages only, so no paraphrase of the withheld intent can reach the public PR. The intent is withheld, never scanned for: there is no output filter.
 
 This is not a privacy filter: generated narrative and other evidence can still contain sensitive information, and LLM drafting is not a confidentiality guarantee. No caller-written public-body override is introduced by this setting.
 
@@ -347,28 +334,23 @@ Optional dependency-preparation command for isolated run worktrees. Run via the 
 | Type | `string` |
 | Default | Empty (no preparation command) |
 
-When set, no-mistakes runs this command before the first configured `commands.test`, `commands.lint`, or `commands.format` command that the pipeline reaches. By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and [`test.prepare`](#testprepare) is false, `commands.prepare` alone does nothing. Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
+When set, no-mistakes runs this command before the first configured test, lint, or format command that the pipeline reaches. It is a lazy command hook rather than an additional pipeline step: when no configured command needs it, `commands.prepare` alone does nothing. A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery. The dependent step log records the preparation command, output, and elapsed preparation time. A non-zero exit or launch failure fails that step before its command runs.
 
-Use this for deterministic dependency materialization such as `npm ci --prefer-offline`. The run worktree starts with tracked files only, so ignored dependency directories such as `node_modules` are otherwise absent. no-mistakes keeps ignored files produced by preparation, while removing its tracked, ordinary untracked, and nested-repository mutations before continuing. Earlier pending tracked and ordinary untracked pipeline changes are restored exactly, so preparation can run before a later configured command without admitting setup artifacts into a fix commit.
+Use this for deterministic dependency materialization such as `npm ci --prefer-offline`. The run worktree starts with tracked files only, so ignored dependency directories such as `node_modules` are otherwise absent. no-mistakes keeps ignored files produced by preparation, while removing its tracked, ordinary untracked, and nested-repository mutations before continuing. Earlier pending tracked and ordinary untracked pipeline changes are restored exactly, so preparation can run before a later configured command without admitting setup artifacts into a pipeline commit.
 
 Like every `commands.*` value, `commands.prepare` comes from the trusted default-branch configuration unless that trusted copy explicitly enables `allow_repo_commands: true`. no-mistakes never auto-detects an install command from the pushed branch.
 
 ### commands.test
 
-Explicit **targeted** local test command. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+Unit-test command the Test step runs. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (agent derives and drives targeted end-user scenarios) |
+| Default | Empty (no unit tests run) |
 
-`commands.test` is local **targeted validation** of the change and requested intent, not a CI-parity repository-wide regression command.
-Broad regression belongs in remote CI and remains mandatory before a PR is ready; do not put a complete-suite walk here just to mirror CI.
-no-mistakes does not guess whether an arbitrary shell string is "too broad" - the contract is documented and dogfooded, not enforced with language- or filename-specific heuristics.
-
-When set, the test step runs this exact command first as the baseline and checks the exit code.
-Whether the baseline passes, fails, or is absent, the agent then derives targeted end-user scenarios and drives the product itself under the same targeted-validation contract.
-A non-zero exit parks the Test step. Approving that gate records an explicit override on the step and on the PR attestation; the [`require-no-mistakes`](/no-mistakes/reference/pipeline-steps/#pipeline-step-attestation) check treats that as non-compliant unless [`test.allow_approve_over_failure`](#testallow_approve_over_failure) is set.
+The Test step runs this exact command and checks the exit code; no agent runs in that step. A non-zero exit is one `error` finding and parks the Test step for the coding agent. Approving that gate records an explicit override on the step and on the PR attestation; the [`require-no-mistakes`](/no-mistakes/reference/pipeline-steps/#pipeline-step-attestation) check treats that as non-compliant unless [`test.allow_approve_over_failure`](#testallow_approve_over_failure) is set.
+When neither this nor [`commands.test_browser`](#commandstest_browser) is set, the Test step is skipped.
 
 ### commands.test_related
 
@@ -379,7 +361,7 @@ Cheap related-tests command that [`test.mode: weak`](#testmode) runs **in place 
 | Type | `string` |
 | Default | Empty (weak mode runs no local test command) |
 
-It runs like `commands.test` (same shell, same baseline handling, a non-zero exit parks the Test step the same way) with two extra environment variables so it can select the tests the change touches:
+It runs like `commands.test` (same shell, a non-zero exit parks the Test step the same way) with two extra environment variables so it can select the tests the change touches:
 
 - `NO_MISTAKES_BASE_SHA` - the merge-base the run's diff is measured from.
 - `NO_MISTAKES_CHANGED_FILES` - the changed, non-deleted paths against that base, newline-separated and repository-relative.
@@ -392,29 +374,67 @@ commands:
   test_related: 'npx vitest related --run $NO_MISTAKES_CHANGED_FILES'
 ```
 
-### commands.lint
+### commands.test_browser
 
-Explicit lint command. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+Browser-test command the Test step runs after `commands.test`. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (agent auto-detects) |
+| Default | Empty (no browser tests run, and Review does not ask about browser coverage) |
 
-When set, the lint step runs this exact command and checks the exit code.
-When empty, the agent-driven lint duty is folded into the document step's combined housekeeping pass: one agent invocation covers both documentation and lint, and the lint step consumes that result, reporting lint-category findings with the same gate semantics (blocking findings park for a decision).
-Neither responsibility is skipped: when the document step has nothing to run against (or its structured output cannot be trusted), the lint step runs its own agent pass as before.
+It runs like `commands.test` (a non-zero exit is one `error` finding and parks the Test step) with one extra environment variable:
+
+- `NO_MISTAKES_SCREENSHOT_DIR` - an empty directory, `<run evidence dir>/screenshots`, outside the worktree, so screenshots never enter the branch.
+
+Each visual check saves its screenshot there (`.png`, `.jpg`, `.jpeg`, or `.webp`) with its one-line expectation in a sibling text file of the same name, for example `checkout-total.png` and `checkout-total.txt` holding `the cart total reads $42.00`. Each test should assert its own result and run on its own; the expectation is only for what a test cannot assert. The [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step then judges every saved image against its expectation, and an image without one parks that step. Screenshots are published with the run's other evidence (see [`test.evidence`](#testevidence)).
+
+When set, Review is also asked to report user-facing behavior that no browser test covers.
+
+```yaml
+commands:
+  test: npm test
+  test_browser: npx playwright test
+```
+
+### commands.lint_program
+
+Whole-program lint command, the first of the [Lint step](/no-mistakes/reference/pipeline-steps/#lint)'s two prongs: a check that needs the whole program, such as a type check or a build. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty (no whole-program prong) |
+
+It runs first, on all code. A non-zero exit fails the run and the per-file [`commands.lint`](#commandslint) does not run, because the coding agent's fix may touch files that prong would then have to check again. The [Document step](/no-mistakes/reference/pipeline-steps/#document) also re-runs it after renaming a function.
+
+### commands.lint
+
+Per-file lint command, the second of the [Lint step](/no-mistakes/reference/pipeline-steps/#lint)'s two prongs. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty (no per-file prong) |
+
+```yaml
+commands:
+  lint_program: "npx tsc --noEmit"
+  lint: "npx eslint {files}"
+```
+
+A literal `{files}` is replaced with the branch's changed files that still exist, each quoted as one shell word for the platform shell; with no such file the prong is skipped. Without `{files}` the command runs exactly as written. A non-zero exit parks the step with a warning finding that carries the command output; the coding agent fixes the reported issues, commits, and re-attaches. The [Document step](/no-mistakes/reference/pipeline-steps/#document) re-runs it on any code file its edits touch.
+
+The Lint step runs configured commands only, and no agent lints, formats, or fixes anything. When both `commands.lint_program` and `commands.lint` are empty, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint); lint runs configured commands only`.
 
 ### commands.format
 
-Formatter command run before the push step commits agent fixes.
+Formatter command the Push step runs before it commits any uncommitted changes left in the run worktree.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (no separate push-step formatter) |
-
-This does not prevent empty `commands.lint` from detecting and running formatters during the combined housekeeping pass, or during the lint step when that pass cannot provide a result.
+| Default | Empty (no push-step formatter) |
 
 ### document.instructions
 
@@ -472,7 +492,7 @@ review:
     max_parallel: 2
 ```
 
-Only a run's **first** review round of a large change takes this path. Fix rounds, rereviews, answer rounds, a revalidation after a CI repair, every run resumed after a daemon restart, a repository with [`review.conversation`](#reviewconversation) on, and every smaller change keep the single review. The deep pass costs more agent time than one review: one planner turn, one turn per assignment, and one lead turn.
+Only a run's **first** review round of a large change takes this path. Answer rounds, every run resumed after a daemon restart, a repository with [`review.conversation`](#reviewconversation) on, and every smaller change keep the single review. The deep pass costs more agent time than one review: one planner turn, one turn per assignment, and one lead turn.
 
 An out-of-range value fails the config when it is parsed. Like the rest of the `review` block, `review.deep` is read **only from the trusted default-branch copy**: a pushed branch can neither turn it off nor raise its own thresholds.
 
@@ -559,15 +579,13 @@ A gate runs its command in the run worktree through the platform shell, `sh -c` 
 
 The delivery tail (`push`, `pr`, `ci`) cannot be anchored: a gate that ran after push would be validating a branch the world can already see. `intent` cannot be anchored either, because it establishes the acceptance criteria the later gates check against.
 
-Gates are inserted into the run's step sequence and never replace, reorder, or remove a core step. Two gates sharing an anchor run in the order they appear in the file. A gate shares its anchor's step order, so a restart that resets from the anchor resets the gate with it.
+Gates are inserted into the run's step sequence and never replace, reorder, or remove a core step. Two gates sharing an anchor run in the order they appear in the file, and a gate shares its anchor's step order.
 
 A run resolves this list once when it starts. Adding or removing a gate on the default branch therefore applies to later runs and never retargets a run already in flight. [Daemon crash recovery](/no-mistakes/concepts/daemon/#crash-recovery) owns how the recorded list is restored after a restart.
 
 #### Failure
 
-A failing gate parks the run for a decision instead of auto-fixing: a gate states a repository rule, so deciding that the change should be altered to satisfy it is the author's call, never the pipeline's.
-
-Answering that decision with `fix` is that authorization: the gate then runs a fix turn against the reported findings and the command that must exit `0`, then re-runs its check. The next verdict describes the repaired worktree. Answering `approve` accepts the change as it stands.
+A failing gate parks the run with one `ask-user` error finding naming the gate and its exit code, plus the command output. No agent repairs it: a gate states a repository rule, so deciding that the change should be altered to satisfy it is the author's call. The coding agent fixes the change, commits, and re-attaches, which starts a new run; answering `approve` accepts the change as it stands. [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) owns that model.
 
 Each gate keeps its own step log under the step name `gate.<anchor>.<name>`, so a gate declared as `name: mutation-budget` with `after: test` is read with `no-mistakes axi logs --step gate.test.mutation-budget`.
 
@@ -637,39 +655,22 @@ protected_paths:
 
 Patterns use the same syntax as [`ignore_patterns`](#ignore_patterns). Empty or malformed rules fail config loading. Commit this setting to the default branch to enable it; a pushed branch cannot add, remove, or replace the trusted policy for its own run.
 
-Before staging an automatic Review, Test, Document, Lint, or CI repair, an operator-authorized repository gate repair, or a Push leftover commit, the pipeline checks the index and worktree for dirty protected paths. This includes staged and unstaged modifications, deletions, both ends of renames, and individual untracked files inside new directories. A match refuses the entire commit and parks the step at an operator approval gate naming the path and rule. The index and all working files stay as they were; nothing is restored, unstaged, discarded, or partially committed. The Push check also covers formatter changes and residue from earlier steps. [Daemon & Worktrees](/no-mistakes/concepts/daemon/#what-it-does) owns retention across terminal cleanup and crash recovery.
+Before staging the Document step's commit or a Push leftover commit, the pipeline checks the index and worktree for dirty protected paths. This includes staged and unstaged modifications, deletions, both ends of renames, and individual untracked files inside new directories. A match refuses the entire commit and parks the step at an operator approval gate naming the path and rule. The index and all working files stay as they were; nothing is restored, unstaged, discarded, or partially committed. The Push check also covers formatter changes and residue from earlier steps. [Daemon & Worktrees](/no-mistakes/concepts/daemon/#what-it-does) owns retention across terminal cleanup and crash recovery.
 
-A protected-path refusal always requires an explicit response, including under AXI `--yes` and TUI yolo mode. CI does not retry its fixer, and automatic gate reconciliation cannot clear the refusal, even if the PR closes. Approval is rejected because it would skip unfinished work: inspect and resolve the reported edit, then use `no-mistakes axi respond --action fix` to retry the step, including its commit and publication. Deliberate skip and abort behavior is unchanged.
-
-For CI, that explicit fix finishes the retained repair before normal monitoring can report `checks-passed`, even if forge checks turned green while parked or the response selects only an added finding. It uses the existing [repair revalidation policy](#cirevalidate_repairs), including mandatory revalidation from Review for a rebased conflict repair, and the existing publication guards. If the retained repair cannot finish, the refusal remains available for another explicit fix response.
+A protected-path refusal always requires an explicit response, including under AXI `--yes` and TUI yolo mode, and automatic gate reconciliation cannot clear it. Approval is rejected because it would skip unfinished work: inspect and resolve the reported edit, then use `no-mistakes axi respond --action retry` to re-run the step, including its commit and publication. Retry hands nothing to an agent. Skip and abort stay available.
 
 This is a staging guard, not an agent filesystem sandbox or a check on semantic intent. It does not inspect changes already committed by the author or an agent, and it does not infer whether an unprotected edit belongs to a finding. With an empty list, automatic staging keeps its existing behavior. `ignore_patterns` only filters checks and does not prevent staging.
 
 ### auto_fix
 
-Override auto-fix attempt limits for specific steps. Fields not set here inherit from global config.
+Retired. No Mistakes runs no fixer agent, so there are no automatic fix attempts to limit.
 
 | | |
 |---|---|
-| Type | `object` |
+| Type | `object` (parsed and ignored) |
+| Status | Retired tombstone; no effect |
 
-| Field | Type | Default |
-| --- | --- | --- |
-| `auto_fix.rebase` | `int` | Inherits from global (default `3`) |
-| `auto_fix.review` | `int` | Inherits from global (default `0`) |
-| `auto_fix.test` | `int` | Inherits from global (default `3`) |
-| `auto_fix.document` | `int` | Inherits from global (default `3`) |
-| `auto_fix.lint` | `int` | Inherits from global (default `3`) |
-| `auto_fix.ci` | `int` | Inherits from global (default `3`) |
-
-Set to `0` to disable the follow-up auto-fix loop for a step (findings require manual approval).
-The document step attempts documentation fixes during its initial pass, so unresolved documentation findings pause for approval instead of using an automatic follow-up loop.
-For empty `commands.lint`, the document step's combined housekeeping pass also attempts safe lint fixes, and the lint step consumes its result; unresolved blocking lint findings pause for approval instead of starting another automatic fix loop.
-
-`auto_fix.ci` covers the CI step's CI failure and merge-conflict auto-fix attempts.
-The CI step reports each settled failure as an `auto-fix` finding and the shared auto-fix loop drives its fix rounds, exactly as for review; `ask-user` findings (a supported review bot's red check, a provider-attributed check no rerun will replace) never consume an attempt.
-
-Legacy alias: `auto_fix.babysit`.
+The key still parses, including every former subkey (`rebase`, `review`, `test`, `document`, `lint`, `ci`, and the legacy `babysit` alias), so an existing `.no-mistakes.yaml` keeps loading. A file that sets any of them logs `auto_fix is retired: no-mistakes runs no fixer agent and this setting has no effect` when it is loaded. Remove the block. [Who fixes findings](/no-mistakes/concepts/gate-model/#who-fixes-findings) describes what replaced the fix loop.
 
 ### ci.rerun_transient
 
@@ -687,7 +688,7 @@ Every rerun this budget authorizes is another provider-side workflow run billed 
 A pushed branch cannot raise its own rerun budget.
 The default is `0` because a cancelled conclusion does not identify its cause: the same value covers the provider aborting its own infrastructure, a maintainer stopping a runaway or unsafe job, and repository concurrency with `cancel-in-progress`.
 Rerunning on that ambiguity can restart work someone deliberately stopped, so raise this only for a repository whose cancellations are known to be provider-side.
-At `0`, no-mistakes makes no extra provider call to classify a GitHub setup failure, so that failure keeps the earlier CI failure and auto-fix behavior.
+At `0`, no-mistakes makes no extra provider call to classify a GitHub setup failure, so that failure is reported as an ordinary failing check.
 
 With no trusted copy of this file, the operator's own [`ci.rerun_transient`](/no-mistakes/reference/global-config/#cirerun_transient) applies, then the built-in default.
 A value set here always wins over the global one, so the maintainer of the repository has the last word on how many workflow runs their project is billed for.
@@ -695,20 +696,20 @@ A value set here always wins over the global one, so the maintainer of the repos
 With a positive budget, a rerun is requested when the provider attributes the outcome to itself rather than to the job, which is true in two cases:
 
 - The provider reported the outcome as `cancelled`, the one terminal conclusion it attributes to itself rather than to the job.
-- On GitHub, the job failed before any repository step ran because its setup/action-resolution phase failed, for example during a "Failed to resolve action download info" / HTTP 503 outage while downloading the actions the job uses. This is read structurally from the job's own setup-step conclusion, never from log text, so it cannot mask a real failure: a genuine test or lint failure cleared setup and failed a later step. When the detected setup failure persists past the budget, it reaches the same approval gate as an unresolved cancellation rather than the fix agent. An unreadable or unmatched job fails closed and remains an ordinary failure.
+- On GitHub, the job failed before any repository step ran because its setup/action-resolution phase failed, for example during a "Failed to resolve action download info" / HTTP 503 outage while downloading the actions the job uses. This is read structurally from the job's own setup-step conclusion, never from log text, so it cannot mask a real failure: a genuine test or lint failure cleared setup and failed a later step. When the detected setup failure persists past the budget, it reaches the same approval gate as an unresolved cancellation. An unreadable or unmatched job fails closed and remains an ordinary failure.
 
 The remaining outcomes are the job's own verdict on the commit and are never re-run:
 
 - `failure`, `error`, `action_required`, and `startup_failure` (after any repository step ran) are the job's verdict, so they escalate on the first failure with no added latency.
   One GitHub outcome is not a verdict at all: a workflow run that concluded `action_required` without running a single job is the forge holding a first-time contributor's workflows until a maintainer approves them.
-  Nothing ran, so there is nothing to escalate and no rerun that could clear it; that run is reported as pending, and the monitor names the hold and keeps waiting for the maintainer instead of spending auto-fix rounds on work that never executed. A held run never defers another check's genuine failure: that failure escalates as it would without the hold, and the hold itself still produces no finding.
+  Nothing ran, so there is nothing to escalate and no rerun that could clear it; that run is reported as pending, and the monitor names the hold and keeps waiting for the maintainer. A held run never defers another check's genuine failure: that failure escalates as it would without the hold, and the hold itself still produces no finding.
   The distinction is read from the run's own job list, so a run that concluded `action_required` after executing jobs keeps escalating as before.
   Only a job list the provider actually returned, and returned empty, is evidence of the hold: a read that fails, and a response carrying no job list at all, are unreadable job data and fail closed to the same unchanged behavior.
 - `timed_out` means the job exceeded its own `timeout-minutes`, which is usually the branch's own code hanging. Re-running it burns another full timeout window reproducing the same failure, so it is treated as a genuine failure and is not opt-in.
 - `stale` is already treated as skipped rather than failed, so it never reaches this decision.
 - An outcome no-mistakes recognizes as none of the above never earns a rerun either.
 
-A single genuine job failure, or a merge conflict, suppresses the rerun for that poll: the fix agent is needed regardless, and no rerun can clear a merge conflict.
+A single genuine job failure, or a merge conflict, suppresses the rerun for that poll: the step parks for the coding agent regardless, and no rerun can clear a merge conflict.
 
 The budget is per check per run and is spent when the rerun is requested, so a provider that refuses the request cannot be retried in a loop.
 Check names are not unique on a pull request, so same-named checks share one budget.
@@ -721,8 +722,7 @@ Once the provider publishes a conclusive replacement, no-mistakes durably stops 
 A provider-attributed check that no rerun is going to replace pauses the step for user approval when it is the only remaining issue, so the pull request never looks green.
 That includes a check that came back cancelled after its rerun and a detected GitHub setup failure that persisted after its budget.
 At the default budget of `0`, once the budget is spent, or on a provider with no rerun API, cancellation itself reaches this gate because the provider has published its conclusion and will not publish another one on its own.
-The check is reported as an `ask-user` finding, so it does not enter the `auto_fix.ci` loop and never consumes an auto-fix attempt: it is not a verdict on the code, so there is nothing for the fix agent to repair and no reason to let it edit code the provider never tested.
-Answering that gate with `fix` is still honored: the fix round you asked for repairs the findings you selected, and a selected transient finding names its check to the agent alongside any other issue.
+The check is reported as an `ask-user` warning: it is not a verdict on the code, so it parks for a decision rather than asking the coding agent to change code the provider never tested.
 
 Reruns are skipped when:
 
@@ -732,101 +732,29 @@ Reruns are skipped when:
 
 ### ci.revalidate_repairs
 
-Whether every CI repair must re-pass the pipeline before it is published, or only the ones whose continuity with the reviewed head cannot be proven.
+Retired with the CI repair it configured. The CI step monitors the pull request and parks on a failure or merge conflict; it never repairs, rebases, or republishes, so there is no repair to revalidate.
 
 | | |
 |---|---|
-| Type | `bool` |
-| Default | `false` |
-| Trust | Read only from the trusted default branch |
+| Type | `bool` (parsed and ignored) |
+| Status | Retired tombstone; no effect |
 
-```yaml
-ci:
-  revalidate_repairs: true
-```
-
-One rule decides how every CI repair is delivered, on every CI-fix path - automatic and manual, CI failure and merge conflict alike:
-
-> A repair is published without revalidating only when its continuity with the reviewed, published head can be **proven**. When that continuity cannot be proven, the repair revalidates from Review.
-
-Continuity is proven when the repaired head is the run's durably review-approved commit or a descendant of it. That is the same fact the Push step's publication guard enforces, so the decision to publish and the guard that permits the push can never disagree.
-
-`revalidate_repairs` sets the intent, identically on every path:
-
-- **`false` (default)** asks to publish when it is safe to. A repair that builds on the reviewed head - the ordinary case, where the fix agent adds a commit - is committed and published immediately through the same guarded path the [Push step](/no-mistakes/reference/pipeline-steps/#push) uses (review-approved-head continuity, that step's own remote-safety decision, remote verification, and the durable push binding all still apply), and the CI monitor keeps watching the same run for the new head. One repair costs one agent round.
-- **`true`** asks for revalidation outright: every repair is kept local, the run's review approval is revoked, and validation restarts at Review so the repaired head re-passes Review, Test, Document, and Lint before Push republishes it.
-
-CI repair publication uses the same settlement order as Push. The [CI step reference](/no-mistakes/reference/pipeline-steps/#ci) owns the publication and retry behavior.
-
-**Merge-conflict repairs always revalidate, under either setting.** They are not carved out - they simply always land in the cannot-be-proven half. A conflict repair rebases, so the repaired head is never a descendant of the reviewed head; resolving a conflict changes the commit's patch-id; and no content-based guard can separate "rebased and resolved" from "dropped the work". Revalidating is what keeps that safe: the rewritten head is not published until Review has approved it, so the reviewed commits stay on the remote in the meantime.
-
-Provenance is deliberately not accepted as a substitute for that proof. In the reproduction this rule exists for, the repair that deleted a reviewed commit was authored by no-mistakes' own CI repair agent: it reset to the rebase base, left a clean tree, and the pipeline reported success while the remote lost the work. Who wrote a repair says nothing about what it did to the reviewed commits.
-
-The tradeoff `true` buys is cost against an unreviewed repair:
-
-| | `false` (default) | `true` |
-|---|---|---|
-| Ordinary repair that builds on the reviewed head | published immediately, one agent round | revalidated: one agent round plus a full Review, Test, Document, Lint, Push, PR pass |
-| Merge-conflict repair | revalidated | revalidated |
-| Ordinary repair is reviewed before it reaches the PR | no | yes |
-| Steps that re-run when a repair revalidates | Review onward; Intent and Rebase do not | same |
-| Run identity | unchanged; a restart is a same-run rewind | same |
-
-Turn it on where even an ordinary unreviewed CI repair is unacceptable.
-Registered review-bot checks now park as `ask-user` findings instead of entering an automatic repair, but that classification does not make every red check's proposed fix trustworthy: an unregistered external check or a repair the user explicitly requests can still ask the fix agent to change product behavior.
-Before review-bot checks were classified structurally, [firstmate#3250](https://github.com/kunchenguid/firstmate/pull/3250) demonstrated the risk: a CI repair responding to bot feedback made a `--changed` test run serial by default, contradicting the change's stated intent; the restarted Review caught it and reversed it. Without revalidation that repair would have shipped.
-That is the safety this option buys, and the reason it is offered rather than removed.
-
-This value is read only from the trusted default-branch copy of this file, like `ci.rerun_transient` and `disable_project_settings`.
-A pushed branch cannot turn a maintainer's revalidation requirement off for its own repairs, and cannot turn it on either.
-
-A value set here always wins over the operator's own [`ci.revalidate_repairs`](/no-mistakes/reference/global-config/#cirevalidate_repairs), in both directions: `true` here enables revalidation even when the global value is `false`, and an explicit `false` here opts out even when the global value is `true`.
-With no trusted copy of this file, the operator's global value applies, then the built-in default of `false`.
+The key still parses so an existing `.no-mistakes.yaml` keeps loading. A file that sets it logs `ci.revalidate_repairs is retired: the CI step repairs nothing and this setting has no effect` when it is loaded. Remove it.
 
 ### rebase.strategy
 
-How the [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) integrates a base branch that moved under the gated branch.
+Retired. The [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) is a base check that never rebases or merges anything into the change, so there is no integration shape to choose.
 
 | | |
 |---|---|
-| Type | `string` (`rebase` or `merge`) |
-| Default | `rebase` |
-| Trust | Read only from the trusted default branch |
+| Type | `string` (parsed and ignored) |
+| Status | Retired tombstone; no effect |
 
-```yaml
-rebase:
-  strategy: merge
-```
-
-**Opting in.** Commit that block to your **default branch** (the same copy the daemon reads `commands` and `agent` from). It takes effect on the next run of every branch in the repository; a branch cannot opt itself in or out. The default stays `rebase` for every repository that does not ask, so upgrading no-mistakes never changes the shape of history under you.
-
-- **`rebase` (default)** replays the branch's commits on top of the new base. This is the historical behavior and is unchanged.
-- **`merge`** integrates the base with a `git merge --no-ff` commit whose **first parent** is the head the pipeline reviewed.
-
-The two differ in what survives the integration, which matters in three places:
-
-| | `rebase` (default) | `merge` |
-|---|---|---|
-| The reviewed head after integration | rewritten; no longer exists on the branch | still on the branch, as the first parent |
-| Publication | force-push; an open PR's head is rewritten | fast-forward; the PR's head is appended to |
-| Evidence of what a conflict resolution did | none; the result is just commits | the merge commit's two parents and their merge base |
-| Cost | none | one merge commit per integration |
-
-Integration publishes as a fast-forward under `merge`. A CI merge-conflict repair is the exception: it rebases onto the base branch whichever strategy is set, so that repair still force-pushes and still revalidates in full.
-
-**Continuity.** The CI step publishes a repair without a full revalidation cycle only when it can prove the repaired head continues the reviewed head (see [`ci.revalidate_repairs`](#cirevalidate_repairs)). Under `merge` that proof is plain ancestry, because the reviewed head is a parent. Under `rebase` there is nothing to prove it with.
-
-**Attestation.** A review attestation that binds to an exact commit SHA survives a merge, because the attested commit stays in the branch's history. A rebase rewrites every branch SHA, so the attested commit no longer exists on the branch.
-
-**Audit.** Whether a conflict resolution deleted content one side introduced is decidable from a merge commit alone - its two parents and their merge base are all the inputs - by anything, afterwards, from outside no-mistakes. A rebase leaves no such record, so the same question is unanswerable once the run ends. To match, the conflict resolver's prompt under `merge` requires an **additive** resolution: keep both sides' introduced content, and never delete what one side introduced merely to make the merge apply. Only genuinely mutually exclusive changes may supersede one another, and the agent must say which and why.
-
-**The cost is a merge commit per integration.** On a squash-merged default branch (one commit per PR) those commits collapse at landing and never reach it. On a merge-committed one they do, so the history is a graph rather than a line.
-
-This value is read only from the trusted default-branch copy of this file, regardless of [`allow_repo_commands`](#allow_repo_commands). It decides whether integrating a moved base leaves auditable evidence behind, so a pushed branch must not be able to change it in either direction. A value set here wins over the operator's own [`rebase.strategy`](/no-mistakes/reference/global-config/#rebasestrategy).
+The key still parses, with any value, so an existing `.no-mistakes.yaml` keeps loading. A file that sets it logs `rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect` when it is loaded. Remove the block.
 
 ### commit.fix_message
 
-Override the auto-fix commit subject template for this repository.
+Override the commit subject template for the Document step's commits in this repository.
 
 | | |
 | --- | --- |
@@ -835,7 +763,7 @@ Override the auto-fix commit subject template for this repository.
 
 The value follows the [global `commit.fix_message` template syntax and validation rules](/no-mistakes/reference/global-config/#commitfix_message).
 That includes the 1,024-byte template limit, 16-placeholder limit, 4,096-byte summary and rendered-subject limits, and rejection of bidi and invisible Unicode format characters.
-The setting applies to the Review, Test, Document, Lint, and CI repair paths, plus operator-authorized repository gate repairs. It does not apply to commits created by the Rebase or Push steps.
+Only the Document step's commits use it; no other step's agent may commit. It does not apply to the Push step's commit of leftover changes.
 
 This non-executing field is read from the pushed branch, so a branch can adopt its own commit-subject convention without enabling `allow_repo_commands`.
 To apply a machine-local convention without adding it to the repository, see global [`repository_overrides`](/no-mistakes/reference/global-config/#repository_overrides).
@@ -872,72 +800,36 @@ Valid `disabled_readers` values are `claude`, `codex`, `opencode`, `rovodev`, `p
 
 ### test.prepare
 
-**Type:** boolean. **Default:** `false`. Repository-only, trusted-default-branch-only, even with `allow_repo_commands: true`.
-
-```yaml
-commands:
-  prepare: "npm ci --prefer-offline"
-test:
-  prepare: true
-# commands.test remains unset: Test is agent-driven.
-```
-
-Opts agent-only Test into running `commands.prepare` before its first agent turn (including a repair turn). Uses the same successful-worktree receipt, cleanup/restoration, failure reporting, and recovery behavior as configured Test/Lint/Format; later configured commands do not install again. A new worktree prepares separately. Existing dependencies or an agent's claim that installation succeeded do not count as managed preparation. An empty `commands.prepare` remains a no-op, and configured `commands.test` retains its existing preparation behavior.
-
-This is **eager**, not on-demand: opted-in repositories pay setup cost even when the evidence agent subsequently reports `no-surface`. Leave it off to retain lazy command-only preparation. Preparation does not replace fresh Test evidence or change verdict/approval policy. Failures stop Test before the agent launches and never record successful preparation.
-
-The trigger always comes from the trusted default branch; pushed-branch text cannot enable it. The executable `commands.prepare` value separately follows the existing `allow_repo_commands` policy.
+Retired. The Test step runs configured commands only, and every configured command runs [`commands.prepare`](#commandsprepare) first, so this key has no effect; a config that still sets it loads with a warning.
 
 ### test.instructions
 
-Repository-specific runbook for standing the product up during live validation.
+Repository-specific guidance for judging screenshots.
 
 | | |
 | --- | --- |
 | Type | `string` (multiline) |
 | Default | Empty |
 
-The Test step injects these instructions into its evidence prompt so the agent can start and drive the real product the way an end user would.
-Like `document.instructions`, this field steers its own gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot rewrite the runbook that validates that branch.
+The [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step injects these instructions into its prompt as the repository's judging guidance, for example which regions of a screen vary between runs and should be ignored.
+Like `document.instructions`, this field steers its own gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot rewrite the guidance of the judge that validates that branch.
 
 ### test.allow_approve_over_failure
 
-Recorded reason that opts this repository into letting the `PR must be raised via no-mistakes` check accept a Test step that was approved over a failing configured [`commands.test`](#commandstest).
+Recorded reason that opts this repository into letting the `PR must be raised via no-mistakes` check accept a Test step that was approved over a failing configured test command ([`commands.test`](#commandstest), [`commands.test_related`](#commandstest_related), or [`commands.test_browser`](#commandstest_browser)).
 
 | | |
 | --- | --- |
 | Type | `string` |
 | Default | Empty (off) |
 
-Off by default. When a Test step is approved while `commands.test` exited non-zero, no-mistakes records that as an override on the step and copies it onto the PR attestation as `steps[].override_reason`. The required check then refuses that attestation unless this field is a non-empty reason, which is copied into the attestation as `allow_test_command_override`.
+Off by default. When a Test step is approved while a configured test command exited non-zero, no-mistakes records that as an override on the step and copies it onto the PR attestation as `steps[].override_reason`. The required check then refuses that attestation unless this field is a non-empty reason, which is copied into the attestation as `allow_test_command_override`.
 
 Like `no_ci`, this field weakens a merge gate, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot waive the configured-test check that certifies it. The string is the recorded reason; whitespace-only is treated as unset.
 
 ### test.non_product_paths
 
-Which changed paths do **not** count as product or UI files, and therefore whether the Test step's live-evidence agent has anything to drive.
-
-| | |
-| --- | --- |
-| Type | `string[]` (glob patterns) |
-| Default | Documentation and markdown, test files and test fixtures, CI workflow definitions, scripts and tooling directories, lockfiles, and `.no-mistakes.yaml` |
-
-This is the Test step's diff-class gate. The configured [`commands.test`](#commandstest) is unaffected and still runs on every run; what this bounds is the separate live-evidence turn, which stands the product up and drives end-user scenarios. See [Test](/no-mistakes/reference/pipeline-steps/#test) for the behavior this selects, including the reuse of an earlier `go` verdict on the same branch.
-
-Patterns follow the [`ignore_patterns`](#ignore_patterns) match rules, plus a leading `**/` that matches at any depth:
-
-```yaml
-test:
-  non_product_paths:
-    - "*.md"              # basename: markdown anywhere
-    - "docs/**"            # subtree at the repository root
-    - "**/testdata/**"     # that directory wherever it appears
-    - "gen/api.pb.go"      # one exact path
-```
-
-Setting the key **replaces** the whole default list rather than adding to it, so a narrowed list must restate the defaults it still wants. An explicitly empty list (`non_product_paths: []`) is the deliberate opt-out: every changed path is product code, so the evidence agent runs on every run. A pattern Git-style globbing would reject fails the config rather than silently matching nothing.
-
-Like `test.instructions`, this field decides how its own gate treats the pushed branch, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`. A contributor's pushed branch cannot declare its own product code non-product and skip the live validation of it.
+Retired with the Test step's evidence agent, whose run it decided; a config that still sets it loads with a warning and the key has no effect.
 
 ### test.mode
 
@@ -948,7 +840,7 @@ Whether the Test step runs the full configured suite locally.
 | Type | `string`: `full` or `weak` |
 | Default | `full` |
 
-`full` is the behavior described under [`commands.test`](#commandstest). `weak` is for a repository whose pull-request CI already runs the full suite: the Test step does **not** run `commands.test` locally, runs [`commands.test_related`](#commandstest_related) instead when one is set, and still runs the live-evidence agent exactly as in full mode. The suite is delegated to CI, where a red test check goes through the CI step's existing fix path. The Testing summary on the step and in the PR body opens with a line naming the suite that was not run locally, and `tested` lists only what actually ran, so nothing reads a green Test step as a local suite pass.
+`full` is the behavior described under [`commands.test`](#commandstest). `weak` is for a repository whose pull-request CI already runs the full suite: the Test step does **not** run `commands.test` locally, runs [`commands.test_related`](#commandstest_related) instead when one is set, and runs [`commands.test_browser`](#commandstest_browser) exactly as in full mode. The suite is delegated to CI, where a red test check parks the CI step for the coding agent like any other failing check. The Testing summary on the step and in the PR body opens with a line naming the suite that was not run locally, and `tested` lists only what actually ran, so nothing reads a green Test step as a local suite pass.
 
 Any other value fails the config. `weak` combined with [`no_ci`](#no_ci) is refused, since nothing would run the suite. This field decides whether the suite gates the pushed branch at all, so it is honored **only from the trusted default-branch copy** of `.no-mistakes.yaml`, regardless of `allow_repo_commands`.
 

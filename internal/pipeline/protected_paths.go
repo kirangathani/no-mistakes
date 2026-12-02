@@ -3,6 +3,7 @@ package pipeline
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -21,13 +22,6 @@ const ReviewQuestionsUnreadableFindingID = "review-questions-unreadable"
 // HasProtectedPathRefusal identifies gates that require an explicit response.
 func HasProtectedPathRefusal(findingsJSON string) bool {
 	return hasFindingID(findingsJSON, protectedPathFindingID)
-}
-
-// HasUnvalidatedWorkRefusal identifies a Test budget-cut gate whose worktree
-// holds work no Test turn validated. Approve is refused there because the
-// steps after Test would commit and publish that work; fix validates it.
-func HasUnvalidatedWorkRefusal(findingsJSON string) bool {
-	return hasFindingID(findingsJSON, types.FindingIDTestAgentUnvalidatedWork)
 }
 
 func hasFindingID(findingsJSON, id string) bool {
@@ -92,11 +86,39 @@ func HasUnreadableReviewQuestionHistory(findingsJSON string) bool {
 func approvalRefusal(step types.StepName, findingsJSON string) string {
 	switch {
 	case HasProtectedPathRefusal(findingsJSON):
-		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use fix to retry %s; approval would skip unfinished work", step)
-	case HasUnvalidatedWorkRefusal(findingsJSON):
-		return fmt.Sprintf("cannot approve %s: the run worktree holds work no Test turn validated and approval would publish it; inspect it as the findings describe, then use fix to validate it, or abort", step)
+		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use retry to re-run %s; approval would skip unfinished work", step)
+	case HasCommandTimeout(findingsJSON):
+		return fmt.Sprintf("cannot approve %s: a command timed out, so its result is incomplete - neither a pass nor a fail; use retry to run it again, or abort", step)
 	}
 	return ""
+}
+
+// RetryAllowed reports whether a gate accepts types.ActionRetry. Retry exists
+// only where "try again" is the answer rather than a code change: a
+// protected-path refusal and a timed-out command.
+// Everywhere else the coding agent fixes, commits, and re-attaches.
+func RetryAllowed(findingsJSON string) bool {
+	return HasProtectedPathRefusal(findingsJSON) || HasCommandTimeout(findingsJSON)
+}
+
+// CommandTimeoutFindingID marks a configured command that ran past
+// command_timeout. Its result is incomplete: approval is refused (it would be
+// a pass) and retry runs it again.
+const CommandTimeoutFindingID = "command-timeout"
+
+// HasCommandTimeout identifies a gate parked on a timed-out command.
+func HasCommandTimeout(findingsJSON string) bool {
+	return hasFindingID(findingsJSON, CommandTimeoutFindingID)
+}
+
+// CommandTimeoutError is a configured command cut off by command_timeout.
+type CommandTimeoutError struct {
+	Command string
+	Timeout time.Duration
+}
+
+func (e *CommandTimeoutError) Error() string {
+	return fmt.Sprintf("command timed out after %s: %s", e.Timeout, e.Command)
 }
 
 type ProtectedPathError struct {

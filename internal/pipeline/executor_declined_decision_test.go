@@ -33,7 +33,7 @@ func runGateAndRespond(t *testing.T, action types.ApprovalAction, findings strin
 	go func() { done <- exec.Execute(context.Background(), run, repo, workDir) }()
 
 	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	exec.Respond(types.StepReview, action, nil)
+	exec.Respond(types.StepReview, action)
 
 	select {
 	case <-done:
@@ -151,7 +151,7 @@ func TestExecutor_RecoveredGateResolutionsWithoutASelectionRecordTheDecline(t *t
 
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				if err := exec.Respond(types.StepTest, tc.action, nil); err == nil {
+				if err := exec.Respond(types.StepTest, tc.action); err == nil {
 					break
 				}
 				if time.Now().After(deadline) {
@@ -191,57 +191,5 @@ func TestExecutor_GateResolutionWithNoFindingsRecordsNoDecision(t *testing.T) {
 	}
 	if rounds[0].SelectionSource != nil {
 		t.Fatalf("selection_source = %q, want no recorded decision", *rounds[0].SelectionSource)
-	}
-}
-
-// Choosing to fix is still recorded as a selection, not as a decline.
-func TestExecutor_FixResolutionStillRecordsAUserSelection(t *testing.T) {
-	database, p, run, repo := setupTest(t)
-	workDir := t.TempDir()
-
-	calls := 0
-	step := &adaptiveCallStep{
-		name: types.StepReview,
-		fn: func(sctx *StepContext) (*StepOutcome, error) {
-			calls++
-			if calls == 1 {
-				return &StepOutcome{NeedsApproval: true, Findings: declinedTestFindings}, nil
-			}
-			// The rereview positively covers the selected finding's file and no
-			// longer reports the defect. That coverage record, not the silence of
-			// an empty round, is what clears it from the carry set.
-			return &StepOutcome{ReviewedPaths: []string{"x.js"}, ReviewablePaths: []string{"x.js"}}, nil
-		},
-	}
-	exec := NewExecutor(database, p, nil, nil, []Step{step, newPassStep(types.StepTest)}, nil)
-
-	done := make(chan error, 1)
-	go func() { done <- exec.Execute(context.Background(), run, repo, workDir) }()
-	waitForStepStatus(t, database, run.ID, types.StepReview, types.StepStatusAwaitingApproval)
-	exec.Respond(types.StepReview, types.ActionFix, []string{"journal-version-deduplication"})
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("execute: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("executor timed out")
-	}
-
-	steps, _ := database.GetStepsByRun(run.ID)
-	rounds, err := database.GetRoundsByStep(steps[0].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rounds) == 0 {
-		t.Fatal("no rounds")
-	}
-	r := rounds[0]
-	if r.SelectionSource == nil || *r.SelectionSource != db.RoundSelectionSourceUser {
-		t.Fatalf("selection_source = %v, want %q", r.SelectionSource, db.RoundSelectionSourceUser)
-	}
-	if r.SelectedFindingIDs == nil || *r.SelectedFindingIDs == db.DeclinedSelectionJSON {
-		t.Fatalf("selected_finding_ids = %v, want the selected id", r.SelectedFindingIDs)
 	}
 }

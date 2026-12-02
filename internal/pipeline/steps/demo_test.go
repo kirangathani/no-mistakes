@@ -3,7 +3,6 @@ package steps
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -134,10 +133,6 @@ func TestDemoStepExecuteReturnsContextCancellation(t *testing.T) {
 	if logs[0] != "first" {
 		t.Fatalf("got first log %q, want %q", logs[0], "first")
 	}
-	if !step.fixed {
-		// sanity check that we did not accidentally enter the fix path
-		step.fixed = false
-	}
 }
 
 func TestDemoStepReviewRequiresApproval(t *testing.T) {
@@ -170,9 +165,6 @@ func TestDemoStepReviewRequiresApproval(t *testing.T) {
 	if !outcome.NeedsApproval {
 		t.Fatal("expected NeedsApproval=true so the demo pauses on the approval screen")
 	}
-	if outcome.AutoFixable {
-		t.Fatal("expected AutoFixable=false so auto-fix does not bypass the approval screen")
-	}
 	parsed, err := types.ParseFindingsJSON(outcome.Findings)
 	if err != nil {
 		t.Fatalf("parse findings: %v", err)
@@ -181,28 +173,6 @@ func TestDemoStepReviewRequiresApproval(t *testing.T) {
 		if f.Action != types.ActionAskUser {
 			t.Errorf("finding %q: Action=%q, want %q", f.ID, f.Action, types.ActionAskUser)
 		}
-	}
-
-	// Fix execution should return clean.
-	logs = nil
-	sctx.Fixing = true
-	sctx.PreviousFindings = outcome.Findings
-	outcome, err = review.Execute(sctx)
-	if err != nil {
-		t.Fatalf("fix Execute() error: %v", err)
-	}
-	if outcome.Findings != "" {
-		t.Fatal("expected no findings after fix")
-	}
-	found := false
-	for _, l := range logs {
-		if strings.Contains(l, "Fixing") || strings.Contains(l, "fix") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Error("expected fix log output")
 	}
 }
 

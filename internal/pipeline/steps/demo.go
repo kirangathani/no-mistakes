@@ -129,15 +129,6 @@ type demoStep struct {
 func (s *demoStep) Name() types.StepName { return s.name }
 
 func (s *demoStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
-	// Fix round: emit fix log and return clean.
-	if sctx.Fixing && s.fixLog != "" && !s.fixed {
-		s.fixed = true
-		if err := streamDemoLog(sctx, s.fixLog, s.fixDelay); err != nil {
-			return nil, err
-		}
-		return &pipeline.StepOutcome{}, nil
-	}
-
 	if err := streamDemoLog(sctx, s.log, s.delay); err != nil {
 		return nil, err
 	}
@@ -154,11 +145,7 @@ func (s *demoStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 			return nil, err
 		}
 		outcome.Findings = string(raw)
-		if s.needsApproval {
-			outcome.NeedsApproval = true
-		} else {
-			outcome.AutoFixable = true
-		}
+		outcome.NeedsApproval = s.needsApproval
 	}
 
 	return outcome, nil

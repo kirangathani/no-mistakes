@@ -7,8 +7,8 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// A gate response that selects, excludes, or merges findings rewrites the
-// recorded findings row. The Test step's evidence - its artifacts, its
+// Carrying findings forward (retaining or merging) rewrites the recorded
+// findings row. The Test step's evidence - its artifacts, its
 // scenario table, and its verdict - is not a finding and must survive that
 // rewrite intact, or answering a gate would quietly erase the record of what
 // the step actually drove.
@@ -38,10 +38,7 @@ func TestFindingsSelectionKeepsTestEvidence(t *testing.T) {
 	}
 
 	for name, got := range map[string]string{
-		"select by id":     filterFindingsJSON(original, []string{"t-1"}),
-		"select none":      filterFindingsJSON(original, nil),
 		"retain matching":  retainMatchingFindingsJSON(original, keepOne),
-		"remove matching":  removeMatchingFindingsJSON(original, keepOne),
 		"merge additional": mergeFindingsJSON(original, keepOne),
 	} {
 		parsed, err := types.ParseFindingsJSON(got)

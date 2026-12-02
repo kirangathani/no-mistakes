@@ -114,9 +114,6 @@ func TestReviewStep_DropsDeferredPipelineOwnedPRFinding(t *testing.T) {
 	if strings.Contains(outcome.Findings, "PR list returned zero") {
 		t.Fatalf("deferred finding text must not survive into outcome: %s", outcome.Findings)
 	}
-	if outcome.AutoFixable {
-		t.Error("no remaining findings should mean AutoFixable=false")
-	}
 	var filtered Findings
 	if err := json.Unmarshal([]byte(outcome.Findings), &filtered); err != nil {
 		t.Fatal(err)

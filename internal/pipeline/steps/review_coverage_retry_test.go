@@ -149,18 +149,17 @@ func TestReviewStep_PartialCoverageCompletesInOneFocusedPass(t *testing.T) {
 // TestReviewStep_MultiRoundCoverageOmissionsConvergeWithoutAWaiver replays the
 // production symptom across rounds: every full review turn returns zero
 // findings with a DIFFERENT partial reviewed_paths record (round 1 omits
-// feature2.txt, the post-fix rereview omits feature.txt). Before the repair
-// each round parked and the only non-waiver path was a nothing-to-fix fix
-// round plus a re-roll; after it, each round completes its own gap in one
-// focused pass and both certify the head.
+// feature2.txt, the next round omits feature.txt). Before the repair each round
+// parked and the only non-waiver path was a re-roll; after it, each round
+// completes its own gap in one focused pass and both certify the head.
 func TestReviewStep_MultiRoundCoverageOmissionsConvergeWithoutAWaiver(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := twoFileRepo(t)
 	ag := newCoverageScriptedAgent(t, []coverageScript{
 		{onCompletion: false, output: coverageFindingJSON([]string{"feature.txt"})},
 		{onCompletion: true, output: coverageFindingJSON([]string{"feature2.txt"})},
-		// The fix-round rereview is a fresh session-free reviewer; its lossy
-		// coverage record omits a DIFFERENT file.
+		// The next round is a fresh session-free reviewer; its lossy coverage
+		// record omits a DIFFERENT file.
 		{onCompletion: false, output: coverageFindingJSON([]string{"feature2.txt"})},
 		{onCompletion: true, output: coverageFindingJSON([]string{"feature.txt"})},
 	})
@@ -176,13 +175,11 @@ func TestReviewStep_MultiRoundCoverageOmissionsConvergeWithoutAWaiver(t *testing
 		t.Fatal("round 1 parked on a coverage gap the focused pass had closed")
 	}
 
-	// Round 2: the rereview turn after a fix selection, run without re-running
-	// the fixer (the answer-finalize path exercises the same review turn).
-	sctx.Fixing = true
-	sctx.SkipFixExecution = true
+	// Round 2: the step re-entered on the same head (a retry re-runs the same
+	// review turn).
 	second, err := (&ReviewStep{}).Execute(sctx)
 	if err != nil {
-		t.Fatalf("rereview Execute() error = %v", err)
+		t.Fatalf("second round Execute() error = %v", err)
 	}
 	if second.NeedsApproval {
 		t.Fatal("round 2 parked on a coverage gap the focused pass had closed")

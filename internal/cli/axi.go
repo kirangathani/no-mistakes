@@ -253,7 +253,7 @@ func runAxiHome(cmd *cobra.Command) error {
 	if hasBranchSync {
 		help = append(help, branchSyncAgentGuidance)
 	}
-	help = append(help, preserveGateFixCommitsGuidance)
+	help = append(help, preservePipelineCommitsGuidance)
 	help = append(help, "The calling agent drives AXI gates but does not replace the configured pipeline agent; run `no-mistakes doctor` if no native agent or ACP runner is available")
 	help = append(help, "How to drive the pipeline: `no-mistakes axi run --help`, or the `/no-mistakes` skill (loaded when you invoke `/no-mistakes`)")
 	fields = append(fields, toon.Field{Key: "help", Value: help})

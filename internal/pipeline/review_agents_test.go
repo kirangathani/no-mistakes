@@ -7,39 +7,39 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 )
 
-func TestReviewRoleRoutingPersistsAndRecoversOnlyFixerSession(t *testing.T) {
+// A configured reviewer role serves every review turn session-free, including
+// one asked through the reviewer session role, so nothing is persisted for a
+// later process to resume and the primary agent is never called for a review.
+func TestReviewRoleRoutingRunsReviewTurnsSessionFree(t *testing.T) {
 	database, run := sessionTestDB(t)
-	primary, reviewer, fixer := newFakeSessionAgent(), newFakeSessionAgent(), newFakeSessionAgent()
-	primary.name, reviewer.name, fixer.name = "primary", "reviewer", "fixer"
-	routed := agent.WithReviewAgents(primary, reviewer, fixer)
+	primary, reviewer := newFakeSessionAgent(), newFakeSessionAgent()
+	primary.name, reviewer.name = "primary", "reviewer"
+	routed := agent.WithReviewRoles(primary, agent.ReviewRoles{Reviewer: agent.RoundedRole{Agent: reviewer}})
 	sessions := NewRunSessions(database, run.ID, routed, true)
 	for i := 0; i < 2; i++ {
-		// Mirrors fresh review turns and resumable fixes through the step timeout wrapper.
+		// Mirrors review turns through the step timeout wrapper, across a restart.
 		sctx := &StepContext{Agent: routed, Sessions: sessions}
 		if _, err := sctx.RunAgentContext(context.Background(), agent.RunOpts{Purpose: "review"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := sctx.RunAgentSessionContext(context.Background(), SessionRoleFixer, agent.RunOpts{Purpose: "review-fix"}); err != nil {
+		if _, err := sctx.RunAgentSessionContext(context.Background(), SessionRoleReviewer, agent.RunOpts{Purpose: "review"}); err != nil {
 			t.Fatal(err)
 		}
 		sessions = NewRunSessions(database, run.ID, routed, true)
 	}
-	if len(primary.calls) != 0 || len(reviewer.calls) != 2 || len(fixer.calls) != 2 {
-		t.Fatal("wrong role dispatch")
+	if len(primary.calls) != 0 || len(reviewer.calls) != 4 {
+		t.Fatalf("role dispatch: primary %d, reviewer %d; want 0 and 4", len(primary.calls), len(reviewer.calls))
 	}
 	for _, call := range reviewer.calls {
 		if call.session != nil {
-			t.Fatal("review resumed a session")
+			t.Fatalf("a routed review turn resumed a session: %+v", call.session)
 		}
-	}
-	if fixer.calls[0].session == nil || fixer.calls[0].session.ID != "" || fixer.calls[1].session == nil || fixer.calls[1].session.ID != "sess-1" {
-		t.Fatalf("fix calls = %+v", fixer.calls)
 	}
 	stored, err := database.GetRunAgentSessions(run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stored) != 1 || stored[0].Agent != "fixer" || stored[0].Role != string(SessionRoleFixer) {
-		t.Fatalf("persisted sessions = %+v", stored)
+	if len(stored) != 0 {
+		t.Fatalf("persisted sessions = %+v, want none", stored)
 	}
 }

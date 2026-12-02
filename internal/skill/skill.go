@@ -51,7 +51,7 @@ const body = `
 # no-mistakes
 
 ` + "`no-mistakes`" + ` is a local gate that validates your code changes through a pipeline
-(intent, rebase, review, test, document, lint, push, PR, CI) before they reach
+(intent, rebase (the base check), lint, test, review, screenshots, document, push, PR, CI) before they reach
 the configured push target. You drive it through the ` + "`no-mistakes axi`" + ` command family, which prints
 machine-readable [TOON](https://toonformat.dev) to stdout and progress to stderr.
 
@@ -160,13 +160,13 @@ Run the pipeline and decide on its findings as they come up:
    return; on a ` + "`gate:`" + `, respond; loop until an ` + "`outcome:`" + `. Never idle-wait
    for the run to move forward by itself.
    When that status output includes ` + "`awaiting_agent: parked <duration>`" + ` under the run,
-   the run is parked at an approval or fix-review gate and waiting for you to
+   the run is parked at an approval gate and waiting for you to
    send ` + "`axi respond`" + `. The field is observability only: it does not change
    gate resolution, auto-resume the run, or make ` + "`--yes`" + ` the default.
-   While a step is actively ` + "`running`" + ` or ` + "`fixing`" + `, ` + "`axi status`" + ` may include
+   While a step is actively ` + "`running`" + `, ` + "`axi status`" + ` may include
    ` + "`active_steps`" + ` with step-scoped ` + "`active_for`" + `, current-round ` + "`round_active_for`" + `,
-   ` + "`last_activity`" + `, a native ` + "`agent_pid`" + ` when a subprocess agent is running, and the current round such as ` + "`round 1`" + `,
-   ` + "`auto-fix 1/3`" + `, or ` + "`fix 2`" + `. If ` + "`last_activity`" + ` is prefixed with
+   ` + "`last_activity`" + `, a native ` + "`agent_pid`" + ` when a subprocess agent is running, and the current round such as ` + "`round 1`" + `.
+   If ` + "`last_activity`" + ` is prefixed with
    ` + "`quiet`" + `, no step log or native-agent lifecycle activity has arrived for
    longer than ` + "`step_quiet_warning`" + `. Treat that as a liveness clue, not as
    permission to cancel, rerun, or edit the worktree yourself.
@@ -174,39 +174,31 @@ Run the pipeline and decide on its findings as they come up:
    Read its ` + "`findings`" + ` table. Each finding has an ` + "`id`" + `, ` + "`severity`" + `,
    ` + "`file`" + `, ` + "`description`" + `, and an ` + "`action`" + ` that tells you how the
    pipeline classified it:
-   - ` + "`auto-fix`" + ` - mechanical and low-risk; you can authorize the fix on
-     your own judgment by responding with ` + "`--action fix`" + `.
+   - ` + "`auto-fix`" + ` - mechanical and low-risk; fix it yourself on your own
+     judgment.
    - ` + "`no-op`" + ` - informational only; nothing to do.
    - ` + "`ask-user`" + ` - the finding challenges the user's deliberate intent or
      touches product behavior. This is a call only the user can make - see
      [Escalate ` + "`ask-user`" + ` findings](#escalate-ask-user-findings) below.
 
-   **Review auto-fix is disabled by default** (` + "`auto_fix.review: 0`" + `; a repo
-   or global ` + "`auto_fix.review > 0`" + ` override re-enables it), so blocking and
-   ask-user review findings park for your decision rather than being silently
-   self-fixed. (Other steps such as test and lint may auto-fix within the
-   pipeline and re-run before they ever gate.)
+   **No Mistakes has no fixer.** Only the Document step's agent may edit the
+   worktree (documentation, comments, and function and test-file names,
+   checked mechanically); every other agent turn must leave it exactly as it
+   found it, or the step fails. You fix every finding yourself.
 
    Choose one response:
    ` + "```sh" + `
    # accept the step as-is and continue
    no-mistakes axi respond --action approve
 
-   # have the pipeline fix specific findings, then continue
-   no-mistakes axi respond --action fix --findings <id1,id2> --instructions "<optional guidance>"
-
    # skip this step
    no-mistakes axi respond --action skip
    ` + "```" + `
-   While a run is active, never fix findings by editing the code yourself -
-   the pipeline owns both the findings and the fixes. Your job at a gate is to
-   decide and respond; ` + "`--action fix`" + ` has the pipeline apply the fix and
-   re-review the result. For the same reason, while a run is active do **not**
-   ` + "`abort`" + ` or ` + "`rerun`" + ` to go fix a finding yourself - even a real bug in
-   your own code - because that discards the pipeline's in-flight work and
-   forces a full re-validation. ` + "`abort`" + ` and ` + "`rerun`" + ` are for *between*
-   runs (after a ` + "`failed`" + ` or ` + "`cancelled`" + ` outcome), never to circumvent a
-   gate.
+   To address findings instead, fix them in your own worktree, commit on the
+   same feature branch, and run ` + "`no-mistakes axi run --intent \"...\"`" + ` again:
+   that starts a new run that validates the new head and supersedes the parked
+   one. There is no ` + "`--action fix`" + `. ` + "`--action retry`" + ` exists only at a
+   protected-path refusal (below); it re-runs the step and fixes nothing.
 
     Each ` + "`respond`" + ` blocks until the next ` + "`gate:`" + `, ` + "`checks-passed`" + ` decision point, or final outcome, subject to the same default ` + "`--wait 8m`" + ` hold.
 
@@ -214,11 +206,7 @@ Run the pipeline and decide on its findings as they come up:
     - ` + "`--wait`" + ` bounds the hold (default 8m).
     - ` + "`--reason \"the operator's explanation\"`" + ` records an explicitly authorized Test exception with ` + "`--step test --action approve`" + `.
       This does not grant approval authority; escalate ask-user findings as before.
-      Without a reason, Test approval remains effective; an approval past a failing command, ` + "`no-go`" + `, or ` + "`inconclusive`" + ` verdict is reported as an exception with no operator reason supplied.
-    - ` + "`--add-finding '<json>'`" + ` (with ` + "`--action fix`" + `) folds a finding you
-      spotted yourself - one the pipeline did not surface - into the fix round,
-      as a JSON finding object. Use it for a problem you noticed that is not in
-      the gate's own ` + "`findings`" + ` table.
+      Without a reason, Test approval remains effective; an approval past a failing test command or a ` + "`no-go`" + ` verdict is reported as an exception with no operator reason supplied.
     - ` + "`--step <name>`" + ` responds to a specific step instead of the one currently
       awaiting approval. You rarely need this; omit it to answer the active gate.
 3. Repeat step 2 until the output has an ` + "`outcome:`" + ` instead of a ` + "`gate:`" + `. The
@@ -243,7 +231,11 @@ Run the pipeline and decide on its findings as they come up:
      failing code verdict. Explicit per-run skips retain their existing behavior.
    - ` + "`failed`" + ` or ` + "`cancelled`" + ` - they did not; read the output and address it.
      Follow the custody guidance below before fixing whatever the output
-     points at (a failing test, a lint error, a finding you skipped). Commit the
+     points at (a failing test, a lint error, a finding you skipped). No Mistakes
+     never merges or rebases anything into your branch: when the base check or
+     Push reports a merge conflict with the base, merge the base into your branch
+     and resolve it yourself; when it reports pushed-branch commits your head
+     does not contain, run ` + "`no-mistakes axi sync`" + ` first. Commit the
      fix on the same feature branch, then submit it with
      ` + "`no-mistakes axi run --intent \"...\"`" + `. A fresh run or ` + "`rerun`" + ` is a
      *between-runs* action, correct only after a terminal outcome like this -
@@ -262,9 +254,9 @@ selection behavior.
 Before any post-pipeline local commit or fresh run, read the structured ` + "`branch_sync`" + ` object returned by AXI home, status, or a drive result.
 Only when its ` + "`next_action.code`" + ` is ` + "`sync`" + `, run ` + "`no-mistakes axi sync`" + ` first.
 That guarded sync may be a strict fast-forward or a content-equivalent diverged advance that anchors the pre-sync head before moving the branch with reset semantics; genuine divergence stays blocked.
-If it reports ` + "`next_action.code`" + ` is ` + "`continue_active_run`" + `, the pipeline still owns the branch: run the reported command, keep driving the active run, and do not make local follow-up commits.
+If it reports ` + "`next_action.code`" + ` is ` + "`continue_active_run`" + `, the pipeline still owns the branch: run the reported command, keep driving the active run, and do not make local follow-up commits. While that run holds pipeline commits it has not published, the gate refuses any push to the branch.
 When ` + "`next_action.code`" + ` is ` + "`recover_custody`" + `, run its exact ` + "`next_action.command`" + ` rather than reconstructing one. That is ` + "`no-mistakes axi sync --recover`" + ` to take a still-available preserved pipeline head, or ` + "`no-mistakes axi sync --recover --keep-local`" + ` in two keep-local cases: when an accessible gate confirms the verified preserved head is missing and you are explicitly discarding those unpublished commits, or when a bound archive proves divergent later work remains preserved while recovery keeps the branch at the exact reported required head and never selects, merges, or replays the archive. Do not substitute plain ` + "`--recover`" + ` or ` + "`rerun`" + ` for a reported keep-local action. ` + "`no-mistakes rerun`" + ` can resume validating a still-available ordinary preserved head instead, subject to the clean-head check above.
-Ordinary recovery takes that head by fast-forward, or by adopting a diverged preserved head proven to carry every local change - the ordinary result of the pipeline rebasing your commits onto a newer base - after anchoring your pre-recovery head under ` + "`refs/no-mistakes/recover-local/<run>`" + `.
+Ordinary recovery takes that head by fast-forward, or by adopting a diverged preserved head proven to carry every local change - for example a head an older version of the pipeline rebased onto a newer base - after anchoring your pre-recovery head under ` + "`refs/no-mistakes/recover-local/<run>`" + `.
 The ordinary containment proof is deliberately narrow, so a rebase whose fix rounds also rewrote your own lines refuses instead of being adopted: when nothing can tell a deliberate pipeline fix from a dropped change, the decision is yours.
 When ` + "`next_action.code`" + ` is ` + "`recover_remote_rewritten`" + `, the configured push target was force-rewritten outside the pipeline after a terminal run: run exact ` + "`no-mistakes axi sync --recover`" + `. It re-verifies the live target, anchors the superseded pipeline head under ` + "`refs/no-mistakes/recover-rewritten/<run>/<generation>`" + `, and rebinds only the recorded push binding to the verified live head; it never moves your branch, the gate, or the remote. It refuses ` + "`--keep-local`" + `, a live head or target that changes during recovery, a head it cannot anchor, and a merged or closed PR. Afterwards follow the ordinary ` + "`next_action`" + ` it reports.
 When ` + "`next_action.code`" + ` is ` + "`adopt_published`" + `, a custody-returned branch was rebased after its gate lane stopped moving: run ` + "`no-mistakes axi sync --adopt-published`" + `. It verifies the configured push target already has the exact rebased local head, preserves the old lane head, and updates only that stale gate lane. If the target differs or changes during verification, it refuses without replacing the lane.
@@ -272,7 +264,7 @@ A ` + "`branch_sync.state`" + ` of ` + "`user_owned`" + ` means the run went ter
 A dirty worktree, or divergence that cannot be proven contained, makes the recovery refuse with explicit choices; ` + "`--keep-local`" + ` keeps your current head while the preserved commits stay anchored under ` + "`refs/no-mistakes/recover/<run>`" + `. The same flag is the recovery when an accessible gate confirms that the verified preserved head is missing and recovery refs are compatible: it returns custody at the current local head without requiring that object.
 If synchronization is blocked, process that structured state instead of improvising reset, stash, merge, rebase, force, or branch replacement.
 After synchronization, commit the follow-up on top and re-run ` + "`no-mistakes axi run --intent \"...\"`" + ` with the original user intent.
-This preserves every prior gate-fix commit regardless of its configured subject.
+This preserves every prior pipeline commit regardless of its configured subject.
 
 The CI step deliberately keeps watching the PR after checks pass, so
 ` + "`axi run`" + ` returns ` + "`checks-passed`" + ` the moment checks are green (or a trusted
@@ -280,34 +272,28 @@ The CI step deliberately keeps watching the PR after checks pass, so
 blocking on the human merge. Never poll or re-run waiting for the merge yourself.
 Never treat "no CI checks reported" alone as green.
 
-Because that monitor stays live, a PR that falls behind the default branch or
-hits a merge conflict after checks pass - commonly because another PR merged
-first - needs **no command from you**: never hand-rebase. When the CI monitor
-sees an actual conflict it **rebases onto the base, resolves it, revalidates from Review
-because rebasing cannot prove continuity with the reviewed head, and re-pushes
-the branch through Push**; a PR that is merely behind but still clean needs nothing
-either, since the platform merges it. The one exception is when that monitor is
-no longer running - the PR was closed, the run was aborted or superseded, it
-idle-timed-out, or its auto-fix attempts were exhausted - in which case recover
-with ` + "`no-mistakes rerun`" + `, subject to the clean-head check above. An accepted
-rerun cancels the stale monitor and re-runs the full pipeline including a
-deterministic rebase step. Do **not** reach for
-` + "`no-mistakes axi run`" + ` to refresh a still-active PR: after ` + "`checks-passed`" + ` it
-reattaches to the running monitor (HEAD unchanged) and returns its output
-without rebasing.
+Because that monitor stays live, a failing check or a merge conflict that
+appears after checks pass - commonly because another PR merged first - parks
+the CI step with a finding for you. The monitor repairs nothing: fix the
+failure yourself, or merge the default branch into your branch and resolve the
+conflict yourself, commit, and run ` + "`no-mistakes axi run --intent \"...\"`" + `
+again. A PR that is merely behind but still clean needs nothing, since the
+platform merges it. Do **not** reach for ` + "`no-mistakes axi run`" + ` to refresh a
+still-active PR with no new commit: after ` + "`checks-passed`" + ` it reattaches to
+the running monitor (HEAD unchanged) and returns its output.
 
 On a successful outcome (` + "`checks-passed`" + ` or ` + "`passed`" + `), close the loop with the
 user: summarize what happened during the pipeline in a concise, easily readable
 format - what was validated and what was found. If the output includes a
-` + "`fixes`" + ` table, the pipeline fixed findings your original change missed:
-acknowledge those misses and explicitly list each fix so the user can easily
-review them.
+` + "`pipeline_commits`" + ` table, the Document step committed edits on top of
+your change: list them for the user and run ` + "`no-mistakes axi sync`" + ` before
+any later commit.
 
 ## Escalate ` + "`ask-user`" + ` findings
 
 A gate whose findings are all ` + "`auto-fix`" + ` or ` + "`no-op`" + ` is safe to drive on your
-own judgment: respond with ` + "`--action fix`" + ` or ` + "`--action approve`" + ` as
-appropriate. But a finding marked
+own judgment: fix the findings yourself and re-attach, or respond with
+` + "`--action approve`" + ` as appropriate. But a finding marked
 ` + "`ask-user`" + ` is a decision that belongs to the user, not you - the pipeline
 flagged it because it challenges their deliberate intent or changes product
 behavior. Do not approve, fix, or skip it on your own. Instead, stop and bring
@@ -316,34 +302,21 @@ it to the user before you respond:
 - Relay each ` + "`ask-user`" + ` finding to them as the pipeline wrote it - its
   ` + "`id`" + `, ` + "`file`" + `, and full ` + "`description`" + ` verbatim. Do not paraphrase,
   summarize away the detail, or pre-judge the answer.
-- Ask how they want to proceed, then translate their decision into the matching
-  ` + "`respond`" + ` call: ` + "`--action fix`" + ` (pass their guidance through
-  ` + "`--instructions`" + `), ` + "`--action approve`" + `, or ` + "`--action skip`" + `.
-
-The exception is ` + "`--yes`" + ` (below): it is the user's standing consent to
-drive eligible gates unattended, so under ` + "`--yes`" + ` you resolve ordinary
-` + "`ask-user`" + ` findings automatically instead of stopping to ask.
+- Ask how they want to proceed, then carry out their decision: fix it yourself
+  following their guidance, commit, and re-attach; or ` + "`--action approve`" + `;
+  or ` + "`--action skip`" + `.
 
 If you have clear consent to drive the run automatically, pass ` + "`--yes`" + ` to ` + "`axi run`" + `
-or ` + "`axi respond`" + `. For eligible gates, it treats actionable findings - ` + "`auto-fix`" + ` and
-` + "`ask-user`" + ` alike - as consent to fix it, selects every current finding for one
-fix round, accepts the resulting fix review, and approves gates with only
-` + "`no-op`" + ` findings. Only use it when the user has asked you to drive the whole
-run without checking back.
+or ` + "`axi respond`" + `. It approves gates whose findings are all ` + "`no-op`" + ` (or that
+have none) and stops at every gate with an actionable finding, which is yours
+to fix and re-attach or to escalate.
 
 A ` + "`protected-path-refusal`" + ` gate still requires an explicit operator response
-under ` + "`--yes`" + `. Relay its path and rule; do not automatically fix, approve,
+under ` + "`--yes`" + `. Relay its path and rule; do not automatically approve
 or skip it. Approval is rejected. Have the operator inspect and resolve the
-reported edit, then send ` + "`--action fix`" + ` to retry the unfinished step.
+reported edit, then send ` + "`--action retry`" + ` to re-run the unfinished step.
 The [protected-path reference](https://kunchenguid.github.io/no-mistakes/reference/repo-config/#protected_paths)
 owns the staging guard's scope and limitations.
-
-A ` + "`test-agent-unvalidated-work`" + ` finding means a timed-out Test agent left
-commits or changes no Test turn validated. Approval is rejected, so ` + "`--yes`" + `
-stops at that gate without responding. Relay what the finding names and do
-not skip Test, which would publish that work. Ask the operator to choose:
-` + "`--action fix`" + ` spends another agent budget to validate the work, and
-` + "`no-mistakes axi abort`" + ` stops the run.
 
 ## Inspecting state
 
@@ -364,31 +337,30 @@ no-mistakes axi abort --run <id>   # cancel a specific run by id (works outside 
 - Output is TOON: ` + "`key: value`" + ` pairs, ` + "`name[N]{cols}:`" + ` tables, and ` + "`help[N]:`" + ` hints.
 - ` + "`axi status`" + ` is scoped to your current branch when ` + "`--run`" + ` is omitted: with a known current branch, an implicitly resolved ` + "`run:`" + ` is this branch's. A run under ` + "`other_branch_run:`" + ` is one you named with ` + "`--run <id>`" + ` that belongs to another branch - never read its status or outcome as your own work. An explicit ` + "`--run <id>`" + ` rendered under ` + "`run:`" + ` while the current branch is unknown (detached ` + "`HEAD`" + ` or a branch-lookup failure) encodes no branch relationship. In a successful status response, no run object at all means this branch has no run yet, whatever the recent-runs table lists; an ` + "`error:`" + ` response proves nothing about run ownership, so act on the error instead of concluding the branch is idle.
 - A non-terminal run object may include ` + "`awaiting_agent: parked <duration>`" + ` immediately after ` + "`status`" + `; that means the run is parked at a gate. Only an implicitly resolved current-branch gate offers ` + "`axi respond`" + `; an explicit ` + "`--run <id>`" + ` status is inspection-only even when its branch matches, because the branch may have a newer active run. Follow the response's ` + "`help`" + `.
-- A run object with a ` + "`running`" + ` or ` + "`fixing`" + ` step may include an ` + "`active_steps`" + ` table. ` + "`active_for`" + ` is the enclosing step duration; ` + "`round_active_for`" + ` is the displayed execution or fix round duration and resets for a fix round. Older runs without round timing leave ` + "`round_active_for`" + ` empty.
+- A run object with a ` + "`running`" + ` step may include an ` + "`active_steps`" + ` table. ` + "`active_for`" + ` is the enclosing step duration; ` + "`round_active_for`" + ` is the current execution round's duration. Older runs without round timing leave ` + "`round_active_for`" + ` empty.
 - The ` + "`help`" + ` list at the bottom of most responses tells you the next commands to run.
 - Errors are printed as ` + "`error: ...`" + ` on stdout with a ` + "`help`" + ` list; act on the suggestion.
 - Exit codes: ` + "`0`" + ` success, no-op, or normal decision gates, ` + "`1`" + ` failed or cancelled final outcomes, ` + "`2`" + ` bad usage.
 
-A ` + "`gate:`" + ` waiting on you looks roughly like this - a ` + "`gate:`" + ` line naming the step, optional step-specific fields such as ` + "`note`" + `, a ` + "`findings[N]{...}:`" + ` table with one row per finding, and a ` + "`help[N]:`" + ` list of next commands:
+A ` + "`gate:`" + ` waiting on you looks roughly like this - a ` + "`gate:`" + ` line naming the step, optional step-specific fields, a ` + "`findings[N]{...}:`" + ` table with one row per finding, and a ` + "`help[N]:`" + ` list of next commands:
 
 ` + "```" + `
 gate: review
-note: Review auto-fix is disabled by default (auto_fix.review: 0; a repo or global auto_fix.review > 0 override re-enables it), so blocking and ask-user review findings park for your decision rather than being silently self-fixed.
 findings[2]{id,severity,file,line,action,description}:
   r1,warning,internal/pipeline/executor.go,,auto-fix,Error from os.Remove is ignored
   r2,error,cmd/no-mistakes/main.go,,ask-user,New --force flag bypasses the confirm prompt
 help[6]:
   Run ` + "`no-mistakes axi respond --action approve`" + ` to accept this step and continue
-  Run ` + "`no-mistakes axi respond --action fix --findings <ids>`" + ` to have the pipeline fix the selected findings (do not edit files yourself)
+  To address findings, fix them yourself in your worktree, commit, and run ` + "`no-mistakes axi run --intent \"...\"`" + `: the new run validates the new head. No Mistakes has no fixer and never fixes your code
   Run ` + "`no-mistakes axi respond --action skip`" + ` to skip this step
   Run ` + "`no-mistakes axi logs --step review --full`" + ` to read the complete step summary and log
   A long-running call is working, not stalled - background it if your harness needs to, but the run never advances past a gate on its own. Read every return; on a ` + "`gate:`" + `, respond; loop until an ` + "`outcome:`" + `.
-  Commit post-pipeline follow-up work on top of the existing branch so every pipeline fix commit remains present. Never abort-and-restart, reset, or replace the branch in a way that drops prior gate-fix commits.
+  Commit follow-up work on top of the existing branch so every pipeline commit (the Document step's edits) remains present: run ` + "`no-mistakes axi sync`" + ` first to take them. Never abort-and-restart, reset, or replace the branch in a way that drops them.
 ` + "```" + `
 
-Read the ` + "`action`" + ` column per row: decide ` + "`r1`" + ` (auto-fix) on your own
-judgment - ` + "`respond --action fix --findings r1`" + ` hands it to the pipeline to
-fix - but stop and escalate ` + "`r2`" + ` (ask-user) to the user before responding. A
+Read the ` + "`action`" + ` column per row: fix ` + "`r1`" + ` (auto-fix) yourself on your own
+judgment, commit, and re-attach - but stop and escalate ` + "`r2`" + ` (ask-user) to the
+user first. A
 final state
 instead shows ` + "`outcome: <checks-passed|passed|passed-with-override|passed-with-skips|failed|cancelled>`" + ` with no
 ` + "`findings`" + ` table. Field names and exact columns can vary by step and version,

@@ -47,7 +47,8 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		}
 	}
 
-	// Commit any uncommitted changes from pipeline agents or the formatter. Test
+	// Commit the formatter's output (no agent outside Document may leave changes;
+	// see pipeline.noWriteAgent). Test
 	// evidence is deliberately not among them: it is collected outside the
 	// worktree and published to the orphan evidence branch (internal/evidence),
 	// so no artifact ever enters the pushed branch or the default branch's history.
@@ -60,7 +61,7 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		if err := stagePipelineChanges(sctx); err != nil {
 			return nil, fmt.Errorf("stage agent changes: %w", err)
 		}
-		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: apply agent fixes", sctx.Log); err != nil {
+		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: commit formatter output", sctx.Log); err != nil {
 			return nil, fmt.Errorf("commit agent changes: %w", err)
 		}
 		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
@@ -68,6 +69,18 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 			return nil, fmt.Errorf("resolve head after commit: %w", err)
 		}
 		newHeadSHA = headSHA
+	}
+
+	// The base check again, against a freshly fetched base: the base may have
+	// moved while the run validated, and No Mistakes never merges it in, so a
+	// conflict now fails before anything is published.
+	if defaultBranch := effectivePRBaseBranch(sctx); strings.TrimPrefix(sctx.Run.Branch, "refs/heads/") != defaultBranch {
+		if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
+			return nil, fmt.Errorf("fetch base branch %q before push: %w", defaultBranch, err)
+		}
+		if err := checkMergesWithBase(ctx, sctx, "origin/"+defaultBranch); err != nil {
+			return nil, err
+		}
 	}
 
 	headBeingPushed, err := git.HeadSHA(ctx, sctx.WorkDir)
@@ -89,9 +102,8 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	return &pipeline.StepOutcome{}, nil
 }
 
-// publishRunHead is the single guarded publication path for a run's head. Both
-// the Push step and a CI repair published without revalidation
-// (ci.revalidate_repairs: false) go through it, so the review-approved-head
+// publishRunHead is the single guarded publication path for a run's head. The
+// Push step goes through it, so the review-approved-head
 // continuity check, the force-with-lease anchor, the remote verification, the
 // push binding, and the gate-mirror update are written once and can never
 // drift apart between the two callers.

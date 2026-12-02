@@ -39,10 +39,9 @@ func TestRepoConfigCommandsFromDefaultBranch(t *testing.T) {
 			t.Fatalf("SECURITY REGRESSION: pushed-branch lint command executed (marker %s exists); commands.* must be loaded from the trusted default branch, not the pushed SHA", markerPath)
 		}
 
-		// Sanity: the lint step ran (it delegated to the agent because the
-		// trusted default branch has no lint command) and reached a terminal
-		// status, so the absence of the marker is a real result rather than a
-		// pipeline that never got to lint.
+		// Sanity: the lint step reached a terminal status (skipped, because the
+		// trusted default branch has no lint command), so the absence of the
+		// marker is a real result rather than a pipeline that never got to lint.
 		lintStep, ok := findStep(run.Steps, types.StepLint)
 		if !ok {
 			t.Fatalf("lint step missing from run results")

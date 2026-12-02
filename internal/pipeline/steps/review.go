@@ -34,6 +34,14 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
+	// A run resuming the previous one after the coding agent's fix reviews only
+	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
+	// the change was reviewed there.
+	fixCommitReview := sctx.Resume.StepRan(types.StepReview)
+	if fixCommitReview {
+		baseSHA = sctx.Resume.PrevHead
+		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+	}
 	branch := sctx.Run.Branch
 	ignorePatterns := "none"
 	if len(sctx.Config.IgnorePatterns) > 0 {
@@ -41,12 +49,8 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	}
 
 	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
-	if sctx.Fixing {
-		startingHeadSHA := sctx.ReviewStartingHeadSHA
-		if startingHeadSHA == "" {
-			startingHeadSHA = sctx.Run.HeadSHA
-		}
-		reviewScope = fmt.Sprintf("current worktree and HEAD changes relative to base commit %s (starting head %s)", baseSHA, startingHeadSHA)
+	if fixCommitReview {
+		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
 	}
 
 	// Bounded workload size (changed files + net lines) for local telemetry, so
@@ -61,149 +65,25 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// finalize turn that receives the answers to the questions that same pass
 	// asked, where no code has changed in between. Every other entry into this
 	// step drops the identity first, so a stale session can never be seated as
-	// the certifier of code written after it reviewed. The cases that would
-	// otherwise do exactly that are a fix round (its fixes implement the
-	// findings of the session that would judge them) and a restart back to
-	// review after a CI repair (RestartFrom, which re-enters the step on a new
-	// head inside the same run, and therefore the same RunSessions). Dropping
-	// it here - before any turn of this round runs - also survives a daemon
-	// restart, because Forget deletes the persisted row too.
+	// the certifier of code written after it reviewed. Dropping it here - before
+	// any turn of this round runs - also survives a daemon restart, because
+	// Forget deletes the persisted row too.
 	// askDir gates whether the reviewer may ASK (config only); readDir gates
 	// reading a conversation that already exists (config, or files on disk).
 	askDir := reviewConversationDir(sctx)
 	convDir := reviewConversationReadDir(sctx)
-	resumingAnswers := sctx.FinalizingAnswers && !sctx.Fixing && convDir != ""
+	resumingAnswers := sctx.FinalizingAnswers && convDir != ""
 	if !resumingAnswers {
 		sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
 	}
 
-	// In fix mode, ask the agent to fix issues first.
-	//
-	// The verification-discipline rules below (apply all fixes first, then one
-	// focused verification of the changed area, and never run the whole repo
-	// test/lint suite in the fixer round) exist for wall-clock reasons: a
-	// forensic audit of a real multi-round run measured the fixer re-running the
-	// entire test+lint suite ~5x per round (27 runs across 5 rounds, ~784s of
-	// the 2419s review step), plus the model round-trips that poll those long
-	// subprocesses. Review runs before the dedicated Test and Lint steps
-	// (pipeline order in common.go), which are the authoritative test and lint
-	// gates; their coverage may be focused when the repository has no configured
-	// commands. The fixer prohibition stays universal because the fixer only
-	// needs to confirm its own edits hold, not re-gate the whole repository. This
-	// mirrors the same "relevant"-scoped, cross-tool-forbidden discipline the
-	// test and lint fix prompts already carry. The instruction is a contract,
-	// not an enforced sandbox - the agent has free shell access - so the pinned
-	// regression tests guard the wording, not the runtime.
-	//
-	// The invariant-complete rule replaces the earlier "fix the reported
-	// instance narrowly" wording. That wording was the same audit's second
-	// finding: fix rounds told to reach "the deepest practical cause" answered
-	// symptoms with new machinery, which the next rereview then found defects
-	// in, which bred more machinery. Narrowing the fix to the instance stopped
-	// the machinery but produced the opposite thrash: a measured SSHHIP run
-	// (PR #462) and seven local runs had 58-65% of rereviews reporting a sibling
-	// site the previous fix left behind (the other clamp axis, the Skip path
-	// beside the Fix path, the same __proto__ map in a second file, the next
-	// unvalidated field of one response) or a regression the fix itself made.
-	// The unit of a fix is therefore the invariant, at every site in the
-	// changed area where it must hold, closed with the same small correction or
-	// at one shared boundary. Depth is still wanted - the preceding rule keeps
-	// the local-defect-vs-deeper-flaw diagnosis - and machinery is still
-	// forbidden: closing sibling sites is the fix, adding handling for symptoms
-	// is not. The "deepest practical cause" wording does not return. Remedies
-	// that must EXTEND the change instead of correcting it belong to the human
-	// at the review gate, which is what the reviewer's remedy-scope
-	// classification rule below routes them to. The self-trace rule after the
-	// edits covers the other half of the measured thrash: a fix that makes the
-	// reported sequence pass while breaking the ordinary path or a caller, and
-	// residue (an alias or branch the fix made dead) the next review reports.
-	//
-	// The removal rule is the complement the anti-revert guard was missing.
-	// That guard told the fixer to fix intentional code forward, and "the
-	// author wrote it on purpose" is true of every unrequired branch, so a
-	// finding inside one was always answered by hardening it (backpass PR #107:
-	// six rounds patched around an any-existing-file acceptance branch that one
-	// deleted line would have closed, and still missed). The guard now protects
-	// only code the intent requires; a path the intent does not strictly
-	// require is fixed by removing it. The intent is the arbiter for both, and
-	// genuine doubt still leaves the code alone and reports the finding
-	// unresolved.
-	var fixSummary string
-	if sctx.Fixing && !sctx.SkipFixExecution {
-		previousFindings := sanitizedPreviousFindingsForPrompt(sctx.PreviousFindings)
-		historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + userIntentPromptSection(sctx) + planSection + testguidance.Rule
-		fixPrompt := fmt.Sprintf(
-			`Investigate previous review findings and address legitimate ones.
-
-Examine the relevant code yourself and apply fixes directly.
-
-Context:
-- branch: %s
-- base commit: %s
-- target commit: %s
-- review scope: %s
-- default branch: %s
-- ignore patterns: %s
-
-Rules:
-- Always start with double checking whether the findings are legitimate.
-- Before changing code, identify whether each finding is a local defect or a symptom of a deeper design, abstraction, validation, ownership, or test-coverage flaw. Prefer the smallest correct root-cause fix within the changed area over patching only the reported line.
-- Before changing code, state for each finding the invariant it violates (what must always hold, in one sentence) and enumerate every place in the changed area where that same invariant must hold: every axis, direction, and representation; every sibling call path, command, action, and state transition; every consumer of the same input, field, or record. Fix the invariant at all of those places in this round, with the same small correction, or at the one shared boundary that makes all of them hold. A fix that closes only the reported site and leaves a sibling site reachable is incomplete; the next review will report the sibling.
-- Do not grow the fix into machinery: closing sibling sites with the same small edit, or moving a check to one shared boundary, is the fix; adding handling, state, fallbacks, retries, or a subsystem to manage symptoms is not. Prefer addressing a deeper architectural reason and simplifying it, than introducing machinery to handle the symptoms.
-- Avoid resolving a finding by removing or reverting the author's intentional code in their original 1st commit when the intent requires that code. If the original change introduced something the intent requires, fix it forward (e.g. add validation, handle edge cases, tighten logic) rather than deleting it. Similarly, if the original change intentionally deleted or simplified code, do not restore or re-add the removed code unless the finding is a legitimate correctness, reliability, or security issue and the smallest reasonable fix happens to reintroduce a small amount of previously deleted logic. When in doubt about whether the intent requires the code, leave it and report the finding as unresolved.
-- Do not add code comments explaining your fixes.
-- Apply all the fixes you intend to make first; do not run any verification in between individual fixes.
-- After applying the fixes and before verification, re-trace for each finding the concrete failing sequence it describes through the code as it now is, and trace the ordinary successful path through every function you changed, including each of its callers. Remove any alias, branch, parameter, or helper your fix made unreachable. A fix that makes the reported sequence pass while breaking the ordinary path, a caller's assumption, or a sibling site is a regression the next review will report.
-- After all fixes are applied, run one focused verification limited to the changed area (the specific package, file, or test you touched) at the end of the fix round to confirm the fixes hold.
-- Do NOT run the complete repository test suite or lint suite during this fix round. The pipeline has dedicated test and lint steps after review that are the authoritative test and lint gates; their coverage may itself be focused on the changed area when the repository has no configured test or lint commands.
-- Return JSON with a single "summary" field when you are done.
-- The summary must be one concise sentence fragment suitable for a git commit subject.
-- Keep the summary under 10 words.%s
-
-Previous review findings to address:
-%s`,
-			branch,
-			baseSHA,
-			sctx.Run.HeadSHA,
-			reviewScope,
-			sctx.Repo.DefaultBranch,
-			ignorePatterns,
-			historySection,
-			previousFindings,
-		)
-		// Every logical agent turn owns a fresh hard wall-clock limit. The
-		// fixer keeps the step parent for synchronous preparation and commit
-		// work, so the independent rereviewer cannot inherit its spent
-		// deadline.
-		summary, err := s.executeReviewFixWithTimeout(sctx, s.Name(), fixExecutionOptions{
-			RequirePreviousFindings: true,
-			MissingFindingsError:    "review fix requires previous review findings",
-			LogMessage:              "asking agent to fix identified issues...",
-			Prompt:                  fixPrompt,
-			ErrorPrefix:             "agent fix",
-			FallbackSummary:         "address review findings",
-			SessionRole:             pipeline.SessionRoleFixer,
-			Purpose:                 "review-fix",
-			Workload:                workload,
-		})
-		if err != nil {
-			return nil, err
-		}
-		fixSummary = summary
-	}
 	reviewTargetSHA := sctx.Run.HeadSHA
 
 	// The changed-file set is read once and viewed two ways on purpose: the
 	// ignore-filtered subset decides whether there is anything to review, while
 	// trusted path instructions are selected against the complete set (see
 	// matchPathInstructions).
-	var args []string
-	if sctx.Fixing {
-		args = []string{"diff", "--name-only", "-z", "--no-renames", baseSHA}
-	} else {
-		args = []string{"diff", "--name-only", "-z", "--no-renames", baseSHA + ".." + sctx.Run.HeadSHA}
-	}
-	changedFiles, err := git.Run(ctx, sctx.WorkDir, args...)
+	changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {
 		return nil, fmt.Errorf("get changed files: %w", err)
 	}
@@ -223,13 +103,11 @@ Previous review findings to address:
 		return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
 			Findings:        string(findingsJSON),
 			ReviewablePaths: reviewable,
-			FixSummary:      fixSummary,
 		})
 	}
 
-	// Ask agent to review. This fresh deadline is invocation-owned: a
-	// successful fixer above cannot consume any of this independent,
-	// session-free turn's review_agent_timeout allowance.
+	// Ask agent to review. The review turn never edits the worktree; the
+	// executor's no-write guard fails the step if it does.
 	sctx.Log("reviewing changes...")
 
 	// The review turn (initial and every post-fix rereview) carries the intent
@@ -253,7 +131,7 @@ Previous review findings to address:
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -338,7 +216,7 @@ Task:
 - Do not infer a systemic flaw from code shape, duplication, or architectural preference alone. Do not demand a shared abstraction or broad redesign without a concrete reachable path, violated invariant, or immediately competing semantic owner.
 - Report a finding only when you can construct a concrete sequence that occurs during the change's intended usage, including rare but real sequences those callers actually perform. Do not report a finding whose only supporting path is a hypothetical unused execution that intended callers, the public API, or documented usage never take.
 - Do not block explicitly authorized honest containment merely because a later durable fix is possible. Do not expand user scope or turn optional broader improvements into blockers.
-- Do NOT run tests during review. The pipeline has a dedicated test step after review.
+- Do NOT run tests or linters during review. The pipeline's deterministic lint and test steps already ran on this change before review.
 - Analyze for bugs, risks, and code simplification opportunities.
 - "Simplification" opportunities in this pass mean reducing code complexity through non-functional refactoring (e.g. deduplication, clearer control flow). They do NOT mean removing features, changing product behavior, or stripping intentional user-facing output; a component the intent does not require is reported through the dedicated Simplification section below, never as an "auto-fix" refactor.
 - Treat security issues, performance regressions, breaking changes, insufficient error handling, and a computation that returns a wrong value, label, or set without failing as risks.
@@ -351,7 +229,7 @@ Rules:
 - Use severity "error" for problems that should absolutely not get merged, "warning" for things that are worth addressing but can be done in a follow up, and "info" for things that are nice to have.
 - Be concise and actionable. No generic advice like "add more tests".
 - Only comment on things that genuinely matter.
-- Do NOT report styling, formatting, linting, compilation, or type-checking issues as findings; record them in "lint_report" (see Handoff reports below).
+- Do NOT report styling, formatting, linting, compilation, or type-checking issues as findings: the pipeline's deterministic lint step owns them.
 - If the change is clean, return an empty findings array.
 - For each finding, set the action field to one of:
   - "ask-user": the finding is about functional requirements or product behavior, or otherwise challenges the author's deliberate intent. Even if it seems obviously wrong, we should ask the user for review. Examples: "this feature seems unnecessary", "this hardcoded value should be configurable", "this deletion looks wrong". When in doubt, default to "ask-user".
@@ -362,16 +240,6 @@ Rules:
   - "source": every source-verifiable finding, including any finding that mixes a source defect with a delivery claim.
   - "pipeline-owned-delivery": only a finding whose sole claim is that this run's remote branch, push, PR, or CI output is not present yet.
   - "external-delivery": a pre-existing or external PR, third-party artifact, or other lifecycle requirement not owned by this run.
-
-Handoff reports (recorded instead of reported; they never park the run and never start a fix round):
-- The document step and the lint step run after this review and own two classes of remedy. Their changes are never re-reviewed, while every finding you report costs either a human's decision at the review gate or a fix round plus a full cold re-review of the whole change. So do not report either class as a finding, at any severity: record it as a note in the matching report.
-- "doc_report" - the remedy is documentation or wording: a README, anything under docs/, a changelog or any other prose file; a documentation list missing an entry; the WORDING of a code or workflow comment; a test NAME; a log, error, or summary string that merely describes what the code does.
-- "lint_report" - the project's configured lint command, formatter, or type checker would catch it deterministically: a declared type the checker rejects, a lint rule, formatting, an unused import or variable, a missing or wrong generated artifact a checker regenerates.
-- Each note carries a short stable "id" ("doc1", "lint1", ...), the "file" and one-indexed "line", "problem" (what is wrong), and "right_looks_like" (what the corrected text should say). Be specific enough that the later step can act without re-deriving your reasoning, and never make the change yourself.
-- Return the FULL report every time you review. The last report wins; do not retract or supersede an earlier note.
-- These remain findings and you must still report them: defects, including a computation that returns a wrong value without failing; security and privacy; a departure from the stated intent; everything the Simplification pass below produces; and a type hint, doc comment, or code comment that is WRONG in a way the tool accepts and that would mislead a caller.
-- The boundary is the remedy, not the topic. "This comment overstates what the guard does" is a doc note. "This comment says the function returns nil on error when it returns a zero value, so a caller checking for nil misses the failure" is a finding: the claim itself is false and a caller acts on it. "The README example still passes the old flag name" is a doc note; "the code still reads the old flag name, so the documented one is ignored" is a finding.
-- A wording or lint observation you would previously have reported at severity "info" is a note, not a finding. Return an empty array for a report with nothing in it.
 
 Simplification (a dedicated pass over what the change introduced, in addition to the findings above):
 - Enumerate every component the change introduced: a new branch, acceptance or matching path, fallback, alias, mode, flag, option, a second definition of a concept the code already defines once, or a parallel copy of a rule. Judge each one against the User intent when one is stated, otherwise against the change's own stated purpose. The stated purpose sets the required scope, not the implementation.
@@ -430,7 +298,7 @@ Risk assessment (after listing all findings):
 	// from a turn its deadline or a cancellation cut short.
 	turnPrompt := prompt
 	sessionRole := pipeline.SessionRole("")
-	if convDir != "" && !sctx.Fixing {
+	if convDir != "" {
 		// A fresh identity unless this is the finalize turn of the pass that
 		// asked; Forget above already dropped any stale one.
 		sessionRole = pipeline.SessionRoleReviewer
@@ -505,9 +373,6 @@ Risk assessment (after listing all findings):
 	// The handoff reports leave with the findings payload: normalized here so
 	// every note has an id a consuming step can report an outcome for, and
 	// logged so `axi logs --step review` shows what left the findings list.
-	findings.DocReport = normalizeHandoffNotes(findings.DocReport, "doc")
-	findings.LintReport = normalizeHandoffNotes(findings.LintReport, "lint")
-	logHandoffReports(sctx, findings)
 
 	// Phase ownership boundary: drop findings that only claim later pipeline-
 	// owned delivery (push/PR/CI for this run) has not happened yet. Prompt
@@ -565,12 +430,10 @@ Risk assessment (after listing all findings):
 
 	return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
 		NeedsApproval:     needsApproval,
-		AutoFixable:       len(findings.Items) > 0,
 		Findings:          string(findingsJSON),
 		ReviewedPaths:     findings.ReviewedPaths,
 		WithdrawnFindings: withdrawnFindings(findings),
 		ReviewablePaths:   reviewable,
-		FixSummary:        fixSummary,
 	})
 }
 
@@ -872,18 +735,6 @@ func reviewRetryNote(err error) string {
 // prose in the description, not a schema field: the carry-forward set and the
 // finding identity are unchanged.
 func fixRoundProvenanceClause(sctx *pipeline.StepContext) string {
-	if sctx != nil && sctx.Fixing {
-		return `
-
-Fix-round provenance:
-- This is a re-review after this run's automated fix round(s): every commit after the starting head, plus any uncommitted worktree changes, was authored by the pipeline's own fixer agent, not by the change author.
-- Review that pipeline-authored code with exactly the same adversarial standard as the author's original changes. It is unreviewed new code, not a settled resolution of the findings that prompted it.
-- Prior findings and fix summaries are claims, not evidence. Verify each claimed fix against the current code, and independently judge whether behavior the fix rounds introduced is correct, not merely whether it implements what was prescribed.
-- A test added or changed in the same fix round as the code it exercises is part of that round's claim, not independent proof: judge whether its asserted outcome is the right outcome and whether it could still pass with the code wrong.
-- When a defect you report is in code a prior fix round changed, or is a sibling site of an invariant a prior fix round addressed, say so in the description: name the round, and whether that fix introduced the defect, left this sibling behind, or moved the defect. List every remaining sibling site so one fix round can close the class.
-- When the defects you are reporting are located in code a prior fix round introduced, and that code exceeds what the original finding required, report a single "ask-user" finding recommending that the prior round be reverted to the minimal fix, instead of filing further repairs on that machinery.
-`
-	}
 	if sctx == nil || strings.TrimSpace(sctx.UncertifiedToSHA) == "" {
 		return ""
 	}
@@ -910,31 +761,18 @@ func approvedReviewOutcome(reviewTargetSHA string, outcome *pipeline.StepOutcome
 	return outcome, nil
 }
 
-func sanitizedPreviousFindingsForPrompt(raw string) string {
-	findings, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		return sanitizePromptMultilineText(raw)
+// browserCoverageReviewClause asks the reviewer to judge browser-test
+// coverage, but only for a repository whose trusted config runs browser tests
+// (commands.test_browser): otherwise there is nothing to cover with, and the
+// prompt stays exactly as it was.
+func browserCoverageReviewClause(sctx *pipeline.StepContext) string {
+	if sctx.Config == nil || strings.TrimSpace(sctx.Config.Commands.TestBrowser) == "" {
+		return ""
 	}
-	for i := range findings.Items {
-		findings.Items[i].ID = sanitizePromptText(findings.Items[i].ID)
-		findings.Items[i].Severity = sanitizePromptText(findings.Items[i].Severity)
-		findings.Items[i].File = sanitizePromptText(findings.Items[i].File)
-		findings.Items[i].Description = sanitizePromptMultilineText(findings.Items[i].Description)
-		findings.Items[i].Source = sanitizePromptText(findings.Items[i].Source)
-		findings.Items[i].UserInstructions = sanitizePromptMultilineText(findings.Items[i].UserInstructions)
-		findings.Items[i].ReviewScope = sanitizePromptText(findings.Items[i].ReviewScope)
-		findings.Items[i].Category = sanitizePromptText(findings.Items[i].Category)
-		findings.Items[i].Check = sanitizePromptText(findings.Items[i].Check)
-	}
-	findings.Summary = sanitizePromptMultilineText(findings.Summary)
-	findings.RiskLevel = sanitizePromptText(findings.RiskLevel)
-	findings.RiskRationale = sanitizePromptMultilineText(findings.RiskRationale)
-	findings.RiskScope = sanitizePromptText(findings.RiskScope)
-	encoded, err := types.MarshalFindingsJSON(findings)
-	if err != nil {
-		return sanitizePromptMultilineText(raw)
-	}
-	return encoded
+	return `
+Browser-test coverage:
+- This repository runs browser tests (commands.test_browser) in the Test step before review. If the change has user-facing behavior that no browser test covers, report one finding with severity "warning" and action "auto-fix" that names each uncovered behavior. Do not report this for a change with no user-facing behavior.
+`
 }
 
 func sanitizePromptText(text string) string {
@@ -950,16 +788,6 @@ func sanitizePromptMultilineText(text string) string {
 		lines[i] = strings.Join(strings.Fields(lines[i]), " ")
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
-}
-
-func (s *ReviewStep) executeReviewFixWithTimeout(sctx *pipeline.StepContext, stepName types.StepName, opts fixExecutionOptions) (string, error) {
-	role := opts.SessionRole
-	prefix := opts.ErrorPrefix
-	opts.ErrorPrefix = ""
-	opts.RunAgent = func(runOpts agent.RunOpts) (*agent.Result, error) {
-		return s.runReviewAgent(sctx, prefix, role, runOpts)
-	}
-	return executeFixMode(sctx, stepName, opts)
 }
 
 func (s *ReviewStep) runReviewAgent(sctx *pipeline.StepContext, prefix string, role pipeline.SessionRole, opts agent.RunOpts) (*agent.Result, error) {
@@ -1016,4 +844,20 @@ func withdrawnFindings(findings Findings) []types.WithdrawnFinding {
 		}
 	}
 	return withdrawn
+}
+
+// fixCommitReviewClause is the prompt rule of a fix-commit review (NM-C3). It
+// is empty on every other review, so only a resumed run's review carries it.
+func fixCommitReviewClause(sctx *pipeline.StepContext, fixCommitReview bool) string {
+	if !fixCommitReview {
+		return ""
+	}
+	return fmt.Sprintf(`
+
+Fix-commit review:
+- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.
+- Report only problems these commits introduce or cause, including breakage in code that calls, or is called by, what they changed.
+- Never report pre-existing issues elsewhere in the change or the codebase.
+- The previous review's findings are history (the superseded review rounds above): re-raise one only if these commits fail to fix it or reintroduce it.
+`, sctx.Resume.FromRunID, sctx.Resume.PrevHead)
 }

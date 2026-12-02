@@ -80,20 +80,23 @@ func TestVerificationPlanLaunchAndReattach(t *testing.T) {
 					t.Fatalf("status lost %q:\n%s", field, status)
 				}
 			}
-			h.RespondWithFindings(run.ID, types.StepReview, types.ActionFix, []string{"routing-check"})
+			h.Respond(run.ID, types.StepReview, types.ActionApprove)
 			completed := h.WaitForRun(branch, 120*time.Second)
 			if completed.Status != types.RunCompleted || completed.VerificationPlan == nil || *completed.VerificationPlan != *plan {
-				t.Fatalf("snapshot lost after fix: %+v", completed)
+				t.Fatalf("snapshot lost after approval: %+v", completed)
 			}
 			snapshot, err := os.ReadFile(plan.Path)
 			if err != nil || !bytes.Equal(snapshot, original) {
 				t.Fatalf("snapshot changed: %q %v", snapshot, err)
 			}
-			review, test := false, false
+			// Review is the plan's consumer; the deterministic Test step runs no
+			// agent.
+			review := false
 			for _, inv := range h.AgentInvocations() {
-				isReview := strings.Contains(inv.Prompt, reviewTurnMarker)
-				isTest := strings.Contains(inv.Prompt, "You are validating a code change by driving the product itself")
-				if !isReview && !isTest {
+				if strings.Contains(inv.Prompt, "You are validating a code change by driving the product itself") {
+					t.Fatalf("the Test step launched an evidence agent: %s", inv.Prompt)
+				}
+				if !strings.Contains(inv.Prompt, reviewTurnMarker) {
 					continue
 				}
 				if !strings.Contains(inv.Prompt, string(original)) || strings.Contains(inv.Prompt, "REPLACEMENT PLAN MUST NOT BE USED") {
@@ -102,13 +105,12 @@ func TestVerificationPlanLaunchAndReattach(t *testing.T) {
 				if !strings.Contains(inv.Prompt, "not user intent") || !strings.Contains(inv.Prompt, "independent expected result") {
 					t.Fatal("attachment lacks evidence boundary")
 				}
-				review = review || isReview
-				test = test || isTest
+				review = true
 			}
-			if !review || !test {
-				t.Fatalf("missing consumer: review=%t test=%t", review, test)
+			if !review {
+				t.Fatal("missing consumer: review")
 			}
-			t.Logf("run=%s sha256=%s exact intent and snapshot preserved through source edit, deletion, reattach and fix; Review/Test received original bytes", run.ID, plan.SHA256)
+			t.Logf("run=%s sha256=%s exact intent and snapshot preserved through source edit, deletion, reattach and approval; Review received original bytes", run.ID, plan.SHA256)
 		})
 	}
 }

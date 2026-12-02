@@ -136,16 +136,15 @@ func (d *DB) GetStepsByRun(runID string) ([]*StepResult, error) {
 	return steps, rows.Err()
 }
 
-func (d *DB) ResetStepsFrom(runID string, stepOrder int) error {
-	_, err := d.sql.Exec(`
-		UPDATE step_results
-		SET status = ?, exit_code = NULL, duration_ms = NULL, log_path = NULL,
-			findings_json = NULL, error = NULL, started_at = NULL,
-			round_started_at = NULL, completed_at = NULL, last_activity_at = NULL, last_activity = NULL,
-			agent_pid = NULL, auto_fix_limit = NULL, override_reason = NULL, approval_reason = NULL
-		WHERE run_id = ? AND step_order >= ? AND status != ?`, types.StepStatusPending, runID, stepOrder, types.StepStatusSkipped)
+// RestartStepRound returns a parked step to running for a retry: a new round
+// of the same step, so its round clock restarts and any approval or override
+// reason recorded at the gate it leaves is cleared. started_at stays the clock
+// of the enclosing step.
+func (d *DB) RestartStepRound(id string) error {
+	ts := now()
+	_, err := d.sql.Exec(`UPDATE step_results SET status = ?, round_started_at = ?, last_activity_at = ?, last_activity = ?, override_reason = NULL, approval_reason = NULL WHERE id = ?`, types.StepStatusRunning, ts, ts, "retry", id)
 	if err != nil {
-		return fmt.Errorf("reset steps for revalidation: %w", err)
+		return fmt.Errorf("restart step round: %w", err)
 	}
 	return nil
 }
@@ -212,36 +211,10 @@ func (d *DB) ParkStepForApproval(runID, stepID string, status types.StepStatus, 
 
 // StartStep marks a step as running with a started_at timestamp.
 func (d *DB) StartStep(id string) error {
-	return d.StartStepWithAutoFixLimit(id, 0)
-}
-
-// StartStepWithAutoFixLimit marks a step as running and records the effective
-// auto-fix limit that status surfaces use while the step is active.
-func (d *DB) StartStepWithAutoFixLimit(id string, autoFixLimit int) error {
 	ts := now()
-	_, err := d.sql.Exec(`UPDATE step_results SET status = ?, started_at = ?, round_started_at = ?, last_activity_at = ?, last_activity = ?, agent_pid = NULL, auto_fix_limit = ? WHERE id = ?`, types.StepStatusRunning, ts, ts, ts, "step started", autoFixLimitDBValue(autoFixLimit), id)
+	_, err := d.sql.Exec(`UPDATE step_results SET status = ?, started_at = ?, round_started_at = ?, last_activity_at = ?, last_activity = ?, agent_pid = NULL, auto_fix_limit = NULL WHERE id = ?`, types.StepStatusRunning, ts, ts, ts, "step started", id)
 	if err != nil {
 		return fmt.Errorf("start step: %w", err)
-	}
-	return nil
-}
-
-// StartStepFixRound marks the beginning of a distinct fix execution while
-// preserving started_at as the clock for the enclosing step. Recovery can use
-// a newly loaded trusted configuration, so its supplied limit replaces the
-// one recorded by an earlier execution.
-func (d *DB) StartStepFixRound(id string, autoFixLimit int) error {
-	ts := now()
-	_, err := d.sql.Exec(`UPDATE step_results SET status = ?, round_started_at = ?, last_activity_at = ?, last_activity = ?, auto_fix_limit = ?, override_reason = NULL, approval_reason = NULL WHERE id = ?`, types.StepStatusFixing, ts, ts, fmt.Sprintf("status: %s", types.StepStatusFixing), autoFixLimitDBValue(autoFixLimit), id)
-	if err != nil {
-		return fmt.Errorf("start step fix round: %w", err)
-	}
-	return nil
-}
-
-func (d *DB) SetStepAutoFixLimit(id string, autoFixLimit int) error {
-	if _, err := d.sql.Exec(`UPDATE step_results SET auto_fix_limit = ? WHERE id = ?`, autoFixLimitDBValue(autoFixLimit), id); err != nil {
-		return fmt.Errorf("set step auto-fix limit: %w", err)
 	}
 	return nil
 }
@@ -278,11 +251,10 @@ func (d *DB) SetTestApprovalReason(id, reason string) error {
 }
 
 // TestOverrideReason qualifies completed Test exceptions on both snapshot and
-// event paths. Only an approval past a failing configured command, a no-go
-// or inconclusive verdict, or a Test-agent invocation-budget cut is an
-// exception; approving a no-surface park keeps its recorded reason but
-// completes normally. Older command overrides still qualify without a
-// recorded reason.
+// event paths. Only an approval past a failing configured command or a no-go
+// verdict (or an inconclusive one an older daemon recorded) is an exception;
+// approving anything else keeps its recorded reason but completes normally.
+// Older command overrides still qualify without a recorded reason.
 func (s *StepResult) TestOverrideReason() string {
 	if s.StepName != types.StepTest || s.Status != types.StepStatusCompleted {
 		return ""
@@ -317,21 +289,9 @@ func (s *StepResult) testExceptionCondition() string {
 	}
 	switch findings.Verdict {
 	case types.TestVerdictNoGo, types.TestVerdictInconclusive:
-		return "live validation verdict: " + findings.Verdict
-	}
-	for _, item := range findings.Items {
-		if item.ID == types.FindingIDTestAgentTimeout {
-			return "test agent invocation budget exhausted"
-		}
+		return "test verdict: " + findings.Verdict
 	}
 	return ""
-}
-
-func autoFixLimitDBValue(autoFixLimit int) any {
-	if autoFixLimit <= 0 {
-		return nil
-	}
-	return autoFixLimit
 }
 
 // CompleteStep marks a step as completed with timing and result info.

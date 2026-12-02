@@ -186,6 +186,8 @@ func (lifecycleTestAgent) Close() error { return nil }
 func TestExecutor_AgentLifecycleLoggedAndClearsPID(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	workDir := t.TempDir()
+	// Agent turns go through the no-write guard, which needs a repository.
+	initGitRepo(t, workDir)
 
 	step := &adaptiveCallStep{
 		name: types.StepReview,
@@ -462,12 +464,14 @@ func TestExecutor_LogFileMultipleSteps(t *testing.T) {
 // how the executor consumes an agent's subprocess-liveness signal.
 //
 // The signal has to reach step activity, because that is the only thing that
-// tells `axi status` a long tool-using fix round is alive rather than wedged.
+// tells `axi status` a long tool-using agent turn is alive rather than wedged.
 // It must NOT reach the step log: a real turn emits it every few seconds for
 // half an hour, and the step log is what an operator actually reads.
 func TestExecutor_SubprocessLivenessUpdatesActivityWithoutFloodingTheStepLog(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	workDir := t.TempDir()
+	// Agent turns go through the no-write guard, which needs a repository.
+	initGitRepo(t, workDir)
 
 	livenessAgent := &lifecycleEmittingAgent{
 		events: []agent.LifecycleEvent{
