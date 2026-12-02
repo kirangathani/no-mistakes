@@ -407,7 +407,10 @@ func TestReviewStep_ProgressWithoutTerminalCompletionCannotPublish(t *testing.T)
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Config.ReviewAgentTimeout = 40 * time.Millisecond
+	// The budget covers the no-write guard's pre-turn worktree snapshot too,
+	// which spawns git and takes hundreds of milliseconds on Windows runners;
+	// a budget that the snapshot alone can exhaust never lets the agent stream.
+	sctx.Config.ReviewAgentTimeout = 1500 * time.Millisecond
 
 	exec := pipeline.NewExecutor(sctx.DB, paths.WithRoot(t.TempDir()), sctx.Config, ag, []pipeline.Step{&ReviewStep{}}, nil)
 	if err := exec.Execute(context.Background(), sctx.Run, sctx.Repo, dir); err == nil {
