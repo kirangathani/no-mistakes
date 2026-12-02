@@ -582,39 +582,6 @@ func TestPreparationGateInsideWorktree_AcceptsDifferentWindowsVolumes(t *testing
 	}
 }
 
-func TestPushStep_PreparesFormatterWithPendingUntrackedChanges(t *testing.T) {
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	ignoreTestDependencies(t, dir)
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "push", "origin", "feature")
-	if err := os.WriteFile(filepath.Join(dir, "pending_test.go"), []byte("package pending\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{
-		Prepare: preparationCommand(),
-		Format:  dependencyFormattingCommand(),
-	})
-	sctx.Repo.UpstreamURL = upstream
-	sctx.Run.Branch = "refs/heads/feature"
-	setupGateMirror(t, sctx)
-	recordReviewApproval(t, sctx, headSHA)
-
-	if _, err := (&PushStep{}).Execute(sctx); err != nil {
-		t.Fatalf("push with pending formatter input: %v", err)
-	}
-	pushedHead := gitCmd(t, upstream, "rev-parse", "refs/heads/feature")
-	if got := gitCmd(t, upstream, "show", pushedHead+":pending_test.go"); got != "package pending" {
-		t.Fatalf("pushed pending test file = %q, want preserved content", got)
-	}
-	if got := gitCmd(t, upstream, "show", pushedHead+":feature.txt"); !strings.Contains(got, "formatted") {
-		t.Fatalf("formatter output missing from pushed feature.txt: %q", got)
-	}
-}
-
 func ignoreTestDependencies(t *testing.T, dir string) {
 	t.Helper()
 	exclude := filepath.Join(dir, ".git", "info", "exclude")

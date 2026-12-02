@@ -27,7 +27,8 @@ commands:
   prepare: "go mod download"
   lint_program: "go build ./..."     # whole-program prong; runs first
   lint: "golangci-lint run ./..."    # per-file prong; may name {files}
-  test: "go test ./..."
+  test: "go test ./..."              # may name {files} with test_files
+  batch_size: 25                     # files per invocation of a {files} command
   # Browser tests; screenshots go to $NO_MISTAKES_SCREENSHOT_DIR.
   test_browser: "npx playwright test"
   format: "gofmt -w ."
@@ -352,9 +353,40 @@ Unit-test command the Test step runs. Run via the platform shell - `sh -c` on PO
 The Test step runs this exact command and checks the exit code; no agent runs in that step. A non-zero exit is one `error` finding and parks the Test step for the coding agent. Approving that gate records an explicit override on the step and on the PR attestation; the [`require-no-mistakes`](/no-mistakes/reference/pipeline-steps/#pipeline-step-attestation) check treats that as non-compliant unless [`test.allow_approve_over_failure`](#testallow_approve_over_failure) is set.
 When neither this nor [`commands.test_browser`](#commandstest_browser) is set, the Test step is skipped.
 
+A literal `{files}` makes the step run the command once per batch of [`commands.batch_size`](#commandsbatch_size) test files from [`commands.test_files`](#commandstest_files), each file quoted as one shell word, with a results ledger: a [`command_timeout`](/no-mistakes/reference/global-config/#command_timeout) keeps every finished batch and `retry` runs only the rest, and a [resumed run](/no-mistakes/reference/global-config/#resume_after_fix) re-runs the test files without a pass. Configuring `{files}` without `commands.test_files` fails the config.
+
+```yaml
+commands:
+  test: "npx vitest run {files}"
+  test_files: "node scripts/list-unit-tests.mjs"
+  batch_size: 50
+```
+
+### commands.test_files
+
+Prints every unit test file, one repository-relative path per line (`./`-prefixed and absolute paths inside the worktree are accepted). Required when [`commands.test`](#commandstest) names `{files}`; ignored otherwise.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty |
+
+A non-zero exit, a path outside the worktree, or an empty list fails the Test step: an empty list would silently run no unit test. Derive the list from the test runner's own configuration so it cannot drift from what the runner would collect.
+
+### commands.batch_size
+
+How many files one invocation of a `{files}` command ([`commands.lint`](#commandslint), [`commands.test`](#commandstest)) receives.
+
+| | |
+| --- | --- |
+| Type | `integer` |
+| Default | `25` (when unset or `0`) |
+
+A negative value fails the config. Smaller batches lose less work to a [`command_timeout`](/no-mistakes/reference/global-config/#command_timeout) and attribute a failure to fewer files; larger ones pay the command's start-up cost fewer times.
+
 ### commands.test_related
 
-Cheap related-tests command that [`test.mode: weak`](#testmode) runs **in place of** `commands.test`. Ignored in the default full mode.
+Cheap related-tests command. [`test.mode: weak`](#testmode) runs it **in place of** `commands.test`. In the default full mode it runs only on a [resumed run](/no-mistakes/reference/global-config/#resume_after_fix), with the fix's files, and in the Document step after a function rename, with the renamed files.
 
 | | |
 | --- | --- |
@@ -363,8 +395,8 @@ Cheap related-tests command that [`test.mode: weak`](#testmode) runs **in place 
 
 It runs like `commands.test` (same shell, a non-zero exit parks the Test step the same way) with two extra environment variables so it can select the tests the change touches:
 
-- `NO_MISTAKES_BASE_SHA` - the merge-base the run's diff is measured from.
-- `NO_MISTAKES_CHANGED_FILES` - the changed, non-deleted paths against that base, newline-separated and repository-relative.
+- `NO_MISTAKES_BASE_SHA` - the commit the changes are measured from: the merge-base in weak mode, the head the resumed run validated on a resumed run.
+- `NO_MISTAKES_CHANGED_FILES` - the changed paths, newline-separated and repository-relative: the changed, non-deleted paths against the merge-base in weak mode, the fix's files on a resumed run, the renamed files in the Document step.
 
 ```yaml
 test:
@@ -383,13 +415,24 @@ Browser-test command the Test step runs after `commands.test`. Run via the platf
 | Type | `string` |
 | Default | Empty (no browser tests run, and Review does not ask about browser coverage) |
 
-It runs like `commands.test` (a non-zero exit is one `error` finding and parks the Test step) with one extra environment variable:
+It runs like `commands.test` (a non-zero exit is one `error` finding and parks the Test step) with extra environment variables:
 
 - `NO_MISTAKES_SCREENSHOT_DIR` - an empty directory, `<run evidence dir>/screenshots`, outside the worktree, so screenshots never enter the branch.
+- `NO_MISTAKES_COVERAGE_DIR` - an empty directory for the coverage record below.
+- `NO_MISTAKES_BROWSER_TESTS` - set only when the run selects tests: newline-separated test ids or test files (a file means every test in it). Run exactly those; an entry that matches nothing should fail. Unset means run everything.
+- `NO_MISTAKES_BROWSER_LIST=1` - list mode: write `plan.json` for the whole suite, run nothing, start nothing, exit 0.
 
 Each visual check saves its screenshot there (`.png`, `.jpg`, `.jpeg`, or `.webp`) with its one-line expectation in a sibling text file of the same name, for example `checkout-total.png` and `checkout-total.txt` holding `the cart total reads $42.00`. Each test should assert its own result and run on its own; the expectation is only for what a test cannot assert. The [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step then judges every saved image against its expectation, and an image without one parks that step. Screenshots are published with the run's other evidence (see [`test.evidence`](#testevidence)).
 
 When set, Review is also asked to report user-facing behavior that no browser test covers.
+
+**Coverage record (optional, NM-D3).** A harness that records coverage writes into `NO_MISTAKES_COVERAGE_DIR`:
+
+- `plan.json`, before the first test: `{"version":1,"tests":[{"id":"<file>::<title>","file":"<test file>"}]}`, the tests this invocation runs, in order;
+- `startup.json`, before the first test: `{"version":1,"sources":[...]}`, the repository files loaded before the first test (server start-up);
+- `tests/<name>.json` per finished test, written atomically as it finishes: `{"version":1,"id","file","status":"passed"|"failed","complete":true|false,"sources":[...]}`, where `sources` are the repository-relative files whose code ran during that test, browser and server side, mapped through source maps, and `complete` is false when the harness could not attribute the test fully.
+
+Browser tests run one at a time so each record is that test's alone. The record is the browser tests' results ledger (a timeout keeps every finished test) and the run's coverage map. A [resumed run](/no-mistakes/reference/global-config/#resume_after_fix) lists the suite (`NO_MISTAKES_BROWSER_LIST=1`) and runs only: the tests that executed a file the fix changed, every test in a changed test file, and every test without a clean, complete pass. It runs every browser test when the previous run left no map or the suite cannot be listed, or when the fix changes a file the record cannot see (anything but `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts` - stylesheets, migrations, config, `package.json`, lockfiles), a file loaded at start-up, or a product file no test executed. Unit test files (`*.test.*`, `*.spec.*`, `__tests__/`) and `.d.ts` files never select a browser test. With no test affected, the browser command does not run. A harness that writes no record works unchanged: every resumed run then runs every browser test.
 
 ```yaml
 commands:
@@ -423,18 +466,20 @@ commands:
   lint: "npx eslint {files}"
 ```
 
-A literal `{files}` is replaced with the branch's changed files that still exist, each quoted as one shell word for the platform shell; with no such file the prong is skipped. Without `{files}` the command runs exactly as written. A non-zero exit parks the step with a warning finding that carries the command output; the coding agent fixes the reported issues, commits, and re-attaches. The [Document step](/no-mistakes/reference/pipeline-steps/#document) re-runs it on any code file its edits touch.
+A literal `{files}` is replaced with the branch's changed files that still exist, each quoted as one shell word for the platform shell, and the command runs once per batch of [`commands.batch_size`](#commandsbatch_size) files with a results ledger; with no such file the prong is skipped. A [resumed run](/no-mistakes/reference/global-config/#resume_after_fix) checks only the fix's files and the files without a pass in the previous run. Without `{files}` the command runs exactly as written. A non-zero exit parks the step with a warning finding that carries the command output; the coding agent fixes the reported issues, commits, and re-attaches. The [Document step](/no-mistakes/reference/pipeline-steps/#document) re-runs it on the edited code files after a function rename.
 
-The Lint step runs configured commands only, and no agent lints, formats, or fixes anything. When both `commands.lint_program` and `commands.lint` are empty, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint); lint runs configured commands only`.
+The Lint step runs configured commands only, and no agent lints, formats, or fixes anything. When `commands.lint_program`, `commands.lint`, and `commands.format` are all empty, the step is skipped with the reason `no lint command configured (commands.lint_program, commands.lint, commands.format); lint runs configured commands only`.
 
 ### commands.format
 
-Formatter command the Push step runs before it commits any uncommitted changes left in the run worktree.
+Formatter the [Lint step](/no-mistakes/reference/pipeline-steps/#lint) runs as a check, after the per-file prong. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
 
 | | |
 | --- | --- |
 | Type | `string` |
-| Default | Empty (no push-step formatter) |
+| Default | Empty (no formatting check) |
+
+Either a writing formatter (`gofmt -w .`, `prettier --write .`) or a check that exits non-zero (`prettier --check .`) works. Every file the command changes is restored and the step parks naming those files; a non-zero exit parks naming the exit code. No Mistakes never commits formatter output: the coding agent formats, commits, and re-attaches. `gofmt -l .` alone exits 0 and changes nothing, so it never fails; use `test -z "$(gofmt -l .)"` for a listing check.
 
 ### document.instructions
 
@@ -655,7 +700,7 @@ protected_paths:
 
 Patterns use the same syntax as [`ignore_patterns`](#ignore_patterns). Empty or malformed rules fail config loading. Commit this setting to the default branch to enable it; a pushed branch cannot add, remove, or replace the trusted policy for its own run.
 
-Before staging the Document step's commit or a Push leftover commit, the pipeline checks the index and worktree for dirty protected paths. This includes staged and unstaged modifications, deletions, both ends of renames, and individual untracked files inside new directories. A match refuses the entire commit and parks the step at an operator approval gate naming the path and rule. The index and all working files stay as they were; nothing is restored, unstaged, discarded, or partially committed. The Push check also covers formatter changes and residue from earlier steps. [Daemon & Worktrees](/no-mistakes/concepts/daemon/#what-it-does) owns retention across terminal cleanup and crash recovery.
+Before staging the Document step's commit, the pipeline checks the index and worktree for dirty protected paths. This includes staged and unstaged modifications, deletions, both ends of renames, and individual untracked files inside new directories. A match refuses the entire commit and parks the step at an operator approval gate naming the path and rule. The index and all working files stay as they were; nothing is restored, unstaged, discarded, or partially committed. [Daemon & Worktrees](/no-mistakes/concepts/daemon/#what-it-does) owns retention across terminal cleanup and crash recovery.
 
 A protected-path refusal always requires an explicit response, including under AXI `--yes` and TUI yolo mode, and automatic gate reconciliation cannot clear it. Approval is rejected because it would skip unfinished work: inspect and resolve the reported edit, then use `no-mistakes axi respond --action retry` to re-run the step, including its commit and publication. Retry hands nothing to an agent. Skip and abort stay available.
 
@@ -763,7 +808,7 @@ Override the commit subject template for the Document step's commits in this rep
 
 The value follows the [global `commit.fix_message` template syntax and validation rules](/no-mistakes/reference/global-config/#commitfix_message).
 That includes the 1,024-byte template limit, 16-placeholder limit, 4,096-byte summary and rendered-subject limits, and rejection of bidi and invisible Unicode format characters.
-Only the Document step's commits use it; no other step's agent may commit. It does not apply to the Push step's commit of leftover changes.
+Only the Document step's commits use it; no other step commits.
 
 This non-executing field is read from the pushed branch, so a branch can adopt its own commit-subject convention without enabling `allow_repo_commands`.
 To apply a machine-local convention without adding it to the repository, see global [`repository_overrides`](/no-mistakes/reference/global-config/#repository_overrides).

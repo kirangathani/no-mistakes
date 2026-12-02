@@ -25,6 +25,15 @@ type ReviewStep struct {
 func (s *ReviewStep) Name() types.StepName { return types.StepReview }
 
 func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
+	outcome, err := s.execute(sctx)
+	if err == nil {
+		// Only an interrupted attempt needs its journal.
+		finishJournal(journalPath(sctx.EvidenceDir, s.Name()))
+	}
+	return outcome, err
+}
+
+func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	planSection, err := verificationPlanPromptSection(sctx)
 	if err != nil {
 		return nil, err
@@ -37,7 +46,12 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// A run resuming the previous one after the coding agent's fix reviews only
 	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
 	// the change was reviewed there.
-	fixCommitReview := sctx.Resume.StepRan(types.StepReview)
+	//
+	// A run resuming an interrupted run on the same head has no fix: its
+	// review covers the whole change again, keeping the interrupted
+	// attempt's journal (agent_progress.go). Scoping it to the empty fix
+	// would approve a head nobody reviewed.
+	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
 	if fixCommitReview {
 		baseSHA = sctx.Resume.PrevHead
 		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
@@ -51,6 +65,9 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
 	if fixCommitReview {
 		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		if len(sctx.Resume.MergeCommits) > 0 {
+			reviewScope += "; for each merge of the base, only its conflict resolution"
+		}
 	}
 
 	// Bounded workload size (changed files + net lines) for local telemetry, so
@@ -83,11 +100,19 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// ignore-filtered subset decides whether there is anything to review, while
 	// trusted path instructions are selected against the complete set (see
 	// matchPathInstructions).
-	changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
-	if err != nil {
-		return nil, fmt.Errorf("get changed files: %w", err)
+	var changed []string
+	if fixCommitReview && len(sctx.Resume.MergeCommits) > 0 {
+		// PrevHead..HEAD also holds everything the merge brought in from the
+		// base; the fix's own commits and each merge's resolution are what
+		// this review covers (NM-F3).
+		changed = sctx.Resume.ReviewFiles
+	} else {
+		changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
+		if err != nil {
+			return nil, fmt.Errorf("get changed files: %w", err)
+		}
+		changed = changedPathList(changedFiles)
 	}
-	changed := changedPathList(changedFiles)
 
 	reviewable := reviewablePaths(changed, sctx.Config.IgnorePatterns)
 	if len(reviewable) == 0 {
@@ -110,6 +135,21 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// executor's no-write guard fails the step if it does.
 	sctx.Log("reviewing changes...")
 
+	// The progress journal (agent_progress.go): an attempt resuming one a
+	// dropped connection interrupted keeps the files it already judged.
+	journal, journalLines := startJournal(sctx, s.Name())
+	judged := reviewJournalEntries(journalLines, reviewable)
+	coverageTargets := reviewable
+	if len(judged) > 0 {
+		sctx.Log(fmt.Sprintf("resuming an interrupted review: %d of %d file(s) were already judged in its journal", len(judged), len(reviewable)))
+		coverageTargets = nil
+		for _, p := range reviewable {
+			if _, ok := judged[p]; !ok {
+				coverageTargets = append(coverageTargets, p)
+			}
+		}
+	}
+
 	// The review turn (initial and every post-fix rereview) carries the intent
 	// conformance obligation: when the intent is authoritative acceptance
 	// criteria (explicit --intent), a change that contradicts it must park via
@@ -131,7 +171,7 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx)
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -260,7 +300,7 @@ Risk assessment (after listing all findings):
 		reviewScope,
 		sctx.Repo.DefaultBranch,
 		ignorePatterns,
-		reviewCoverageSection(reviewable),
+		reviewCoverageSection(coverageTargets),
 		historySection,
 		pathInstructions,
 		agent.MemoryFilesRule,
@@ -340,7 +380,9 @@ Risk assessment (after listing all findings):
 	// A large change's first round takes the deep review (review_deep.go),
 	// which returns an ordinary review payload or falls back here.
 	deepDone := false
-	if deepReviewApplies(sctx, reviewable, workload, convDir) {
+	// A resumed attempt continues the single review from its journal; the
+	// deep review's parallel turns keep no journal.
+	if len(judged) == 0 && sctx.Interruptions == 0 && deepReviewApplies(sctx, reviewable, workload, convDir) {
 		deep, ok, err := s.deepReview(sctx, deepReviewInput{
 			baseSHA:        baseSHA,
 			reviewable:     reviewable,
@@ -368,6 +410,10 @@ Risk assessment (after listing all findings):
 		}
 		sctx.Log(fmt.Sprintf("review analyzer findings rejected (%s); rerunning the review (attempt %d of %d)", strings.ReplaceAll(err.Error(), "\n", "; "), attempt+1, reviewAnalyzerMaxAttempts))
 		opts.Prompt = turnPrompt + reviewRetryNote(err)
+	}
+
+	if len(judged) > 0 {
+		mergeReviewJournal(&findings, judged, reviewable)
 	}
 
 	// The handoff reports leave with the findings payload: normalized here so
@@ -859,5 +905,19 @@ Fix-commit review:
 - Report only problems these commits introduce or cause, including breakage in code that calls, or is called by, what they changed.
 - Never report pre-existing issues elsewhere in the change or the codebase.
 - The previous review's findings are history (the superseded review rounds above): re-raise one only if these commits fail to fix it or reintroduce it.
-`, sctx.Resume.FromRunID, sctx.Resume.PrevHead)
+`, sctx.Resume.FromRunID, sctx.Resume.PrevHead) + mergeCommitReviewClause(sctx)
+}
+
+// mergeCommitReviewClause scopes the review of a fix that merged the base
+// (NM-F3): a merge is reviewed by its conflict resolution alone, never by
+// what it brought in, which the base already reviewed.
+func mergeCommitReviewClause(sctx *pipeline.StepContext) string {
+	merges := sctx.Resume.MergeCommits
+	if len(merges) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(`- The fix merged the base branch into this branch in merge commit(s) %s. For each one, review ONLY its conflict resolution: run `+"`git show --remerge-diff <merge>`"+`, which shows what the merge changed beyond git's own automatic merge (an empty output means a clean merge with nothing to review). Never review the changes a merge brought in from the base branch.
+- Review the fix's other commits in full: `+"`git log -p --first-parent --no-merges %s..%s`"+`.
+- The changed files below are this scope: the files those commits changed and the files each merge's resolution changed.
+`, strings.Join(merges, ", "), sctx.Resume.PrevHead, sctx.Run.HeadSHA)
 }

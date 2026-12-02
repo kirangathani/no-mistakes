@@ -1253,7 +1253,7 @@ func newAxiRespondCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVar(&action, "action", "", "approve | retry | skip (required); retry applies only to a protected-path refusal or leftover Test work")
+	cmd.Flags().StringVar(&action, "action", "", "approve | retry | skip (required); retry applies only to a protected-path refusal or a timed-out command")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
 	cmd.Flags().StringVar(&reason, "reason", "", "exception reason preserved with Test approval (with --action approve)")
 	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "approve subsequent gates that hold no actionable findings, until a gate the coding agent must fix, a decision point, or an outcome; protected-path refusals require an explicit response")

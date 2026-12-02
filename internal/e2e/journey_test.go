@@ -192,7 +192,7 @@ func runHappyPath(t *testing.T, agentName string) {
 	assertEmptyDiffAfterRebaseRun(t, h)
 	assertIgnoredOnlyRun(t, h)
 	assertAgentEditCommitRun(t, h)
-	assertFormatFailureWarningRun(t, h)
+	assertFormatterIsALintCheckRun(t, h)
 	assertNonEmptyDiffAfterRebaseRun(t, h)
 	assertRebaseConflictRun(t, h)
 
@@ -1075,7 +1075,7 @@ func assertEmptyDiffAfterRebaseRun(t *testing.T, h *Harness) {
 func assertAgentEditCommitRun(t *testing.T, h *Harness) {
 	t.Helper()
 	formatScript := filepath.Join(h.BinDir, "nm-format-e2e")
-	if err := os.WriteFile(formatScript, []byte("#!/bin/sh\nprintf formatted > formatted-by-push.txt\n"), 0o755); err != nil {
+	if err := os.WriteFile(formatScript, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write e2e formatter: %v", err)
 	}
 	h.CommitChange("agent-edits", "agent-edits.txt", "feature before agent\n", "add agent-edits branch")
@@ -1087,7 +1087,7 @@ func assertAgentEditCommitRun(t *testing.T, h *Harness) {
 		t.Fatalf("agent-edits run did not complete: status=%s error=%v", run.Status, deref(run.Error))
 	}
 	if run.HeadSHA == originalHead {
-		t.Fatalf("expected the Document edit and push-step formatter output to be committed, head remained %s", run.HeadSHA)
+		t.Fatalf("expected the Document edit to be committed, head remained %s", run.HeadSHA)
 	}
 	assertPushedHead(t, run.HeadSHA, h.UpstreamBranchSHA("agent-edits"))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1100,12 +1100,13 @@ func assertAgentEditCommitRun(t *testing.T, h *Harness) {
 	if strings.TrimSpace(string(gateBranchSHA)) != run.HeadSHA {
 		t.Fatalf("agent-edits gate branch SHA = %s, want run head %s", strings.TrimSpace(string(gateBranchSHA)), run.HeadSHA)
 	}
-	message, err := h.runGit(ctx, h.UpstreamDir, "log", "-1", "--format=%s", "refs/heads/agent-edits")
+	// The only pipeline commit is the Document step's: Push commits nothing.
+	parent, err := h.runGit(ctx, h.UpstreamDir, "rev-parse", "refs/heads/agent-edits^")
 	if err != nil {
-		t.Fatalf("read agent-edits upstream commit message: %v\n%s", err, message)
+		t.Fatalf("read agent-edits upstream parent: %v\n%s", err, parent)
 	}
-	if strings.TrimSpace(string(message)) != "no-mistakes: commit formatter output" {
-		t.Fatalf("agent-edits upstream commit message = %q", strings.TrimSpace(string(message)))
+	if strings.TrimSpace(string(parent)) != originalHead {
+		t.Fatalf("agent-edits carries more than the Document commit: parent %s, want %s", strings.TrimSpace(string(parent)), originalHead)
 	}
 	contents, err := h.runGit(ctx, h.UpstreamDir, "show", "refs/heads/agent-edits:agent-edit.md")
 	if err != nil {
@@ -1114,34 +1115,39 @@ func assertAgentEditCommitRun(t *testing.T, h *Harness) {
 	if string(contents) != "agent edited\n" {
 		t.Fatalf("agent-edit.md contents = %q", string(contents))
 	}
-	formatted, err := h.runGit(ctx, h.UpstreamDir, "show", "refs/heads/agent-edits:formatted-by-push.txt")
-	if err != nil {
-		t.Fatalf("read formatted file from upstream: %v\n%s", err, formatted)
-	}
-	if string(formatted) != "formatted" {
-		t.Fatalf("formatted-by-push.txt contents = %q", string(formatted))
-	}
 }
 
-func assertFormatFailureWarningRun(t *testing.T, h *Harness) {
+// assertFormatterIsALintCheckRun: a formatter that would change a file parks
+// Lint naming it, the change is never committed, and skipping the gate
+// publishes the head without it.
+func assertFormatterIsALintCheckRun(t *testing.T, h *Harness) {
 	t.Helper()
-	h.CommitChange("format-fails", "format-fails.txt", "feature with failing formatter\n", "add format-fails branch")
-	config := "ignore_patterns:\n  - '*.generated.go'\n  - 'vendor/**'\ncommands:\n  format: \"exit 1\"\n"
-	h.CommitChange("format-fails", ".no-mistakes.yaml", config, "configure failing formatter")
-	h.PushToGate("format-fails")
-	run := h.WaitForRun("format-fails", 60*time.Second)
-	if run.Status != types.RunCompleted {
-		t.Fatalf("format-fails run did not complete: status=%s error=%v", run.Status, deref(run.Error))
+	formatScript := filepath.Join(h.BinDir, "nm-format-writes-e2e")
+	if err := os.WriteFile(formatScript, []byte("#!/bin/sh\nprintf formatted > formatted-by-lint.txt\n"), 0o755); err != nil {
+		t.Fatalf("write e2e formatter: %v", err)
 	}
-	assertPushedHead(t, run.HeadSHA, h.UpstreamBranchSHA("format-fails"))
-	logPath := filepath.Join(h.NMHome, "logs", run.ID, "push.log")
-	logData, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read format-fails push log: %v", err)
+	h.CommitChange("format-check", "format-check.txt", "feature with an unformatted file\n", "add format-check branch")
+	config := "ignore_patterns:\n  - '*.generated.go'\n  - 'vendor/**'\ncommands:\n  format: \"nm-format-writes-e2e\"\n"
+	head := h.CommitChange("format-check", ".no-mistakes.yaml", config, "configure a writing formatter")
+	h.PushToGate("format-check")
+	run := waitForStepStatus(t, h, "format-check", types.StepLint, types.StepStatusAwaitingApproval, 60*time.Second)
+	lintStep, ok := findStep(run.Steps, types.StepLint)
+	if !ok || lintStep.FindingsJSON == nil {
+		t.Fatal("expected the format check to record findings")
 	}
-	logText := string(logData)
-	if !strings.Contains(logText, "warning") || !strings.Contains(logText, "format") {
-		t.Fatalf("expected failing formatter warning in push log, got: %s", logText)
+	if !strings.Contains(*lintStep.FindingsJSON, "would change 1 file(s): formatted-by-lint.txt") {
+		t.Fatalf("format check findings = %s", *lintStep.FindingsJSON)
+	}
+	h.Respond(run.ID, types.StepLint, types.ActionSkip)
+	completed := h.WaitForRun("format-check", 60*time.Second)
+	if completed.Status != types.RunCompleted {
+		t.Fatalf("format-check run did not complete after skip: status=%s error=%v", completed.Status, deref(completed.Error))
+	}
+	assertPushedHead(t, completed.HeadSHA, h.UpstreamBranchSHA("format-check"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if out, err := h.runGit(ctx, h.UpstreamDir, "cat-file", "-e", "refs/heads/format-check:formatted-by-lint.txt"); err == nil {
+		t.Fatalf("formatter output reached the pushed branch (head %s, original %s): %s", completed.HeadSHA, head, out)
 	}
 }
 

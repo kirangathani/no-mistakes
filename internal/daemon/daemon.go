@@ -439,6 +439,11 @@ func recoverOnStartup(d *db.DB, p *paths.Paths, mgr *RunManager, layout *worktre
 	preserveStaleRunHeads(d, p, preserved)
 
 	staleStarted := time.Now()
+	// A restart interrupts whatever step was running; recording it lets a
+	// later run on the same head resume there instead of starting over.
+	if err := d.MarkActiveRunsInterrupted(preserved); err != nil {
+		slog.Warn("failed to record interrupted steps", "error", err)
+	}
 	count, err := d.RecoverStaleRunsExcept("daemon crashed during execution", preserved)
 	if err != nil {
 		slog.Error("failed to recover stale runs", "error", err)

@@ -8,16 +8,6 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
-// fixCommitFiles lists the files the coding agent's fix commit(s) changed:
-// everything between the head the resumed run validated and this head.
-func fixCommitFiles(sctx *pipeline.StepContext) ([]string, error) {
-	out, err := stepGitRunRaw(sctx, "diff", "--name-only", "-z", "--no-renames", sctx.Resume.PrevHead+".."+sctx.Run.HeadSHA)
-	if err != nil {
-		return nil, err
-	}
-	return changedPathList(out), nil
-}
-
 // fixCommitProductFiles is the subset of the fix commit's files that can
 // change behavior: not documentation, and not a whitespace-only edit - except
 // in a file where whitespace is syntax (Python, YAML, Makefiles), which always

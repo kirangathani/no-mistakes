@@ -162,7 +162,7 @@ When yolo mode is on, the footer changes from `y yolo` to `y end yolo`.
 | Key | Action |
 |---|---|
 | `a` | Approve - continue to next step |
-| `r` | Retry - re-run the step, at a protected-path refusal or leftover Test work only |
+| `r` | Retry - re-run the step, at a protected-path refusal or a timed-out command only |
 | `s` | Skip - skip this step and continue |
 | `x` | Abort - press twice to confirm (first press shows warning) |
 | `o` | Open PR URL in browser (when available) |

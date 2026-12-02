@@ -75,7 +75,7 @@ func publishRunEvidence(sctx *pipeline.StepContext) *evidenceLinks {
 		// with none of the bounding or home-path redaction the deliberate
 		// PR-body rendering applies. The name comes from the package that owns
 		// the location, so the two cannot drift.
-		ExcludeDirs:       []string{reviewqa.DirName},
+		ExcludeDirs:       []string{reviewqa.DirName, agentProgressDirName},
 		Message:           fmt.Sprintf("no-mistakes: evidence for %s (run %s)", branch, sctx.Run.ID),
 		ForbiddenBranches: []string{branch, sctx.Repo.DefaultBranch},
 	})

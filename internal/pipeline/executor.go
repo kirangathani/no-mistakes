@@ -63,6 +63,9 @@ type Executor struct {
 	// only after that confirmation.
 	resume          *ResumeContext
 	resumeConfirmed bool
+	// interrupt holds the network-drop seams (interrupt.go); zero values
+	// mean the production probe and timings.
+	interrupt interruptSeams
 
 	mu                     sync.Mutex
 	approvalCh             chan approvalResponse // buffered channel for approval responses
@@ -222,7 +225,7 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 	}
 	if action == types.ActionRetry && !e.waitingRetryAllowed {
 		e.mu.Unlock()
-		return fmt.Errorf("retry applies only to a protected-path refusal or to leftover Test work; %s", types.FixActionRemoved)
+		return fmt.Errorf("retry applies only to a protected-path refusal or to a timed-out command; %s", types.FixActionRemoved)
 	}
 	e.waiting = false
 	e.mu.Unlock()
@@ -286,6 +289,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, step.Name(), string(types.StepStatusSkipped), "", "", nil)
 			continue
 		}
+		if carried, err := e.carryInterruptedRunStep(run, repo, step, sr); err != nil {
+			return e.failRun(run, repo, err, ctx)
+		} else if carried {
+			continue
+		}
 		state, err := e.durableExecutionState(sr.ID)
 		if err != nil {
 			return e.failRun(run, repo, fmt.Errorf("restore step %s execution state: %w", step.Name(), err), ctx)
@@ -295,7 +303,7 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 			return e.failRun(run, repo, err, ctx)
 		}
 		if step.Name() == types.StepRebase {
-			e.confirmResume(run)
+			e.confirmResume(ctx, run, workDir)
 		}
 		if skipRemaining {
 			// Mark all subsequent steps as skipped
@@ -993,7 +1001,7 @@ rounds:
 		reviewStartingHeadSHA := run.HeadSHA
 		sctx.ReviewStartingHeadSHA = reviewStartingHeadSHA
 		sctx.FirstReviewRound = stepName == types.StepReview && roundNum == 0 && !state.recovered && !state.reentering && !sctx.FinalizingAnswers
-		outcome, err := step.Execute(sctx)
+		outcome, err := e.executeInterruptible(ctx, step, sctx)
 		if refusal := ProtectedPathOutcome(err); refusal != nil {
 			outcome, err = refusal, nil
 		}
@@ -2031,17 +2039,23 @@ func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir strin
 }
 
 // confirmResume keeps the resume only when this run's base check verified the
-// same base tip the previous run did; a moved base validates everything.
-func (e *Executor) confirmResume(run *db.Run) {
+// same base tip the previous run did, or a moved one the fix merged
+// (confirmResumeScope); anything else validates everything.
+func (e *Executor) confirmResume(ctx context.Context, run *db.Run, workDir string) {
 	if e.resume == nil {
 		return
 	}
 	facts, err := e.db.GetRunResumeFacts(run.ID)
-	if err != nil || facts == nil || facts.BaseTipSHA == "" || facts.BaseTipSHA != e.resume.BaseTip {
-		slog.Info("base moved or unverified; not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID)
+	baseTip := ""
+	if err == nil && facts != nil {
+		baseTip = facts.BaseTipSHA
+	}
+	if reason := confirmResumeScope(ctx, workDir, e.resume, baseTip, run.HeadSHA); reason != "" {
+		slog.Info("not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID, "reason", reason)
 		e.resume = nil
 		return
 	}
+	e.resume.PrevEvidenceDir = e.runEvidenceDir(e.resume.FromRunID)
 	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID); err != nil {
 		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
 	}

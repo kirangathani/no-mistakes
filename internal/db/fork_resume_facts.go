@@ -23,8 +23,15 @@ CREATE TABLE IF NOT EXISTS run_resume_facts (
 `
 
 func migrateForkResumeFacts(sqlDB *sql.DB) error {
-	_, err := sqlDB.Exec(forkResumeFactsSQL)
-	return err
+	if _, err := sqlDB.Exec(forkResumeFactsSQL); err != nil {
+		return err
+	}
+	// interrupted_step (NM-I3): the step a network drop or a daemon restart
+	// cut short, so a later run on the same head resumes there.
+	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN interrupted_step TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
+		return err
+	}
+	return nil
 }
 
 // RunResumeFacts is one run's fence inputs.
@@ -34,6 +41,8 @@ type RunResumeFacts struct {
 	SkipsJSON        string
 	BaseTipSHA       string
 	ResumedFromRunID string
+	// InterruptedStep is the step the run was cut short in, or "".
+	InterruptedStep string
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
@@ -64,13 +73,41 @@ func (d *DB) SetRunResumedFrom(runID, fromRunID string) error {
 	return nil
 }
 
+// SetRunInterruptedStep records the step a network drop or a daemon restart
+// cut the run short in (NM-I3).
+func (d *DB) SetRunInterruptedStep(runID, step string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET interrupted_step = ? WHERE run_id = ?`, step, runID); err != nil {
+		return fmt.Errorf("record interrupted step: %w", err)
+	}
+	return nil
+}
+
+// MarkActiveRunsInterrupted records, for every run still pending or running
+// and not in preserved, the step it was running, before daemon recovery fails
+// those runs: a restart is an interruption, and a later run on the same head
+// resumes that step (NM-I3).
+func (d *DB) MarkActiveRunsInterrupted(preserved map[string]struct{}) error {
+	exclusion, args := recoveryExclusionClause(preserved)
+	_, err := d.sql.Exec(`
+UPDATE run_resume_facts SET interrupted_step = (
+    SELECT s.step_name FROM step_results s
+     WHERE s.run_id = run_resume_facts.run_id AND s.status = 'running'
+     LIMIT 1)
+ WHERE run_id IN (SELECT id FROM runs WHERE status IN ('pending', 'running')`+exclusion+`)
+   AND EXISTS (SELECT 1 FROM step_results s WHERE s.run_id = run_resume_facts.run_id AND s.status = 'running')`, args...)
+	if err != nil {
+		return fmt.Errorf("mark interrupted runs: %w", err)
+	}
+	return nil
+}
+
 // GetRunResumeFacts returns a run's facts, or nil when none were recorded
 // (a run an older daemon started).
 func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
-		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfigSHA, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID)
+		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step FROM run_resume_facts WHERE run_id = ?`, runID,
+	).Scan(&f.RunID, &f.TrustedConfigSHA, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

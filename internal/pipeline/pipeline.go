@@ -45,6 +45,13 @@ type StepContext struct {
 	// agent's fix commit (resume.go); steps then re-check only what the fix
 	// affects. Nil means validate everything.
 	Resume *ResumeContext
+	// Interruptions counts this execution's earlier attempts that a network
+	// drop cut short (interrupt.go). When it is non-zero the step resumes
+	// from the progress those attempts recorded instead of starting over.
+	Interruptions int
+	// Memo holds what a step records for its own later attempts within one
+	// execution, such as the Document step's pre-turn tree.
+	Memo map[string]string
 	// FinalizingAnswers is true when re-executing after a types.ActionAnswer
 	// response: every question the reviewer left open has been answered, and
 	// the step resumes the SAME reviewer session with those answers so it can

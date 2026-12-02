@@ -178,8 +178,8 @@ func normalizeReviewedPath(value string) string {
 // assertPipelineHeadContinuity fails closed when the worktree HEAD is no longer
 // equal to or a descendant of the head the pipeline itself last recorded
 // (sctx.Run.HeadSHA). Every repository gate and every post-review core step
-// calls this guard at entry, and commitAgentFixes calls it around commits that
-// advance the recorded head.
+// calls this guard at entry, and commitPipelineChanges calls it before the
+// Document step's commit advances the recorded head.
 //
 // The pipeline advances HEAD only through its own commits, each of which updates
 // sctx.Run.HeadSHA in lockstep. If HEAD has diverged from that recorded head -
@@ -198,8 +198,8 @@ func normalizeReviewedPath(value string) string {
 // deliberately compares the *recorded* head against the *live* worktree HEAD
 // (git.HeadSHA); it never derives the anchor from the mutable worktree, which
 // would be circular and defeatable. Because the guard runs at every repository
-// gate and post-review core-step entry, and at the very top of commitAgentFixes
-// before any commit that would advance sctx.Run.HeadSHA, the next pipeline
+// gate and post-review core-step entry, and at the very top of
+// commitPipelineChanges before any commit that would advance sctx.Run.HeadSHA, the next pipeline
 // boundary after a clobber is caught while the anchor is still the pre-clobber
 // pipeline head. The anchor can never advance into a clobbered lineage without
 // first passing this check.
@@ -259,12 +259,9 @@ func assertPipelineHeadContinuity(sctx *pipeline.StepContext, stepName types.Ste
 // and the directory is removed afterwards, so nothing persists in the
 // repository, the user's configuration, or the daemon's environment.
 //
-// Reach is deliberately narrow. Only commitAgentFixes (Review, Test, Document,
-// Lint, and an operator-authorized repository gate repair) and the Push step's
-// leftover-worktree commit route here. These are the two routes that commit the
-// pipeline's own agent and formatter output.
-// CI repair commits, the generic git runner, and every user-authored commit keep
-// hook verification; the core pipeline and repository gates remain the
+// Reach is deliberately narrow: only the Document step's commit of its verified
+// edits routes here, the one commit of pipeline output. Every other commit
+// keeps hook verification; the core pipeline and repository gates remain the
 // authoritative quality checks for what these commits contain.
 func commitPipelineCorrection(ctx context.Context, workDir, message string, logf func(string)) error {
 	return commitPipelineCorrectionWithCleanup(ctx, workDir, message, logf, os.RemoveAll)
@@ -300,10 +297,8 @@ func commitPipelineCorrectionWithCleanup(
 	return commitErr
 }
 
-// stagedChangesPresent is the handoff between catch-all staging and commit.
-// Worktree status can become stale when an agent completes a rebase itself, or
-// can report dirt that `git add -A` cannot put in the superproject index. Only
-// the staged index answers whether a correction commit is actually required.
+// stagedChangesPresent is the handoff between staging and commit: only the
+// staged index answers whether a commit is actually required.
 func stagedChangesPresent(gitRun gitRunner) (bool, error) {
 	staged, err := gitRun("diff", "--cached", "--name-only", "-z")
 	if err != nil {
@@ -312,40 +307,21 @@ func stagedChangesPresent(gitRun gitRunner) (bool, error) {
 	return staged != "", nil
 }
 
-func commitAgentFixes(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) error {
-	_, err := commitAgentFixesWithResult(sctx, stepName, summary, fallbackSummary)
-	return err
-}
-
-func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
-	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, true)
-}
-
 // commitStagedEdits commits only what the caller already staged. The Document
 // step stages exactly its agent's verified edits, so files an earlier command
 // left in the worktree are never committed with them.
 func commitStagedEdits(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
-	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary, false)
+	return commitPipelineChanges(sctx, stepName, summary, fallbackSummary)
 }
 
-func commitPipelineChanges(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string, stageAll bool) (bool, error) {
+func commitPipelineChanges(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
 	ctx := sctx.Ctx
 	if err := assertPipelineHeadContinuity(sctx, stepName); err != nil {
 		return false, err
 	}
-	var changed bool
-	if stageAll {
-		status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
-		if err != nil {
-			return false, fmt.Errorf("check %s changes: %w", stepName, err)
-		}
-		changed = strings.TrimSpace(status) != ""
-	} else {
-		staged, err := stagedChangesPresent(func(args ...string) (string, error) { return git.Run(ctx, sctx.WorkDir, args...) })
-		if err != nil {
-			return false, fmt.Errorf("check %s changes: %w", stepName, err)
-		}
-		changed = staged
+	changed, err := stagedChangesPresent(func(args ...string) (string, error) { return git.Run(ctx, sctx.WorkDir, args...) })
+	if err != nil {
+		return false, fmt.Errorf("check %s changes: %w", stepName, err)
 	}
 	if !changed {
 		sctx.Log("no agent changes to commit")
@@ -364,11 +340,6 @@ func commitPipelineChanges(sctx *pipeline.StepContext, stepName types.StepName, 
 	commitMessage, err := sctx.Config.Commit.RenderFixMessageForBranch(stepName, summary, sctx.Run.Branch)
 	if err != nil {
 		return false, fmt.Errorf("render %s fix commit message: %w", stepName, err)
-	}
-	if stageAll {
-		if err := stagePipelineChanges(sctx); err != nil {
-			return false, fmt.Errorf("stage %s changes: %w", stepName, err)
-		}
 	}
 	headBeforeCommit, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {

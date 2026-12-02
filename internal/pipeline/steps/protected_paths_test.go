@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,47 +9,33 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-func TestProtectedPaths_AllAutomaticCommitPathsRefuseWithoutMutation(t *testing.T) {
+// The Document step's staging (stagePaths) is the one pipeline commit path; a
+// protected path refuses it with the index and worktree untouched.
+func TestProtectedPaths_DocumentStagingRefusesWithoutMutation(t *testing.T) {
 	t.Parallel()
-	for _, caller := range []struct {
-		name string
-		run  func(*pipeline.StepContext) error
-	}{
-		{"document", func(sctx *pipeline.StepContext) error {
-			return commitAgentFixes(sctx, types.StepDocument, "update docs", "")
-		}},
-		{"push", func(sctx *pipeline.StepContext) error {
-			_, err := (&PushStep{}).Execute(sctx)
-			return err
-		}},
-	} {
-		t.Run(caller.name, func(t *testing.T) {
-			t.Parallel()
-			dir, baseSHA, headSHA := setupGitRepo(t)
-			sctx := newTestContextWithDBRecords(t, &mockAgent{}, dir, baseSHA, headSHA, config.Commands{})
-			sctx.Config.ProtectedPaths = []string{"feature.txt"}
-			if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("unrelated residue"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			gitCmd(t, dir, "add", "feature.txt")
-			before := gitCmd(t, dir, "diff", "--cached")
-			err := caller.run(sctx)
-			if err == nil || !strings.Contains(err.Error(), "feature.txt") {
-				t.Fatalf("expected protected-path refusal, got %v", err)
-			}
-			if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
-				t.Errorf("HEAD advanced from %s to %s", headSHA, got)
-			}
-			if got := gitCmd(t, dir, "diff", "--cached"); got != before {
-				t.Errorf("refusal altered the index: %q", got)
-			}
-			if got, err := os.ReadFile(filepath.Join(dir, "feature.txt")); err != nil || string(got) != "unrelated residue" {
-				t.Errorf("refusal altered the worktree: %q, %v", got, err)
-			}
-		})
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	sctx := newTestContextWithDBRecords(t, &mockAgent{}, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Config.ProtectedPaths = []string{"feature.txt"}
+	if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("unrelated residue"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "feature.txt")
+	before := gitCmd(t, dir, "diff", "--cached")
+	err := stagePaths(sctx, []string{"feature.txt"})
+	var refusal *pipeline.ProtectedPathError
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "feature.txt") {
+		t.Fatalf("expected protected-path refusal, got %v", err)
+	}
+	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != headSHA {
+		t.Errorf("HEAD advanced from %s to %s", headSHA, got)
+	}
+	if got := gitCmd(t, dir, "diff", "--cached"); got != before {
+		t.Errorf("refusal altered the index: %q", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "feature.txt")); err != nil || string(got) != "unrelated residue" {
+		t.Errorf("refusal altered the worktree: %q, %v", got, err)
 	}
 }
 
@@ -94,7 +81,14 @@ func TestProtectedPaths_Staging(t *testing.T) {
 				gitCmd(t, dir, "mv", "feature.txt", tc.file)
 			}
 			before := gitCmd(t, dir, "diff", "--cached")
-			err := stagePipelineChanges(sctx)
+			paths := []string{tc.file}
+			switch tc.edit {
+			case "delete":
+				paths = []string{"feature.txt"}
+			case "rename":
+				paths = []string{"feature.txt", tc.file}
+			}
+			err := stagePaths(sctx, paths)
 			if tc.blocked {
 				if err == nil || !strings.Contains(err.Error(), "protected") {
 					t.Fatalf("expected protected-path error, got %v", err)
@@ -111,14 +105,5 @@ func TestProtectedPaths_Staging(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestProtectedPaths_UnreadableStatusFailsClosed(t *testing.T) {
-	t.Parallel()
-	sctx := newTestContext(t, &mockAgent{}, t.TempDir(), "", "", config.Commands{})
-	sctx.Config.ProtectedPaths = []string{"*.lock"}
-	if err := stagePipelineChanges(sctx); err == nil || !strings.Contains(err.Error(), "check protected_paths") {
-		t.Fatalf("unreadable git status did not fail closed: %v", err)
 	}
 }
