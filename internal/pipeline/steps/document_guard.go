@@ -114,27 +114,28 @@ func stagePaths(sctx *pipeline.StepContext, paths []string) error {
 	return nil
 }
 
-// runDocumentChecks re-runs the repository's own checks on the committed
-// document edits: the per-file lint on every code file whose comments or
-// names changed, and, when a function was renamed, the whole-program lint and
-// the related (or full) tests too. Any failure fails Docs; nothing is
-// published, and no earlier step re-runs.
+// runDocumentChecks re-runs the repository's own checks after a function
+// rename by the Document agent: the whole-program lint, the per-file lint on
+// the edited code files, and the related (or full) tests. Any failure fails
+// Docs; nothing is published, and no earlier step re-runs. Comment-only edits
+// run no checks.
 func runDocumentChecks(sctx *pipeline.StepContext, edits docsguard.Result) error {
-	if len(edits.CodeFiles) == 0 {
+	// Comment-only edits run nothing: the comment-stripped token stream is
+	// unchanged. Only a function rename re-runs the repository's checks.
+	if len(edits.Renames) == 0 {
 		return nil
 	}
 	if err := ensurePrepared(sctx, types.StepDocument); err != nil {
 		return fmt.Errorf("prepare document checks: %w", err)
 	}
 	var checks [][2]string
-	renamed := len(edits.Renames) > 0
-	if cmd := strings.TrimSpace(sctx.Config.Commands.LintProgram); cmd != "" && renamed {
+	if cmd := strings.TrimSpace(sctx.Config.Commands.LintProgram); cmd != "" {
 		checks = append(checks, [2]string{"whole-program lint", cmd})
 	}
 	if cmd := strings.TrimSpace(sctx.Config.Commands.Lint); cmd != "" {
 		checks = append(checks, [2]string{"per-file lint", strings.ReplaceAll(cmd, lintFilesPlaceholder, shellQuoteAll(edits.CodeFiles))})
 	}
-	if renamed {
+	{
 		cmd := strings.TrimSpace(sctx.Config.Commands.TestRelated)
 		if cmd == "" {
 			cmd = strings.TrimSpace(sctx.Config.Commands.Test)
