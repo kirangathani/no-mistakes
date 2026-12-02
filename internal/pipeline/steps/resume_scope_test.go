@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -125,6 +126,9 @@ func TestReviewStep_ResumeBeforeReviewRanReviewsTheWholeChange(t *testing.T) {
 // Section 3: after a lint pass in the previous run, the per-file prong checks
 // only the fix commit's files; after a lint failure it checks every file.
 func TestLintStep_ResumeScopesThePerFileProngToTheFixCommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
 	t.Parallel()
 	for _, tc := range []struct {
 		prevLint types.StepStatus
@@ -173,6 +177,9 @@ func fixRepo(t *testing.T, fix map[string]string) (dir, baseSHA, prevHead, headS
 // whitespace-significant file) carries the result; a product change re-runs
 // only the related tests, with the fix commit's files.
 func TestTestStep_ResumeCarriesOrScopesTheRerun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
 	t.Parallel()
 	for _, tc := range []struct {
 		name    string
