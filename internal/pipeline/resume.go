@@ -92,6 +92,25 @@ func encodeSkips(skips map[types.StepName]bool) string {
 	return string(encoded)
 }
 
+// trustedConfigIdentity names the trusted config the fence compares: the tree
+// entry of .no-mistakes.yaml at the default-branch commit the run read it
+// from. The commit itself would refuse every resume after an unrelated merge
+// to the default branch. A commit without the file has its own identity; an
+// unreadable one has none, which the fence always refuses.
+func trustedConfigIdentity(ctx context.Context, workDir, trustedSHA string) string {
+	if trustedSHA == "" {
+		return ""
+	}
+	entry, err := git.Run(ctx, workDir, "ls-tree", trustedSHA, "--", ".no-mistakes.yaml")
+	if err != nil {
+		return ""
+	}
+	if entry = strings.TrimSpace(entry); entry == "" {
+		return "no .no-mistakes.yaml"
+	}
+	return entry
+}
+
 // evaluateResume applies the fence. It returns a ResumeContext only when every
 // condition holds; otherwise the reason names the first that failed, and the
 // run validates everything:
@@ -100,13 +119,14 @@ func encodeSkips(skips map[types.StepName]bool) string {
 //   - this run's head strictly descends from the head the previous run
 //     validated, so every added commit is the coding agent's - or equals it,
 //     when a network drop or daemon restart interrupted that run (NM-I3);
-//   - the trusted config, intent, PR base, and skips are unchanged;
+//   - the trusted config (its content, trustedConfigIdentity), intent, PR
+//     base, and skips are unchanged;
 //   - the fix's first-parent history starts at that head, and every merge on
 //     it has exactly two parents;
 //   - the previous run passed its base check (its base tip is recorded) and
 //     got past it; the executor separately requires this run's base check to
 //     see the same base tip, or one the fix merged (confirmResumeScope).
-func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, trustedConfigSHA, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
+func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, trustedConfig, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
 	if !cfgResume {
 		return nil, "resume_after_fix is off"
 	}
@@ -148,7 +168,7 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 			return nil, reason
 		}
 	}
-	if trustedConfigSHA == "" || facts.TrustedConfigSHA != trustedConfigSHA {
+	if trustedConfig == "" || facts.TrustedConfig != trustedConfig {
 		return nil, "trusted config changed"
 	}
 	if facts.SkipsJSON != skipsJSON {

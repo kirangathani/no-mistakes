@@ -2030,7 +2030,7 @@ func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir strin
 	trusted := ""
 	cfgResume := false
 	if e.config != nil {
-		trusted = e.config.TrustedConfigSHA
+		trusted = trustedConfigIdentity(ctx, workDir, e.config.TrustedConfigSHA)
 		cfgResume = e.config.ResumeAfterFix
 	}
 	skips := encodeSkips(e.skips)

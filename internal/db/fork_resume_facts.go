@@ -36,8 +36,11 @@ func migrateForkResumeFacts(sqlDB *sql.DB) error {
 
 // RunResumeFacts is one run's fence inputs.
 type RunResumeFacts struct {
-	RunID            string
-	TrustedConfigSHA string
+	RunID string
+	// TrustedConfig identifies the trusted config's content
+	// (pipeline.trustedConfigIdentity). The column keeps its older name; rows
+	// an older daemon wrote hold a commit there, which matches no identity.
+	TrustedConfig    string
 	SkipsJSON        string
 	BaseTipSHA       string
 	ResumedFromRunID string
@@ -46,11 +49,11 @@ type RunResumeFacts struct {
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
-func (d *DB) RecordRunResumeFacts(runID, trustedConfigSHA, skipsJSON string) error {
+func (d *DB) RecordRunResumeFacts(runID, trustedConfig, skipsJSON string) error {
 	_, err := d.sql.Exec(
 		`INSERT INTO run_resume_facts (run_id, trusted_config_sha, skips_json, created_at) VALUES (?, ?, ?, ?)
 		 ON CONFLICT(run_id) DO UPDATE SET trusted_config_sha = excluded.trusted_config_sha, skips_json = excluded.skips_json`,
-		runID, trustedConfigSHA, skipsJSON, now())
+		runID, trustedConfig, skipsJSON, now())
 	if err != nil {
 		return fmt.Errorf("record run resume facts: %w", err)
 	}
@@ -107,7 +110,7 @@ func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
 		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfigSHA, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep)
+	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
