@@ -2065,7 +2065,7 @@ func (e *Executor) confirmResume(ctx context.Context, run *db.Run, workDir strin
 		return
 	}
 	e.resume.PrevEvidenceDir = e.runEvidenceDir(e.resume.FromRunID)
-	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID); err != nil {
+	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID, e.resume.amendmentsCheckedRunID); err != nil {
 		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
 	}
 	e.resumeConfirmed = true

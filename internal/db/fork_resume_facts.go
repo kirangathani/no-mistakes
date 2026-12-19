@@ -31,6 +31,12 @@ func migrateForkResumeFacts(sqlDB *sql.DB) error {
 	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN interrupted_step TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
 		return err
 	}
+	// amendments_checked_run_id: the run whose intent amendments a review had
+	// last checked when this run resumed, so a review that fails part-way
+	// leaves the next run what is still owed (pipeline.amendmentsCheckedRun).
+	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN amendments_checked_run_id TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
+		return err
+	}
 	return nil
 }
 
@@ -46,6 +52,9 @@ type RunResumeFacts struct {
 	ResumedFromRunID string
 	// InterruptedStep is the step the run was cut short in, or "".
 	InterruptedStep string
+	// AmendmentsCheckedRunID is set with ResumedFromRunID, or "" when no
+	// review had checked any amendment.
+	AmendmentsCheckedRunID string
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
@@ -68,9 +77,10 @@ func (d *DB) SetRunBaseTip(runID, baseTipSHA string) error {
 	return nil
 }
 
-// SetRunResumedFrom records that a run resumed an earlier one.
-func (d *DB) SetRunResumedFrom(runID, fromRunID string) error {
-	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resumed_from_run_id = ? WHERE run_id = ?`, fromRunID, runID); err != nil {
+// SetRunResumedFrom records that a run resumed an earlier one, and the run
+// whose intent amendments a review had last checked by then.
+func (d *DB) SetRunResumedFrom(runID, fromRunID, amendmentsCheckedRunID string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resumed_from_run_id = ?, amendments_checked_run_id = ? WHERE run_id = ?`, fromRunID, amendmentsCheckedRunID, runID); err != nil {
 		return fmt.Errorf("record resumed-from run: %w", err)
 	}
 	return nil
@@ -109,8 +119,8 @@ UPDATE run_resume_facts SET interrupted_step = (
 func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
-		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep)
+		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, amendments_checked_run_id FROM run_resume_facts WHERE run_id = ?`, runID,
+	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.AmendmentsCheckedRunID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

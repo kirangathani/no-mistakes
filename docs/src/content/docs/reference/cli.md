@@ -147,6 +147,22 @@ Err on the side of completeness: include the goal, important decisions and trade
 When starting a new run, `axi run` refuses the default branch and uncommitted working trees with actionable errors instead of auto-branching or auto-committing.
 Ordinary reattachment to an in-flight run does not require `--intent`; [strict launch receipts](#strict-launch-receipts) require the original intent bytes on every retry.
 
+### Intent amendments
+
+An intent often grows after the first run: a decision taken at a gate becomes part of the goal. Changing the intent normally makes the next run validate everything. To let it [resume](/no-mistakes/reference/global-config/#resume_after_fix) instead, put such decisions in one marked block:
+
+```text
+Add CSV export. <!-- intent-amendments:start --> - Export at most 10,000 rows. - Exclude archived records. <!-- intent-amendments:end -->
+```
+
+- **Only the block changed** (its first appearance included): the run can resume. Review covers the fix as usual, and also checks the whole branch, from its merge base, against the amendments that changed. One the branch does not satisfy becomes an ask-user finding, even when no commit touches it.
+- **Anything outside the block changed:** the goal was rewritten, so the run validates everything.
+- The block counts only when the intent holds exactly one start marker followed by exactly one end marker. Otherwise the whole intent is the goal, and any difference in it validates everything.
+- Write each amendment as a `- ` list item, on one line or several. Changes are found per item, as one span from the first changed item to the last; whitespace does not matter. Review is also shown the text that span replaced or withdrew, which is no longer part of the goal.
+- An amendment stays owed until a review that was asked to check it completes or parks, so a review that fails part-way passes it on to the next run.
+
+The amendments are part of the intent in every other respect: each step that reads the intent reads them too.
+
 ### Verification plan attachment
 
 ```sh
