@@ -83,7 +83,7 @@ func interruptedRunFixture(t *testing.T, finished []types.StepName, interrupted 
 		t.Fatal(err)
 	}
 	skips := encodeSkips(nil)
-	if err := database.RecordRunResumeFacts(prev.ID, "trusted", skips); err != nil {
+	if err := database.RecordRunResumeFacts(prev.ID, trustedConfigIdentity(context.Background(), dir, head), skips); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.SetRunBaseTip(prev.ID, "tip"); err != nil {
@@ -107,7 +107,7 @@ func TestExecutor_SameHeadResumeCarriesFinishedStepsAndResumesTheInterruptedOne(
 	database, p, repo, run, dir, prevID := interruptedRunFixture(t, []types.StepName{types.StepLint, types.StepTest}, types.StepReview, false)
 	lint, test := newPassStep(types.StepLint), newPassStep(types.StepTest)
 	review := &resumeRecorder{name: types.StepReview}
-	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: "trusted"}
+	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: run.HeadSHA}
 	e := NewExecutor(database, p, cfg, nil, []Step{baseTipStep{tip: "tip"}, lint, test, review}, nil)
 	if err := e.Execute(context.Background(), run, repo, dir); err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestExecutor_SameHeadResumeCarriesReviewOnlyWithItsApprovedHead(t *testing.
 	for _, approved := range []bool{true, false} {
 		database, p, repo, run, dir, _ := interruptedRunFixture(t, []types.StepName{types.StepReview}, types.StepDocument, approved)
 		review := newPassStep(types.StepReview)
-		cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: "trusted"}
+		cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: run.HeadSHA}
 		e := NewExecutor(database, p, cfg, nil, []Step{baseTipStep{tip: "tip"}, review, newPassStep(types.StepDocument)}, nil)
 		if err := e.Execute(context.Background(), run, repo, dir); err != nil {
 			t.Fatal(err)
@@ -163,7 +163,7 @@ func TestExecutor_SameHeadResumeDropsWhenTheBaseMoved(t *testing.T) {
 	t.Parallel()
 	database, p, repo, run, dir, _ := interruptedRunFixture(t, []types.StepName{types.StepLint}, types.StepReview, false)
 	lint := newPassStep(types.StepLint)
-	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: "trusted"}
+	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: run.HeadSHA}
 	e := NewExecutor(database, p, cfg, nil, []Step{baseTipStep{tip: "moved"}, lint, newPassStep(types.StepReview)}, nil)
 	if err := e.Execute(context.Background(), run, repo, dir); err != nil {
 		t.Fatal(err)

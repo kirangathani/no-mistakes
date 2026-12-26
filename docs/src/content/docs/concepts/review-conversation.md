@@ -450,7 +450,10 @@ Every later review turn on the same branch, in any run, receives them as a
 **Settled questions (do not re-raise)** prompt section, rendered separately from
 the acceptance criteria and from the branch-decision section. That separation is
 the point: an acceptance criterion is something the change must satisfy, while a
-settled question is something the reviewer must stop asking.
+settled question is something the reviewer must stop asking. A run started with
+[`--decisions`](/no-mistakes/reference/cli/#decisions) shows its Decisions
+section instead, which holds every answer its caller recorded; the answer store
+still delivers an answer to a reviewer waiting mid-run.
 
 `internal/db.GetBranchReviewAnswers` is the reader; the section is bounded by the
 same line/byte budget as the other decision channels

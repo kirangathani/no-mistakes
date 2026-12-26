@@ -76,8 +76,11 @@ func (e *RPCError) Error() string { return e.Message }
 // intent from local transcripts. LaunchNonce and ValidationGeneration together
 // opt into a nonce-bound launch proof.
 type PushReceivedParams struct {
-	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
-	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	VerificationPlanID string `json:"verification_plan_id,omitempty"`
+	// DecisionsID names the `axi run --decisions` capture this push starts
+	// its run with (internal/decisions); empty when the flag was not given.
+	DecisionsID string              `json:"decisions_id,omitempty"`
+	PiProfile   *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 	// Gate is the absolute path to the gate bare repo.
 	Gate                 string           `json:"gate"`
 	Ref                  string           `json:"ref"`
@@ -104,6 +107,7 @@ type PushReceivedParams struct {
 // caller never receives a proof for a drifting creation context.
 type StartFreshRunParams struct {
 	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
+	DecisionsID        string              `json:"decisions_id,omitempty"`
 	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	RepoID               string           `json:"repo_id"`
@@ -402,7 +406,10 @@ type ShutdownResult struct {
 // RunInfo is the IPC representation of a pipeline run.
 type RunInfo struct {
 	VerificationPlan *verificationplan.Snapshot `json:"verification_plan"`
-	PiProfile        *agentcfg.PiProfile        `json:"pi_profile,omitempty"`
+	// DecisionsSupplied reports that the run was started with --decisions,
+	// so the CLI can refuse a daemon that dropped them.
+	DecisionsSupplied bool                `json:"decisions_supplied,omitempty"`
+	PiProfile         *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	ID               string          `json:"id"`
 	RepoID           string          `json:"repo_id"`

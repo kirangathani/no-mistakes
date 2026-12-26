@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -208,5 +209,72 @@ func TestConfirmResume_DropsTheResumeWhenTheBaseMoved(t *testing.T) {
 		if got := e.confirmedResume() != nil; got != tc.keep {
 			t.Fatalf("base tip %q: resume kept = %v, want %v", tc.tip, got, tc.keep)
 		}
+	}
+}
+
+// The trusted-config fence follows the config's content: a default branch that
+// moved without touching it keeps the resume, an actual change (or its
+// removal, or an unreadable commit) refuses. The recorded run starts from a
+// default branch with and without a config file.
+func TestPrepareResume_TrustedConfigFollowsContentNotTheCommit(t *testing.T) {
+	t.Parallel()
+	const cfgFile = ".no-mistakes.yaml"
+	for _, tc := range []struct {
+		name   string
+		before string // the config the previous run read; "" = no file
+		move   func(t *testing.T, dir string)
+		keep   bool
+	}{
+		{"unrelated merge", "commands:\n  lint: a\n", func(t *testing.T, dir string) {
+			writeTestFile(t, dir, "unrelated.txt", "x\n")
+		}, true},
+		{"unrelated merge without a config file", "", func(t *testing.T, dir string) {
+			writeTestFile(t, dir, "unrelated.txt", "x\n")
+		}, true},
+		{"config edited", "commands:\n  lint: a\n", func(t *testing.T, dir string) {
+			writeTestFile(t, dir, cfgFile, "commands:\n  lint: b\n")
+		}, false},
+		{"config added", "", func(t *testing.T, dir string) {
+			writeTestFile(t, dir, cfgFile, "commands:\n  lint: b\n")
+		}, false},
+		{"config removed", "commands:\n  lint: a\n", func(t *testing.T, dir string) {
+			execGit(t, dir, "rm", "-q", cfgFile)
+		}, false},
+		{"unreadable commit", "", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResumeFixture(t)
+			ctx := context.Background()
+			trusted := t.TempDir() // an independent default branch, fetched into the worktree
+			initGitRepo(t, trusted)
+			commit := func(msg string) string {
+				execGit(t, trusted, "add", "-A")
+				execGit(t, trusted, "commit", "--allow-empty", "-m", msg)
+				execGit(t, f.dir, "fetch", "-q", trusted, "HEAD")
+				return strings.TrimSpace(gitOutput(t, trusted, "rev-parse", "HEAD"))
+			}
+			if tc.before != "" {
+				writeTestFile(t, trusted, cfgFile, tc.before)
+			}
+			first := commit("config")
+			second := strings.Repeat("0", 39) + "1"
+			if tc.move != nil {
+				tc.move(t, trusted)
+				second = commit("main moves")
+			}
+			record := func(run *db.Run, sha string) *Executor {
+				e := &Executor{db: f.database, config: &config.Config{ResumeAfterFix: true, TrustedConfigSHA: sha}}
+				e.prepareResume(ctx, run, f.dir)
+				return e
+			}
+			record(f.prev, first)
+			e := record(f.run, second)
+			if got := e.resume != nil; got != tc.keep {
+				t.Fatalf("resumed = %v, want %v", got, tc.keep)
+			}
+			if e.config.TrustedConfigSHA != second {
+				t.Fatalf("TrustedConfigSHA = %q, want the commit %q", e.config.TrustedConfigSHA, second)
+			}
+		})
 	}
 }
