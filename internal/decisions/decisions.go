@@ -2,7 +2,7 @@
 // supplied with `axi run --decisions <file>` apart from the task text in
 // --intent. The file is JSON Lines, one decision per line:
 //
-//	{"key":"...","text":"...","source":"gate|reviewer-question|firstmate-conversation|captain-in-window","outcome":"change|no-change","finding":"...","recorded_at":"RFC3339"}
+//	{"key":"...","text":"...","source":"gate|reviewer-question|firstmate-conversation|captain-in-window","outcome":"change|no-change","finding":"...","recorded_at":"RFC 3339, UTC"}
 //
 // An empty file means "decisions supplied, none yet"; no flag means the caller
 // does not use this channel. The CLI snapshots the file before the push, so a
@@ -114,8 +114,14 @@ func Parse(data []byte) (*Record, error) {
 		case seen[d.Key]:
 			return nil, fmt.Errorf("decisions line %d: key %q repeats", n, d.Key)
 		}
-		if _, err := time.Parse(time.RFC3339, d.RecordedAt); err != nil {
+		at, err := time.Parse(time.RFC3339, d.RecordedAt)
+		if err != nil {
 			return nil, fmt.Errorf("decisions line %d: recorded_at: %w", n, err)
+		}
+		// The contract is RFC 3339 in UTC: a nonzero offset is refused rather
+		// than converted, so every recorded time reads the same everywhere.
+		if _, offset := at.Zone(); offset != 0 {
+			return nil, fmt.Errorf("decisions line %d: recorded_at %q is not UTC", n, d.RecordedAt)
 		}
 		if len(r.Items) == maxDecisions {
 			return nil, fmt.Errorf("decisions file has more than %d decisions", maxDecisions)

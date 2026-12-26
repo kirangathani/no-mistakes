@@ -37,6 +37,7 @@ func TestAxiRunDecisionsRefusesAnInvalidFileBeforePushing(t *testing.T) {
 		"bad enum":      strings.Replace(goodDecision, `"gate"`, `"slack"`, 1),
 		"duplicate key": goodDecision + "\n" + goodDecision,
 		"missing field": `{"key":"k","text":"t"}`,
+		"non-UTC time":  strings.Replace(goodDecision, "2026-12-26T10:00:00Z", "2026-12-26T10:00:00+01:00", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			launched := olderDaemonFixture(t, nil)

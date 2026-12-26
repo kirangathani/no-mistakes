@@ -21,18 +21,22 @@ func TestParse_EmptyFileIsSuppliedWithNoDecisions(t *testing.T) {
 func TestParse_RefusesWhatTheContractRefuses(t *testing.T) {
 	good := dline("k1", "do X")
 	for name, body := range map[string]string{
-		"not JSON":         "nope",
-		"not an object":    `["k"]`,
-		"missing field":    `{"key":"k","text":"t","source":"gate","outcome":"change","recorded_at":"2026-12-26T10:00:00Z"}`,
-		"non-string field": strings.Replace(good, `"finding":"F1"`, `"finding":7`, 1),
-		"null field":       strings.Replace(good, `"finding":"F1"`, `"finding":null`, 1),
-		"bad source":       strings.Replace(good, `"source":"gate"`, `"source":"slack"`, 1),
-		"bad outcome":      strings.Replace(good, `"outcome":"change"`, `"outcome":"maybe"`, 1),
-		"duplicate key":    good + "\n" + dline("k1", "do Y"),
-		"bad timestamp":    strings.Replace(good, "2026-12-26T10:00:00Z", "yesterday", 1),
-		"empty key":        dline("", "t"),
-		"empty text":       dline("k", " "),
-		"invalid UTF-8":    "\xff",
+		"not JSON":          "nope",
+		"not an object":     `["k"]`,
+		"missing field":     `{"key":"k","text":"t","source":"gate","outcome":"change","recorded_at":"2026-12-26T10:00:00Z"}`,
+		"non-string field":  strings.Replace(good, `"finding":"F1"`, `"finding":7`, 1),
+		"null field":        strings.Replace(good, `"finding":"F1"`, `"finding":null`, 1),
+		"bad source":        strings.Replace(good, `"source":"gate"`, `"source":"slack"`, 1),
+		"bad outcome":       strings.Replace(good, `"outcome":"change"`, `"outcome":"maybe"`, 1),
+		"duplicate key":     good + "\n" + dline("k1", "do Y"),
+		"bad timestamp":     strings.Replace(good, "2026-12-26T10:00:00Z", "yesterday", 1),
+		"positive offset":   strings.Replace(good, "2026-12-26T10:00:00Z", "2026-12-26T10:00:00+05:30", 1),
+		"negative offset":   strings.Replace(good, "2026-12-26T10:00:00Z", "2026-12-26T10:00:00-08:00", 1),
+		"one-minute offset": strings.Replace(good, "2026-12-26T10:00:00Z", "2026-12-26T10:00:00+00:01", 1),
+		"no zone":           strings.Replace(good, "2026-12-26T10:00:00Z", "2026-12-26T10:00:00", 1),
+		"empty key":         dline("", "t"),
+		"empty text":        dline("k", " "),
+		"invalid UTF-8":     "\xff",
 	} {
 		if _, err := Parse([]byte(body)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -103,5 +107,15 @@ func TestCaptureAndResolveAreBoundToTheSubmission(t *testing.T) {
 	}
 	if _, err := Capture(root, src, "repo", "b", "h"); err == nil {
 		t.Fatal("an invalid file was captured")
+	}
+}
+
+// recorded_at is RFC 3339 in UTC: Z, or an explicit zero offset, with or
+// without fractional seconds.
+func TestParse_AcceptsUTCTimes(t *testing.T) {
+	for _, at := range []string{"2026-12-26T10:00:00Z", "2026-12-26T10:00:00.123Z", "2026-12-26T10:00:00+00:00"} {
+		if _, err := Parse([]byte(strings.Replace(dline("k", "t"), "2026-12-26T10:00:00Z", at, 1))); err != nil {
+			t.Errorf("%s refused: %v", at, err)
+		}
 	}
 }
