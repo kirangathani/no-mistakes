@@ -7,7 +7,37 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-const verificationPlanPushOptionPrefix = "no-mistakes.verification-plan="
+const (
+	verificationPlanPushOptionPrefix = "no-mistakes.verification-plan="
+	decisionsPushOptionPrefix        = "no-mistakes.decisions="
+)
+
+func formatDecisionsPushOptions(id string) []string {
+	if id == "" {
+		return nil
+	}
+	return []string{decisionsPushOptionPrefix + id}
+}
+
+// parseDecisionsPushOptions reads the --decisions capture ID: only the ID
+// rides the push, never the decisions themselves.
+func parseDecisionsPushOptions(options []string) (string, error) {
+	id := ""
+	for _, option := range options {
+		value, ok := strings.CutPrefix(option, decisionsPushOptionPrefix)
+		if !ok {
+			continue
+		}
+		if id != "" {
+			return "", fmt.Errorf("duplicate decisions push option")
+		}
+		if _, err := ulid.ParseStrict(value); err != nil {
+			return "", fmt.Errorf("invalid decisions capture ID")
+		}
+		id = value
+	}
+	return id, nil
+}
 
 func formatVerificationPlanPushOptions(id string) []string {
 	if id == "" {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps/internal/stepstest"
@@ -494,4 +495,43 @@ func TestDeepReview_OnlyALargeChangesFirstRound(t *testing.T) {
 			t.Fatal("a change over the line threshold must take the deep path")
 		}
 	})
+}
+
+// Every deep-review turn is a reviewer prompt: the planner, each behavior
+// reviewer, and the lead all carry the decisions and the rule that they
+// override the task text.
+func TestDeepReview_EveryTurnCarriesTheDecisions(t *testing.T) {
+	ag := &scriptedAgent{}
+	ag.respond = func(opts agent.RunOpts, _ int) (*agent.Result, error) {
+		switch opts.Purpose {
+		case "review-plan":
+			return output(threeAssignmentPlan)
+		case "review-assignment", "review-reconcile":
+			return output(review([]string{"a.go", "b.go", "c.go"}))
+		}
+		return nil, fmt.Errorf("unexpected purpose %q", opts.Purpose)
+	}
+	sctx := largeChange(t, ag)
+	rec, err := decisions.Parse([]byte(`{"key":"csv","text":"Also export CSV","source":"captain-in-window","outcome":"change","finding":"","recorded_at":"2026-12-26T10:00:00Z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx.Decisions = rec
+	if _, err := (&steps.ReviewStep{}).Execute(sctx); err != nil {
+		t.Fatal(err)
+	}
+	turns := 0
+	for _, purpose := range []string{"review-plan", "review-assignment", "review-reconcile"} {
+		for _, call := range ag.byPurpose(purpose) {
+			turns++
+			for _, want := range []string{"These decisions override the task text in the User intent wherever they conflict.", "- [csv] (outcome: change, from captain-in-window) Also export CSV"} {
+				if !strings.Contains(call.Prompt, want) {
+					t.Errorf("%s turn lacks %q", purpose, want)
+				}
+			}
+		}
+	}
+	if turns != 5 {
+		t.Fatalf("deep review turns = %d, want planner, three reviewers and the lead", turns)
+	}
 }

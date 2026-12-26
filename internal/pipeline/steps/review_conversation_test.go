@@ -1375,3 +1375,29 @@ func TestReviewStep_OnlyAFinalizeTurnIsOfferedTheRetractionProperty(t *testing.T
 		t.Fatalf("the finalize turn is told to retract by name but its schema declares no withdrawn_findings, so the retraction path is unreachable; declared: %v", props)
 	}
 }
+
+// A run started with --decisions shows its Decisions section in place of the
+// settled-questions list: two lists of settled decisions could disagree.
+func TestReviewStep_DecisionsReplaceTheSettledQuestions(t *testing.T) {
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	ag := newStaticReviewAgent(cleanReviewJSON)
+	sctx := withReviewConversation(newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{}))
+	earlier, err := sctx.DB.InsertRun(sctx.Repo.ID, sctx.Run.Branch, "older-head", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sctx.DB.RecordReviewAnswer(db.ReviewAnswer{
+		RepoID: sctx.Repo.ID, Branch: sctx.Run.Branch, QuestionID: "q1", RunID: earlier.ID, AskOrdinal: 1,
+		Question: "Should seed bytes be computed in the browser?", Answer: "Yes", AnsweredBy: "captain",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sctx.Decisions = decisionRecord(t, decisionLine("seed", "Compute seed bytes in the browser"))
+	if _, err := (&ReviewStep{}).Execute(sctx); err != nil {
+		t.Fatal(err)
+	}
+	prompt := lastReviewPrompt(t, ag)
+	if strings.Contains(prompt, "Settled questions on this branch") || !strings.Contains(prompt, "- [seed]") {
+		t.Fatalf("want the Decisions section instead of the settled-questions list:\n%s", prompt)
+	}
+}

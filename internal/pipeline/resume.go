@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -48,22 +49,22 @@ type ResumeContext struct {
 	// files a merge only touched on both sides cleanly. Review covers a
 	// merge's resolution, tests cover what both sides changed (section 3).
 	ReviewFiles []string
-	// IntentAmended is set when the intent's amendments block differs from the
-	// previous run's (amendments.go): a step that reads the intent is then
-	// never carried over.
-	IntentAmended bool
-	// ChangedAmendments are the amendments no review has checked yet, and
-	// ReplacedAmendments the text they replaced or that was withdrawn.
-	ChangedAmendments, ReplacedAmendments string
-	// amendmentsCheckedRunID is the run whose intent they were computed
-	// against, or "" when no review checked any amendment.
-	amendmentsCheckedRunID string
+	// DecisionsChanged is set when the run's decisions differ from the
+	// previous run's: a step that reads the intent and decisions is then never
+	// carried over.
+	DecisionsChanged bool
+	// DecisionsDiff is what no review has checked yet: the decisions added,
+	// changed, or withdrawn since the run whose decisions a review last
+	// checked (decisions_resume.go).
+	DecisionsDiff decisions.Diff
+	// decisionsCheckedRunID is that run, or "" when no review checked any.
+	decisionsCheckedRunID string
 }
 
-// OwesAmendmentsCheck reports whether the review must check the whole branch
-// against amendments that changed.
-func (r *ResumeContext) OwesAmendmentsCheck() bool {
-	return r != nil && (r.ChangedAmendments != "" || r.ReplacedAmendments != "")
+// OwesDecisionsCheck reports whether the review must check the whole branch
+// against decisions that changed.
+func (r *ResumeContext) OwesDecisionsCheck() bool {
+	return r != nil && !r.DecisionsDiff.Empty()
 }
 
 // StepPassed reports whether the previous run completed a step, or skipped
@@ -135,9 +136,8 @@ func trustedConfigIdentity(ctx context.Context, workDir, trustedSHA string) stri
 //   - this run's head strictly descends from the head the previous run
 //     validated, so every added commit is the coding agent's - or equals it,
 //     when a network drop or daemon restart interrupted that run (NM-I3);
-//   - the trusted config (its content, trustedConfigIdentity), PR base,
-//     and skips are unchanged, and so is the intent outside its amendments
-//     block (amendments.go);
+//   - the trusted config (its content, trustedConfigIdentity), intent
+//     (exactly), PR base, and skips are unchanged - the decisions may differ;
 //   - the fix's first-parent history starts at that head, and every merge on
 //     it has exactly two parents;
 //   - the previous run passed its base check (its base tip is recorded) and
@@ -191,9 +191,7 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 	if facts.SkipsJSON != skipsJSON {
 		return nil, "skips changed"
 	}
-	prevGoal, prevAmendments := splitIntentAmendments(stringValue(prev.Intent))
-	goal, amendments := splitIntentAmendments(stringValue(run.Intent))
-	if prevGoal != goal {
+	if stringValue(prev.Intent) != stringValue(run.Intent) {
 		return nil, "intent changed"
 	}
 	if stringValue(prev.PRBaseBranch) != stringValue(run.PRBaseBranch) {
@@ -214,13 +212,9 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 	if !resume.StepPassed(types.StepRebase) {
 		return nil, fmt.Sprintf("previous run %s did not pass its base check", prev.ID)
 	}
-	resume.IntentAmended = prevAmendments != amendments
-	checkedAmendments := ""
-	if checked := amendmentsCheckedRun(database, prev, facts, byName[types.StepReview]); checked != nil {
-		resume.amendmentsCheckedRunID = checked.ID
-		_, checkedAmendments = splitIntentAmendments(stringValue(checked.Intent))
+	if err := resumeDecisions(database, resume, prev, run, facts); err != nil {
+		return nil, fmt.Sprintf("decisions unreadable: %v", err)
 	}
-	resume.ChangedAmendments, resume.ReplacedAmendments = diffAmendments(checkedAmendments, amendments)
 	return resume, ""
 }
 

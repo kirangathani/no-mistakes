@@ -20,6 +20,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/conversation"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
@@ -163,6 +164,12 @@ func newAxiRunCmd() *cobra.Command {
 			"step docs). It is credential-redacted and captured for this commit before the\n" +
 			"push, and the intent step reconciles --intent with it in a separate agent.\n" +
 			"Ignored when reattaching to a run already past that point.\n\n" +
+			"--decisions <file> supplies the human decisions recorded since --intent was\n" +
+			"written, kept apart from it (JSON Lines: key, text, source, outcome, finding,\n" +
+			"recorded_at; an empty file means none yet). It is validated and captured before\n" +
+			"the push; an invalid file refuses the run. Decisions override the task text,\n" +
+			"and a run whose only change is its decisions resumes the previous one.\n" +
+			"Ignored when reattaching to an active run.\n\n" +
 			"--model and/or --effort opt into an immutable Pi profile for a new run.\n" +
 			"An omitted field comes from agent_config.pi; both must resolve. Requires\n" +
 			"Pi-only agents; raw native selection flags conflict. The pin outranks\n" +
@@ -207,6 +214,7 @@ func newAxiRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noPublishIntent, "no-publish-intent", false, "keep the generated Intent section out of the PR body for this run (tighten-only; full intent still reaches every step prompt except PR drafting)")
 	cmd.Flags().String("verification-plan", "", "capture a nonempty UTF-8 verification plan as separate run evidence (new runs only)")
 	cmd.Flags().String("conversation", "", "JSON Lines file of captain/dispatcher turns the intent step reconciles --intent with (new runs only)")
+	cmd.Flags().String("decisions", "", "JSON Lines file of the human decisions taken since --intent was written; they override it (new runs only)")
 	bindAxiWaitFlag(cmd, &wait)
 	bindPiProfileFlags(cmd, &model, &effort)
 	return cmd
@@ -229,6 +237,13 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		conversationPath, _ = cmd.Flags().GetString("conversation")
 		if strings.TrimSpace(conversationPath) == "" {
 			return emitError(cmd, 2, "--conversation requires a file path")
+		}
+	}
+	decisionsPath := ""
+	if cmd.Flags().Lookup("decisions") != nil && cmd.Flags().Changed("decisions") {
+		decisionsPath, _ = cmd.Flags().GetString("decisions")
+		if strings.TrimSpace(decisionsPath) == "" {
+			return emitError(cmd, 2, "--decisions requires a file path")
 		}
 	}
 	planPath := ""
@@ -331,6 +346,9 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	if runID != "" && conversationPath != "" {
 		fmt.Fprintln(cmd.ErrOrStderr(), "note: --conversation ignored: reattaching to an active run")
 	}
+	if runID != "" && decisionsPath != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), "note: --decisions ignored: reattaching to an active run")
+	}
 	if runID == "" {
 		if err := configErrorForFreshAxiRun(env, runID); err != nil {
 			return emitError(cmd, 1, err.Error(), repoInitHelp(err)...)
@@ -376,6 +394,19 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "captured conversation: %d turn(s), %d credential(s) redacted\n", snap.Turns, snap.Redactions)
 		}
+		decisionsID := ""
+		if decisionsPath != "" {
+			source, err := filepath.Abs(decisionsPath)
+			if err != nil {
+				return emitError(cmd, 2, err.Error())
+			}
+			snap, err := decisions.Capture(env.p.DecisionsDir(), source, env.repo.ID, branch, strings.TrimSpace(headSHA))
+			if err != nil {
+				return emitError(cmd, 2, fmt.Sprintf("--decisions: %v", err), "Refusing to push; fix the decisions file")
+			}
+			decisionsID = snap.ID
+			fmt.Fprintf(cmd.ErrOrStderr(), "captured decisions: %d\n", snap.Count)
+		}
 		planID := ""
 		if planRequested {
 			source, err := filepath.Abs(planPath)
@@ -398,12 +429,15 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		}
 		var err error
 		if launchNonce != "" {
-			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, profile)
+			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, decisionsID, profile)
 			if err == nil {
 				runID = launchReceipt.RunID
 			}
 		} else {
-			runID, err = triggerRun(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, profile)
+			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, decisionsID, profile)
+		}
+		if err == nil && decisionsID != "" {
+			err = requireRunRecordedDecisions(env.client, runID)
 		}
 		if err == nil && planID != "" && runID != planID {
 			err = fmt.Errorf("launched run does not own the captured verification plan")
@@ -631,9 +665,28 @@ func freshRunBranchOwnershipState(ctx context.Context, env *axiEnv) *branchsync.
 // no-op (the gate already had this commit). Callers must check for an existing
 // active run first (see activeRunID) and apply pre-flight guards.
 func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, profiles ...*agentcfg.PiProfile) (string, error) {
+	return triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, "", profiles...)
+}
+
+// requireRunRecordedDecisions refuses to drive a run that was given
+// --decisions but holds none: a daemon older than the flag ignores the push
+// option, and decisions must never be dropped silently.
+func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
+	var info ipc.RunInfo
+	if err := client.Call(ipc.MethodGetRun, &ipc.GetRunParams{RunID: runID}, &info); err != nil {
+		return fmt.Errorf("confirm the run recorded its decisions: %w", err)
+	}
+	if !info.DecisionsSupplied {
+		return fmt.Errorf("run %s did not record its --decisions: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
+	}
+	return nil
+}
+
+func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID, decisionsID string, profiles ...*agentcfg.PiProfile) (string, error) {
 	profile := agentcfg.OptionalPiProfile(profiles)
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
+	pushOptions = append(pushOptions, formatDecisionsPushOptions(decisionsID)...)
 	if opt := formatIntentPushOption(intent); opt != "" {
 		pushOptions = append(pushOptions, opt)
 	}
@@ -749,10 +802,11 @@ func claimLaunchReceipt(client *ipc.Client, repoID, branch, launchNonce, submitt
 // triggerProofRun captures the immutable submitted commit and waits only for
 // the matching nonce-bound receipt. Ordinary active-run heuristics never prove
 // strict launch identity.
-func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID string, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
+func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID, decisionsID string, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
 	profile := agentcfg.OptionalPiProfile(profiles)
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
+	pushOptions = append(pushOptions, formatDecisionsPushOptions(decisionsID)...)
 	pushOptions = append(pushOptions,
 		formatIntentPushOption(intent),
 		formatLaunchNoncePushOption(launchNonce),
@@ -782,7 +836,7 @@ func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, s
 	var result ipc.StartFreshRunResult
 	if err := env.client.Call(ipc.MethodStartFreshRun, &ipc.StartFreshRunParams{
 		RepoID: env.repo.ID, Branch: branch, HeadSHA: headSHA, SkipSteps: skipSteps,
-		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID,
+		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID, DecisionsID: decisionsID,
 	}, &result); err != nil {
 		return nil, fmt.Errorf("start fresh run: %w", err)
 	}

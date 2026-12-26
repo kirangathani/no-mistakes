@@ -19,7 +19,7 @@ import (
 // (NM-I3): the step's inputs are identical, so its result holds and it is not
 // run again. Only a step that passed on its own carries - never one a human
 // approved, overrode, or decided - and Review only with its approved head.
-// When the intent's amendments changed, a step that reads the intent runs
+// When the decisions changed, a step that reads the intent and decisions runs
 // again: its inputs are no longer identical. The base check always runs. It reports whether the step was carried.
 func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step, sr *db.StepResult) (bool, error) {
 	r := e.confirmedResume()
@@ -31,7 +31,7 @@ func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step
 	if at < 0 || interruptedAt < 0 || at >= interruptedAt {
 		return false, nil
 	}
-	if r.IntentAmended && readsIntent(name) {
+	if (r.DecisionsChanged || r.OwesDecisionsCheck()) && readsIntent(name) {
 		return false, nil
 	}
 	prev := r.Steps[name]

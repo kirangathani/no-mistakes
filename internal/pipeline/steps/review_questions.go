@@ -263,7 +263,14 @@ func carriedFindingsPromptSection(carried string) string {
 // stop asking. Merging them is how a recorded decision got re-derived as a
 // requirement and re-raised (the audited seed-bytes case, raised in rounds 3,
 // 10 and 20 of one branch).
+//
+// A run started with --decisions shows its Decisions section instead
+// (decisionsPromptSection): the decisions record holds every answer the caller
+// recorded, and two lists of settled decisions could disagree.
 func settledQuestionsPromptSection(sctx *pipeline.StepContext) string {
+	if sctx != nil && sctx.Decisions != nil {
+		return ""
+	}
 	answers, truncated := loadBranchReviewAnswers(sctx)
 	if len(answers) == 0 {
 		return ""

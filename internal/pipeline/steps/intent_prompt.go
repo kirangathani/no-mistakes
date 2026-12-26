@@ -105,7 +105,7 @@ func cleanedUserIntent(sctx *pipeline.StepContext) string {
 }
 
 // cleanIntentText is the one sanitization of intent text: the whole intent
-// above, and the amendments taken from it (amendmentsReviewClause).
+// above, and each recorded decision (renderDecisionLines).
 func cleanIntentText(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

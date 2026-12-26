@@ -276,6 +276,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 	}
 
 	e.prepareResume(ctx, run, workDir)
+	if rec, err := loadRunDecisions(e.db, run.ID); err != nil {
+		return e.failRun(run, repo, err)
+	} else {
+		WriteDecisionsEvidence(e.runEvidenceDir(run.ID), rec)
+	}
 
 	// Execute steps sequentially. There is no restart: no step can send a run
 	// back to an earlier step, so once a step completes nothing re-runs it.
@@ -799,6 +804,10 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 			}
 		}
 	}
+	runDecisions, err := loadRunDecisions(e.db, run.ID)
+	if err != nil {
+		return false, err
+	}
 	lastLogActivityAt := time.Time{}
 	touchLogActivity := func(text string, force bool) {
 		if activity := stepActivityFromLog(text); activity != "" {
@@ -958,6 +967,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		StepResultID:      sr.ID,
 		UserIntent:        userIntent,
 		IntentSource:      userIntentSource,
+		Decisions:         runDecisions,
 		Sessions:          e.sessions,
 		Shared:            e.shared,
 		EvidenceDir:       e.runEvidenceDir(run.ID),
@@ -2065,7 +2075,7 @@ func (e *Executor) confirmResume(ctx context.Context, run *db.Run, workDir strin
 		return
 	}
 	e.resume.PrevEvidenceDir = e.runEvidenceDir(e.resume.FromRunID)
-	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID, e.resume.amendmentsCheckedRunID); err != nil {
+	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID, e.resume.decisionsCheckedRunID); err != nil {
 		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
 	}
 	e.resumeConfirmed = true

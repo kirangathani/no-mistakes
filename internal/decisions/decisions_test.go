@@ -1,0 +1,107 @@
+package decisions
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func dline(key, text string) string {
+	return `{"key":"` + key + `","text":"` + text + `","source":"gate","outcome":"change","finding":"F1","recorded_at":"2026-12-26T10:00:00Z"}`
+}
+
+func TestParse_EmptyFileIsSuppliedWithNoDecisions(t *testing.T) {
+	r, err := Parse([]byte("\n"))
+	if err != nil || r == nil || len(r.Items) != 0 {
+		t.Fatalf("Parse(empty) = %+v, %v; want an empty record", r, err)
+	}
+}
+
+func TestParse_RefusesWhatTheContractRefuses(t *testing.T) {
+	good := dline("k1", "do X")
+	for name, body := range map[string]string{
+		"not JSON":         "nope",
+		"not an object":    `["k"]`,
+		"missing field":    `{"key":"k","text":"t","source":"gate","outcome":"change","recorded_at":"2026-12-26T10:00:00Z"}`,
+		"non-string field": strings.Replace(good, `"finding":"F1"`, `"finding":7`, 1),
+		"null field":       strings.Replace(good, `"finding":"F1"`, `"finding":null`, 1),
+		"bad source":       strings.Replace(good, `"source":"gate"`, `"source":"slack"`, 1),
+		"bad outcome":      strings.Replace(good, `"outcome":"change"`, `"outcome":"maybe"`, 1),
+		"duplicate key":    good + "\n" + dline("k1", "do Y"),
+		"bad timestamp":    strings.Replace(good, "2026-12-26T10:00:00Z", "yesterday", 1),
+		"empty key":        dline("", "t"),
+		"empty text":       dline("k", " "),
+		"invalid UTF-8":    "\xff",
+	} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if r, err := Parse([]byte(good + "\n" + strings.Replace(dline("k2", "y"), `"finding":"F1"`, `"finding":""`, 1))); err != nil || len(r.Items) != 2 {
+		t.Fatalf("valid file refused: %v", err)
+	}
+}
+
+func TestParse_RedactsCredentials(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a1B2", 9)
+	r, err := Parse([]byte(dline("k", "use token "+secret)))
+	if err != nil || strings.Contains(r.Items[0].Text, secret) {
+		t.Fatalf("credential kept: %+v, %v", r, err)
+	}
+}
+
+func TestCompare(t *testing.T) {
+	rec := func(lines ...string) *Record {
+		r, err := Parse([]byte(strings.Join(lines, "\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	base := rec(dline("a", "A"), dline("b", "B"), dline("c", "C"))
+	cur := rec(dline("a", "A"), dline("b", "B2"), dline("d", "D"))
+	d := Compare(base, cur)
+	if len(d.Added) != 1 || d.Added[0].Key != "d" || len(d.Changed) != 1 || d.Changed[0].Text != "B2" || len(d.Withdrawn) != 1 || d.Withdrawn[0].Key != "c" {
+		t.Fatalf("diff = %+v", d)
+	}
+	outcome := rec(strings.Replace(dline("a", "A"), `"change"`, `"no-change"`, 1))
+	if d := Compare(rec(dline("a", "A")), outcome); len(d.Changed) != 1 {
+		t.Fatalf("an outcome change is not a change: %+v", d)
+	}
+	if !Compare(base, base).Empty() || len(Compare(nil, cur).Added) != 3 {
+		t.Fatal("nil or identical records diffed wrong")
+	}
+}
+
+func TestCaptureAndResolveAreBoundToTheSubmission(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(t.TempDir(), "decisions.jsonl")
+	if err := os.WriteFile(src, []byte(dline("k", "do X")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Capture(root, src, "repo", "b", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A later edit cannot change what the run sees.
+	if err := os.WriteFile(src, []byte(dline("k", "do Y")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Resolve(root, s.ID, "repo", "b", "h")
+	if err != nil || len(r.Items) != 1 || r.Items[0].Text != "do X" {
+		t.Fatalf("Resolve = %+v, %v", r, err)
+	}
+	if _, err := Resolve(root, s.ID, "repo", "b", "other"); err == nil {
+		t.Fatal("a capture resolved for another head")
+	}
+	if r, err := Resolve(root, "", "repo", "b", "h"); r != nil || err != nil {
+		t.Fatal("an empty ID must mean not supplied")
+	}
+	if err := os.WriteFile(src, []byte("bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Capture(root, src, "repo", "b", "h"); err == nil {
+		t.Fatal("an invalid file was captured")
+	}
+}

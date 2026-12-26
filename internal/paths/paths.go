@@ -78,6 +78,9 @@ func (p *Paths) RunInputsDir() string { return filepath.Join(p.root, "run-inputs
 // ConversationsDir holds `axi run --conversation` captures (internal/conversation).
 func (p *Paths) ConversationsDir() string { return filepath.Join(p.RunInputsDir(), "conversations") }
 
+// DecisionsDir holds `axi run --decisions` captures (internal/decisions).
+func (p *Paths) DecisionsDir() string { return filepath.Join(p.RunInputsDir(), "decisions") }
+
 // LockFile is the OS-level advisory lock used to enforce a single live daemon
 // per NM_HOME (see the singleton lock in internal/daemon). Distinct from
 // PIDFile, which is an informational record a live daemon writes for
