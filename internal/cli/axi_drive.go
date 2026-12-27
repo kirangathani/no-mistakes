@@ -672,11 +672,17 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 // --decisions but holds none: a daemon older than the flag ignores the push
 // option, and decisions must never be dropped silently.
 func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
-	var info ipc.RunInfo
-	if err := client.Call(ipc.MethodGetRun, &ipc.GetRunParams{RunID: runID}, &info); err != nil {
+	// get_run replies with the ipc.GetRunResult envelope ({"run": {...}}).
+	// Decoding it as a bare RunInfo reads every field as zero and refused
+	// every fresh launch.
+	var result ipc.GetRunResult
+	if err := client.Call(ipc.MethodGetRun, &ipc.GetRunParams{RunID: runID}, &result); err != nil {
 		return fmt.Errorf("confirm the run recorded its decisions: %w", err)
 	}
-	if !info.DecisionsSupplied {
+	if result.Run == nil {
+		return fmt.Errorf("confirm the run recorded its decisions: daemon returned no run for %s", runID)
+	}
+	if !result.Run.DecisionsSupplied {
 		return fmt.Errorf("run %s did not record its --decisions: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
 	}
 	return nil
