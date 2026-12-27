@@ -19,7 +19,8 @@ import (
 // (NM-I3): the step's inputs are identical, so its result holds and it is not
 // run again. Only a step that passed on its own carries - never one a human
 // approved, overrode, or decided - and Review only with its approved head.
-// The base check always runs. It reports whether the step was carried.
+// When the decisions changed, a step that reads the intent and decisions runs
+// again: its inputs are no longer identical. The base check always runs. It reports whether the step was carried.
 func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step, sr *db.StepResult) (bool, error) {
 	r := e.confirmedResume()
 	name := step.Name()
@@ -28,6 +29,9 @@ func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step
 	}
 	at, interruptedAt := e.stepIndex(name), e.stepIndex(r.InterruptedStep)
 	if at < 0 || interruptedAt < 0 || at >= interruptedAt {
+		return false, nil
+	}
+	if (r.DecisionsChanged || r.OwesDecisionsCheck()) && readsIntent(name) {
 		return false, nil
 	}
 	prev := r.Steps[name]
@@ -84,6 +88,18 @@ func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step
 	}
 	e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, name, string(status), findings, "", nil)
 	return true, nil
+}
+
+// readsIntent reports whether a step's result depends on the user intent
+// (StepContext.UserIntent). Lint, Test, and repository gates only run
+// configured commands, and Screenshots judges each image against its own
+// expectation file.
+func readsIntent(name types.StepName) bool {
+	switch name {
+	case types.StepIntent, types.StepReview, types.StepDocument, types.StepPR:
+		return true
+	}
+	return false
 }
 
 // carryStepRecords copies what later steps and later resumes read from a

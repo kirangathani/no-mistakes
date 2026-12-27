@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -48,6 +49,22 @@ type ResumeContext struct {
 	// files a merge only touched on both sides cleanly. Review covers a
 	// merge's resolution, tests cover what both sides changed (section 3).
 	ReviewFiles []string
+	// DecisionsChanged is set when the run's decisions differ from the
+	// previous run's: a step that reads the intent and decisions is then never
+	// carried over.
+	DecisionsChanged bool
+	// DecisionsDiff is what no review has checked yet: the decisions added,
+	// changed, or withdrawn since the run whose decisions a review last
+	// checked (decisions_resume.go).
+	DecisionsDiff decisions.Diff
+	// decisionsCheckedRunID is that run, or "" when no review checked any.
+	decisionsCheckedRunID string
+}
+
+// OwesDecisionsCheck reports whether the review must check the whole branch
+// against decisions that changed.
+func (r *ResumeContext) OwesDecisionsCheck() bool {
+	return r != nil && !r.DecisionsDiff.Empty()
 }
 
 // StepPassed reports whether the previous run completed a step, or skipped
@@ -92,6 +109,25 @@ func encodeSkips(skips map[types.StepName]bool) string {
 	return string(encoded)
 }
 
+// trustedConfigIdentity names the trusted config the fence compares: the tree
+// entry of .no-mistakes.yaml at the default-branch commit the run read it
+// from. The commit itself would refuse every resume after an unrelated merge
+// to the default branch. A commit without the file has its own identity; an
+// unreadable one has none, which the fence always refuses.
+func trustedConfigIdentity(ctx context.Context, workDir, trustedSHA string) string {
+	if trustedSHA == "" {
+		return ""
+	}
+	entry, err := git.Run(ctx, workDir, "ls-tree", trustedSHA, "--", ".no-mistakes.yaml")
+	if err != nil {
+		return ""
+	}
+	if entry = strings.TrimSpace(entry); entry == "" {
+		return "no .no-mistakes.yaml"
+	}
+	return entry
+}
+
 // evaluateResume applies the fence. It returns a ResumeContext only when every
 // condition holds; otherwise the reason names the first that failed, and the
 // run validates everything:
@@ -100,13 +136,14 @@ func encodeSkips(skips map[types.StepName]bool) string {
 //   - this run's head strictly descends from the head the previous run
 //     validated, so every added commit is the coding agent's - or equals it,
 //     when a network drop or daemon restart interrupted that run (NM-I3);
-//   - the trusted config, intent, PR base, and skips are unchanged;
+//   - the trusted config (its content, trustedConfigIdentity), intent
+//     (exactly), PR base, and skips are unchanged - the decisions may differ;
 //   - the fix's first-parent history starts at that head, and every merge on
 //     it has exactly two parents;
 //   - the previous run passed its base check (its base tip is recorded) and
 //     got past it; the executor separately requires this run's base check to
 //     see the same base tip, or one the fix merged (confirmResumeScope).
-func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, trustedConfigSHA, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
+func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, trustedConfig, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
 	if !cfgResume {
 		return nil, "resume_after_fix is off"
 	}
@@ -148,7 +185,7 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 			return nil, reason
 		}
 	}
-	if trustedConfigSHA == "" || facts.TrustedConfigSHA != trustedConfigSHA {
+	if trustedConfig == "" || facts.TrustedConfig != trustedConfig {
 		return nil, "trusted config changed"
 	}
 	if facts.SkipsJSON != skipsJSON {
@@ -174,6 +211,9 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 	resume := &ResumeContext{FromRunID: prev.ID, PrevHead: prev.HeadSHA, BaseTip: facts.BaseTipSHA, Steps: byName, MergeCommits: merges, InterruptedStep: interrupted}
 	if !resume.StepPassed(types.StepRebase) {
 		return nil, fmt.Sprintf("previous run %s did not pass its base check", prev.ID)
+	}
+	if err := resumeDecisions(database, resume, prev, run, facts); err != nil {
+		return nil, fmt.Sprintf("decisions unreadable: %v", err)
 	}
 	return resume, ""
 }

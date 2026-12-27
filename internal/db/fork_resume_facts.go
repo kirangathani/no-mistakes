@@ -31,26 +31,38 @@ func migrateForkResumeFacts(sqlDB *sql.DB) error {
 	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN interrupted_step TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
 		return err
 	}
+	// decisions_checked_run_id: the run whose decisions a review had
+	// last checked when this run resumed, so a review that fails part-way
+	// leaves the next run what is still owed (pipeline.decisionsCheckedRun).
+	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN decisions_checked_run_id TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
+		return err
+	}
 	return nil
 }
 
 // RunResumeFacts is one run's fence inputs.
 type RunResumeFacts struct {
-	RunID            string
-	TrustedConfigSHA string
+	RunID string
+	// TrustedConfig identifies the trusted config's content
+	// (pipeline.trustedConfigIdentity). The column keeps its older name; rows
+	// an older daemon wrote hold a commit there, which matches no identity.
+	TrustedConfig    string
 	SkipsJSON        string
 	BaseTipSHA       string
 	ResumedFromRunID string
 	// InterruptedStep is the step the run was cut short in, or "".
 	InterruptedStep string
+	// DecisionsCheckedRunID is set with ResumedFromRunID, or "" when no
+	// review had checked any decision.
+	DecisionsCheckedRunID string
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
-func (d *DB) RecordRunResumeFacts(runID, trustedConfigSHA, skipsJSON string) error {
+func (d *DB) RecordRunResumeFacts(runID, trustedConfig, skipsJSON string) error {
 	_, err := d.sql.Exec(
 		`INSERT INTO run_resume_facts (run_id, trusted_config_sha, skips_json, created_at) VALUES (?, ?, ?, ?)
 		 ON CONFLICT(run_id) DO UPDATE SET trusted_config_sha = excluded.trusted_config_sha, skips_json = excluded.skips_json`,
-		runID, trustedConfigSHA, skipsJSON, now())
+		runID, trustedConfig, skipsJSON, now())
 	if err != nil {
 		return fmt.Errorf("record run resume facts: %w", err)
 	}
@@ -65,9 +77,10 @@ func (d *DB) SetRunBaseTip(runID, baseTipSHA string) error {
 	return nil
 }
 
-// SetRunResumedFrom records that a run resumed an earlier one.
-func (d *DB) SetRunResumedFrom(runID, fromRunID string) error {
-	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resumed_from_run_id = ? WHERE run_id = ?`, fromRunID, runID); err != nil {
+// SetRunResumedFrom records that a run resumed an earlier one, and the run
+// whose decisions a review had last checked by then.
+func (d *DB) SetRunResumedFrom(runID, fromRunID, decisionsCheckedRunID string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resumed_from_run_id = ?, decisions_checked_run_id = ? WHERE run_id = ?`, fromRunID, decisionsCheckedRunID, runID); err != nil {
 		return fmt.Errorf("record resumed-from run: %w", err)
 	}
 	return nil
@@ -106,8 +119,8 @@ UPDATE run_resume_facts SET interrupted_step = (
 func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
-		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfigSHA, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep)
+		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, decisions_checked_run_id FROM run_resume_facts WHERE run_id = ?`, runID,
+	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.DecisionsCheckedRunID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

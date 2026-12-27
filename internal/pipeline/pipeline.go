@@ -7,6 +7,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/forgecontext"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -86,6 +87,10 @@ type StepContext struct {
 	// authoritative acceptance criteria; an agent name ("claude", "codex", ...)
 	// means it was inferred from a transcript (a hint). Empty when no intent exists.
 	IntentSource string
+	// Decisions are the human decisions the run was started with
+	// (`axi run --decisions`); they override the task text in UserIntent
+	// wherever they conflict. Nil when the run was started without them.
+	Decisions *decisions.Record
 	// ConversationDir is where `axi run --conversation` captures live; the
 	// intent step reconciles the dispatch intent against the one captured for
 	// this run's submission (internal/conversation).

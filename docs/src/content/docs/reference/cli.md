@@ -131,6 +131,7 @@ no-mistakes axi run --intent "the user's goal" --no-publish-intent
 | `--intent`      | `string` | (none)  | What the user set out to accomplish; required to start a new run                                     |
 | `--verification-plan` | `string` | (none) | Path to a nonempty UTF-8 verification plan, at most 64 KiB (65,536 bytes), captured as separate evidence for a new run only |
 | `--conversation` | `string` | (none) | JSON Lines file of captain and dispatcher turns the Intent step reconciles `--intent` with; see [Conversation reconciliation](#conversation-reconciliation) |
+| `--decisions` | `string` | (none) | JSON Lines file of the decisions taken since `--intent` was written; they override it; see [Decisions](#decisions) |
 | `-y`, `--yes`   | `bool`   | `false` | Approve gates that hold no actionable findings until a gate the coding agent must fix, a decision point, or an outcome |
 | `--skip`        | `string` | (none)  | Comma-separated pipeline steps to skip                                                               |
 | `--base-branch` | `string` | (none)  | Integration branch for this run only; overrides [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) |
@@ -146,6 +147,28 @@ It is the user's goal or request, and no-mistakes uses it verbatim instead of tr
 Err on the side of completeness: include the goal, important decisions and tradeoffs, constraints or approaches ruled in or out, and explicit requests that might otherwise look surprising in the diff.
 When starting a new run, `axi run` refuses the default branch and uncommitted working trees with actionable errors instead of auto-branching or auto-committing.
 Ordinary reattachment to an in-flight run does not require `--intent`; [strict launch receipts](#strict-launch-receipts) require the original intent bytes on every retry.
+
+### Decisions
+
+```sh
+no-mistakes axi run --intent "the task text" --decisions /path/to/decisions.jsonl
+```
+
+`--intent` is the task as it was set. Decisions taken after that - at a gate, in answer to a reviewer's question, or in conversation with the person who owns the work - go in `--decisions`, apart from it. The file is JSON Lines, UTF-8, one object per decision:
+
+```json
+{"key":"csv-export","text":"Also export CSV.","source":"gate","outcome":"change","finding":"F2","recorded_at":"2026-12-26T10:00:00Z"}
+```
+
+- Every field is required and is a string. `source` is `gate`, `reviewer-question`, `firstmate-conversation`, or `captain-in-window`; `outcome` is `change` or `no-change` (a decision to keep behavior as it is); `finding` may be empty; `recorded_at` is an RFC 3339 time in UTC (`Z` or `+00:00`); any other offset refuses the file. A key appears once per file, carrying the decision's latest text.
+- An empty file means "decisions supplied, none yet". Omitting the flag means the caller does not use this channel, and the run behaves as before the flag existed.
+- The file is read once, credential-redacted, and captured before the push, so a later edit cannot change what the run sees. Only the capture's ID rides the push, so there is no push-option size limit. An unreadable file, a line that is not an object with every field as a string, a `source` or `outcome` outside its set, a `recorded_at` that is not RFC 3339 UTC, or a repeated key refuses the run with exit code 2 and pushes nothing.
+- The run stores its decisions as their own record, and writes a read-only copy to `decisions/decisions.jsonl` in its evidence directory for auditing. The copy is never published with the test evidence.
+- Every review prompt, the deep review's turns included, and the Document step's prompt get a separate Decisions section stating that the decisions override the task text wherever they conflict. It replaces the review's settled-questions list. The [Intent step](/no-mistakes/reference/pipeline-steps/#intent) reads the record too.
+- **Resuming.** The [resume check](/no-mistakes/reference/global-config/#resume_after_fix) compares `--intent` exactly and never the decisions, so a run whose only change is its decisions still resumes. Its review covers the fix as usual, and also checks the whole branch, from its merge base, against the decisions added, changed (text or outcome), or withdrawn since a review last checked them; one the branch does not satisfy becomes an ask-user finding, even when no commit touches it. Changing `--intent` itself validates everything.
+- A decision stays owed until a review that was asked to check it completes or parks, so a review that fails part-way passes it to the next run.
+- Reattaching to an active run ignores the flag with a note. A rerun inherits the selected run's decisions with its intent.
+- Support can be detected from `no-mistakes axi run --help`, which lists `--decisions`. A daemon older than the flag would drop the capture, so `axi run` refuses to drive a run that was given `--decisions` and did not record them.
 
 ### Verification plan attachment
 

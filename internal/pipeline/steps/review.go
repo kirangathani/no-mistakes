@@ -52,6 +52,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// attempt's journal (agent_progress.go). Scoping it to the empty fix
 	// would approve a head nobody reviewed.
 	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
+	branchBaseSHA := baseSHA
 	if fixCommitReview {
 		baseSHA = sctx.Resume.PrevHead
 		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
@@ -115,7 +116,10 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	}
 
 	reviewable := reviewablePaths(changed, sctx.Config.IgnorePatterns)
-	if len(reviewable) == 0 {
+	// Changed decisions are checked against the whole branch, so a fix with
+	// nothing reviewable of its own still needs the turn.
+	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
+	if len(reviewable) == 0 && !decisionsOwed {
 		sctx.Log("no changes to review")
 		noChangeFindings := Findings{
 			RiskLevel:     "low",
@@ -150,6 +154,12 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}
 	}
 
+	// Files an interrupted attempt judged are not read again, and it judged
+	// them against the decisions of its own run.
+	if len(judged) > 0 && sctx.Resume.OwesDecisionsCheck() {
+		decisionsOwed = true
+	}
+
 	// The review turn (initial and every post-fix rereview) carries the intent
 	// conformance obligation: when the intent is authoritative acceptance
 	// criteria (explicit --intent), a change that contradicts it must park via
@@ -171,7 +181,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable)
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -466,6 +476,11 @@ Risk assessment (after listing all findings):
 			return nil, err
 		}
 		findings = completed
+		if decisionsOwed {
+			// The decisions check reads files outside this review's scope;
+			// one listed here is expected, and must not fail the coverage gate.
+			findings.ReviewedPaths = inScopeReviewedPaths(findings.ReviewedPaths, reviewable)
+		}
 		needsApproval = hasBlockingFindings(findings.Items)
 		if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
 			sctx.Log(uncoveredReviewMessage(findings.ReviewedPaths, reviewable))

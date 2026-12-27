@@ -144,15 +144,14 @@ func TestIntentReconcile_RecordsTheCitedReconciliationAndRaisesRecordGaps(t *tes
 	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
 		t.Fatal(err)
 	}
-	if len(findings.Items) != 2 {
+	// A gap against the dispatcher's brief is no longer raised: decisions
+	// arrive as their own record.
+	if len(findings.Items) != 1 {
 		t.Fatalf("findings = %+v", findings.Items)
 	}
-	repoGap, briefGap := findings.Items[0], findings.Items[1]
+	repoGap := findings.Items[0]
 	if repoGap.Severity != "warning" || repoGap.Action != types.ActionAutoFix || repoGap.File != "docs/plan.md" || !strings.Contains(repoGap.Description, `captain, turn 2: "need the CLI command for marking"`) {
 		t.Fatalf("repo gap finding = %+v", repoGap)
-	}
-	if briefGap.Severity != "info" || briefGap.Action != types.ActionNoOp || briefGap.File != "" {
-		t.Fatalf("a brief gap cannot be fixed in the repository, so it must not block: %+v", briefGap)
 	}
 	log := f.log()
 	for _, want := range []string{"- Mark entries from the web ELN only.", "+ Mark entries from the web ELN or the CLI.", `captain, turn 3: "a follow-up PR, not now"`} {
@@ -334,5 +333,32 @@ func TestRenderLineDiffShowsOnlyChangedSentences(t *testing.T) {
 	got := renderLineDiff("# Task Build X. Mark from the web only. Ship it.", "# Task Build X. Mark from the web or the CLI. Ship it.")
 	if got != "- Mark from the web only.\n+ Mark from the web or the CLI." {
 		t.Fatalf("sentence diff = %q", got)
+	}
+}
+
+// Reconciliation reads the run's decisions record, and a change to it is a
+// change to what was reconciled: the next run reconciles again instead of
+// reusing the last answer.
+func TestIntentReconcile_ReadsTheDecisionsRecord(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t), reconcileAnswer(t))
+	f.sctx.Decisions = decisionRecord(t, decisionLine("digest", "Send the digest on Mondays"))
+	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.agent.calls[0].Prompt, "-----BEGIN RECORDED DECISIONS-----\n- [digest]") {
+		t.Fatal("the reconciler did not see the decisions record")
+	}
+	second, err := f.sctx.DB.InsertRun(f.sctx.Run.RepoID, f.sctx.Run.Branch, f.sctx.Run.HeadSHA, f.sctx.Run.BaseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Intent = f.sctx.Run.Intent
+	f.sctx.Run = second
+	f.sctx.Decisions = decisionRecord(t, decisionLine("digest", "Send the digest on Fridays"))
+	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.agent.calls) != 2 {
+		t.Fatalf("changed decisions reused the last reconciliation: %d agent calls", len(f.agent.calls))
 	}
 }
