@@ -107,7 +107,7 @@ func TestCheck_RefusesARenameThatCollapsesTwoNames(t *testing.T) {
 
 func TestTokenizeJS_FailsClosedOnUnterminatedInput(t *testing.T) {
 	for _, src := range []string{"const a = 'x;\n", "/* open", "const t = `a ${b", "x = /abc\n"} {
-		if _, err := tokenizeJS([]byte(src)); err == nil {
+		if _, err := tokenizeJS([]byte(src), false); err == nil {
 			t.Fatalf("tokenized %q", src)
 		}
 	}
@@ -139,5 +139,101 @@ func TestCheck_RefusesCommentsThatAreCode(t *testing.T) {
 	plain := "//go:build linux\n\n// Package x does a thing.\npackage x\n"
 	if result := Check([]Change{modified("x.go", plain, strings.Replace(plain, "does a thing", "does another thing", 1))}); !result.OK() {
 		t.Fatalf("an ordinary comment beside a directive was refused: %s", result.Error())
+	}
+}
+
+const tsxBefore = `// Page renders the dashboard.
+import { useState } from "react";
+
+const pick = <T,>(xs: T[]): T => xs[0];
+const first = <T extends object>(x: T) => x;
+const slug = /^[a-z]+\/[a-z]+$/i; // an ordinary regex
+
+export function Page({ items }: { items: Item[] }) {
+  const [n, setN] = useState<number>(0);
+  const ok = n < items.length && items.length > 0;
+  return (
+    <div className="mb-8 flex" data-x='a/b'>
+      {/* a comment inside JSX */}
+      <h1 className="page-title">
+        {n > 0 ? ` + "`Welcome, ${n}`" + ` : "Dashboard"}
+      </h1>
+      <p>Don't divide by zero: 1/2 // not a comment /* nor this */</p>
+      <>
+        <Item.Row {...items[0]} onClick={() => setN(n + 1)} />
+        <br/>
+        {items.map((it) => (
+          <span key={it.id}>{it.name}</span>
+        ))}
+      </>
+    </div>
+  );
+}
+`
+
+func TestCheck_TSXCommentEditsPassAndCodeEditsAreRefused(t *testing.T) {
+	for _, src := range []string{tsxBefore} {
+		if _, err := tokenizeJS([]byte(src), true); err != nil {
+			t.Fatalf("valid TSX did not tokenize: %v", err)
+		}
+	}
+	allowed := map[string]Change{
+		"line comment":   modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "// an ordinary regex", "// matches owner/name", 1)),
+		"jsx comment":    modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "a comment inside JSX", "the heading follows", 1)),
+		"leading banner": modified("page.jsx", tsxBefore, strings.Replace(tsxBefore, "renders the dashboard", "renders the home dashboard", 1)),
+	}
+	for name, change := range allowed {
+		t.Run("allows "+name, func(t *testing.T) {
+			if result := Check([]Change{change}); !result.OK() {
+				t.Fatalf("comment edit refused: %s", result.Error())
+			}
+		})
+	}
+	refused := map[string]Change{
+		"jsx text":            modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "Don't divide", "Do not divide", 1)),
+		"text after //":       modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "// not a comment", "// not a remark", 1)),
+		"text inside /*":      modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "nor this", "nor that", 1)),
+		"attribute value":     modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, `"page-title"`, `"title"`, 1)),
+		"single-quoted attr":  modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, `'a/b'`, `'a/c'`, 1)),
+		"attribute name":      modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "data-x=", "data-y=", 1)),
+		"embedded expression": modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "setN(n + 1)", "setN(n + 2)", 1)),
+		"template in jsx":     modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "Welcome, ", "Hello, ", 1)),
+		"tag name":            modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "<br/>", "<hr/>", 1)),
+		"comparison":          modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "n < items.length", "n <= items.length", 1)),
+		"generic":             modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "useState<number>", "useState<string>", 1)),
+		"regex body":          modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "[a-z]+$", "[a-z]*$", 1)),
+		"comment to code":     modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "{/* a comment inside JSX */}", "{n}", 1)),
+		"element added":       modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "<br/>", "<br/><br/>", 1)),
+		"text added":          modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "</h1>", "</h1>\n      Hi", 1)),
+	}
+	for name, change := range refused {
+		t.Run("refuses "+name, func(t *testing.T) {
+			if result := Check([]Change{change}); result.OK() {
+				t.Fatal("a code change in TSX was allowed")
+			}
+		})
+	}
+}
+
+func TestTokenizeJS_JSXFailsClosedOnUnreadableInput(t *testing.T) {
+	for _, src := range []string{
+		"const a = <div>text",
+		"const a = <div></span>;",
+		"const a = <div className=\"x>;",
+		"const a = <div>{x</div>;",
+		"const a = <div {...p} @>;",
+	} {
+		if _, err := tokenizeJS([]byte(src), true); err == nil {
+			t.Fatalf("tokenized %q", src)
+		}
+	}
+}
+
+func TestTokenizeJS_PlainTypeScriptKeepsTypeAssertions(t *testing.T) {
+	if jsxFile("a.ts") || jsxFile("a.mts") || !jsxFile("a.tsx") || !jsxFile("a.jsx") || !jsxFile("a.js") {
+		t.Fatal("jsxFile misclassified an extension")
+	}
+	if _, err := tokenizeJS([]byte("const n = <number>x / 2;\n"), false); err != nil {
+		t.Fatalf("a .ts type assertion did not tokenize: %v", err)
 	}
 }

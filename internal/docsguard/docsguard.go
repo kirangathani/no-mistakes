@@ -118,7 +118,7 @@ func tokenize(p string, src []byte) ([]token, error) {
 	case langGo:
 		return tokenizeGo(src)
 	case langJS:
-		return tokenizeJS(src)
+		return tokenizeJS(src, jsxFile(p))
 	}
 	return nil, fmt.Errorf("no comment-aware check for this file type")
 }
@@ -247,7 +247,7 @@ func functionDeclarations(p string, src []byte) []string {
 	case langGo:
 		return goFunctionDeclarations(src)
 	case langJS:
-		return jsFunctionDeclarations(src)
+		return jsFunctionDeclarations(src, jsxFile(p))
 	}
 	return nil
 }

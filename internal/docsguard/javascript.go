@@ -1,7 +1,9 @@
 package docsguard
 
 import (
+	"bytes"
 	"fmt"
+	"path"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,14 +33,39 @@ var regexAfterKeyword = map[string]bool{
 // tokenizeJS returns JavaScript/TypeScript's comment-free token stream. It
 // reads strings, template literals (with nested substitutions), and regex
 // literals as single tokens so a comment marker inside them is never taken
-// for a comment, and it fails rather than guess on unterminated input.
-func tokenizeJS(src []byte) ([]token, error) {
-	t := jsTokenizer{src: src}
-	if err := t.run(); err != nil {
+// for a comment, and it fails rather than guess on unterminated input. With
+// jsx set it also reads JSX elements: tag names, attributes, and text are
+// tokens (so "//" or "/*" in JSX text is text, not a comment), and each
+// {expression} is tokenized as JavaScript.
+func tokenizeJS(src []byte, jsx bool) ([]token, error) {
+	t := jsTokenizer{src: src, jsx: jsx}
+	if err := t.code(false); err != nil {
 		return nil, err
+	}
+	for _, kind := range t.braces {
+		if kind == braceTemplate {
+			return nil, t.errorf("unterminated template substitution")
+		}
 	}
 	return t.out, nil
 }
+
+// jsxFile reports whether p may hold JSX. Plain TypeScript (.ts, .mts, .cts)
+// may not: there "<T>x" is a type assertion.
+func jsxFile(p string) bool {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".ts", ".mts", ".cts":
+		return false
+	}
+	return true
+}
+
+// Brace kinds on jsTokenizer.braces.
+const (
+	braceBlock    = iota // an ordinary { ... }
+	braceTemplate        // a template substitution ${ ... }; its close resumes the template
+	braceJSX             // a JSX {expression}; its close returns to the JSX
+)
 
 type jsTokenizer struct {
 	src []byte
@@ -47,9 +74,9 @@ type jsTokenizer struct {
 	// nl is set when a line break (or a comment spanning lines) has been seen
 	// since the last token; the next token carries it.
 	nl bool
-	// braces tracks open braces; true marks a template substitution's brace,
-	// whose close resumes the template literal.
-	braces []bool
+	// braces tracks open braces by kind (braceBlock, braceTemplate, braceJSX).
+	braces []int
+	jsx    bool
 }
 
 func (t *jsTokenizer) errorf(format string, args ...any) error {
@@ -102,7 +129,9 @@ func (t *jsTokenizer) regexAllowed() bool {
 	return true
 }
 
-func (t *jsTokenizer) run() error {
+// code tokenizes JavaScript until the end of input or, when inJSX, until the
+// brace closing the JSX {expression} it was called for.
+func (t *jsTokenizer) code(inJSX bool) error {
 	for t.i < len(t.src) {
 		c := t.src[t.i]
 		switch {
@@ -141,24 +170,32 @@ func (t *jsTokenizer) run() error {
 			if err := t.regex(); err != nil {
 				return err
 			}
+		case c == '<' && t.jsx && t.regexAllowed() && t.jsxStarts():
+			if err := t.element(); err != nil {
+				return err
+			}
 		case c == '{':
-			t.braces = append(t.braces, false)
+			t.braces = append(t.braces, braceBlock)
 			t.emit("{", false)
 			t.i++
 		case c == '}':
-			if n := len(t.braces); n > 0 && t.braces[n-1] {
+			kind := braceBlock
+			if n := len(t.braces); n > 0 {
+				kind = t.braces[n-1]
 				t.braces = t.braces[:n-1]
+			}
+			if kind == braceTemplate {
 				t.i++
 				if err := t.template("}"); err != nil {
 					return err
 				}
 				continue
 			}
-			if n := len(t.braces); n > 0 {
-				t.braces = t.braces[:n-1]
-			}
 			t.emit("}", false)
 			t.i++
+			if kind == braceJSX {
+				return nil
+			}
 		default:
 			r, size := utf8.DecodeRune(t.src[t.i:])
 			switch {
@@ -186,10 +223,8 @@ func (t *jsTokenizer) run() error {
 			}
 		}
 	}
-	for _, template := range t.braces {
-		if template {
-			return t.errorf("unterminated template substitution")
-		}
+	if inJSX {
+		return t.errorf("unterminated JSX expression")
 	}
 	return nil
 }
@@ -232,7 +267,7 @@ func (t *jsTokenizer) template(prefix string) error {
 			if t.i+1 < len(t.src) && t.src[t.i+1] == '{' {
 				t.emit(prefix+string(t.src[start:t.i])+"${", false)
 				t.i += 2
-				t.braces = append(t.braces, true)
+				t.braces = append(t.braces, braceTemplate)
 				return nil
 			}
 		}
@@ -291,8 +326,8 @@ func isJSIdentPart(r rune) bool {
 // jsFunctionDeclarations names the functions src declares: `function name`,
 // `const|let|var name = ` followed by a function or arrow form, and class or
 // object methods `name(` at the start of a member.
-func jsFunctionDeclarations(src []byte) []string {
-	toks, err := tokenizeJS(src)
+func jsFunctionDeclarations(src []byte, jsx bool) []string {
+	toks, err := tokenizeJS(src, jsx)
 	if err != nil {
 		return nil
 	}
@@ -328,4 +363,232 @@ func jsFunctionDeclarations(src []byte) []string {
 		}
 	}
 	return names
+}
+
+// jsxStarts reports whether the "<" at t.i, in a position where an
+// expression may start, opens a JSX element rather than a TSX generic arrow
+// function's type parameters (<T,> or <T extends U>).
+func (t *jsTokenizer) jsxStarts() bool {
+	j := skipSpaces(t.src, t.i+1)
+	if j < len(t.src) && t.src[j] == '>' {
+		return true
+	}
+	word, j := readWord(t.src, j)
+	if word == "" {
+		return false
+	}
+	j = skipSpaces(t.src, j)
+	if j < len(t.src) && t.src[j] == ',' {
+		return false
+	}
+	if next, k := readWord(t.src, j); next == "extends" {
+		k = skipSpaces(t.src, k)
+		return k < len(t.src) && t.src[k] == '='
+	}
+	return true
+}
+
+func skipSpaces(src []byte, j int) int {
+	for j < len(src) && strings.IndexByte(" \t\n\r\f\v", src[j]) >= 0 {
+		j++
+	}
+	return j
+}
+
+func readWord(src []byte, j int) (string, int) {
+	start := j
+	for j < len(src) {
+		r, size := utf8.DecodeRune(src[j:])
+		if !isJSIdentPart(r) {
+			break
+		}
+		j += size
+	}
+	return string(src[start:j]), j
+}
+
+// jsxSpace skips whitespace and comments inside a JSX tag. Line breaks there
+// have no meaning, so they do not mark the next token.
+func (t *jsTokenizer) jsxSpace() error {
+	for t.i < len(t.src) {
+		switch c := t.src[t.i]; {
+		case strings.IndexByte(" \t\n\r\f\v", c) >= 0:
+			t.i++
+		case c == '/' && t.i+1 < len(t.src) && t.src[t.i+1] == '/':
+			start := t.i
+			for t.i < len(t.src) && t.src[t.i] != '\n' {
+				t.i++
+			}
+			t.directive(string(t.src[start:t.i]))
+		case c == '/' && t.i+1 < len(t.src) && t.src[t.i+1] == '*':
+			end := indexFrom(t.src, t.i+2, "*/")
+			if end < 0 {
+				return t.errorf("unterminated block comment")
+			}
+			start := t.i
+			t.i = end + 2
+			t.directive(string(t.src[start:t.i]))
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// jsxName reads a JSX tag or attribute name (a, my-el, svg:rect, Foo.Bar),
+// or "" when none starts at t.i. plain is set for a bare identifier, which a
+// function rename may change like any other use of the name.
+func (t *jsTokenizer) jsxName() (name string, plain bool) {
+	start := t.i
+	plain = true
+	for t.i < len(t.src) {
+		r, size := utf8.DecodeRune(t.src[t.i:])
+		if r == '-' || r == ':' || r == '.' {
+			plain = false
+		} else if !isJSIdentPart(r) || (t.i == start && !isJSIdentStart(r)) {
+			break
+		}
+		t.i += size
+	}
+	name = string(t.src[start:t.i])
+	return name, plain && name != "" && !jsKeywords[name]
+}
+
+// element reads a JSX element or fragment starting at the "<" at t.i.
+func (t *jsTokenizer) element() error {
+	t.emit("<", false)
+	t.i++
+	if err := t.jsxSpace(); err != nil {
+		return err
+	}
+	name, plain := t.jsxName()
+	if name != "" {
+		t.emit(name, plain)
+	}
+	for {
+		if err := t.jsxSpace(); err != nil {
+			return err
+		}
+		if t.i >= len(t.src) {
+			return t.errorf("unterminated JSX tag")
+		}
+		c := t.src[t.i]
+		r, _ := utf8.DecodeRune(t.src[t.i:])
+		switch {
+		case c == '/' && t.i+1 < len(t.src) && t.src[t.i+1] == '>' && name != "":
+			t.emit("/>", false)
+			t.i += 2
+			return nil
+		case c == '>':
+			t.emit(">", false)
+			t.i++
+			return t.children(name)
+		case c == '{' && name != "":
+			if err := t.jsxExpression(); err != nil {
+				return err
+			}
+		case isJSIdentStart(r) && name != "":
+			attr, _ := t.jsxName()
+			t.emit(attr, false)
+			if err := t.jsxSpace(); err != nil {
+				return err
+			}
+			if t.i < len(t.src) && t.src[t.i] == '=' {
+				t.emit("=", false)
+				t.i++
+				if err := t.jsxSpace(); err != nil {
+					return err
+				}
+				if err := t.attributeValue(); err != nil {
+					return err
+				}
+			}
+		default:
+			return t.errorf("unexpected %q in JSX tag", string(r))
+		}
+	}
+}
+
+func (t *jsTokenizer) attributeValue() error {
+	if t.i >= len(t.src) {
+		return t.errorf("missing JSX attribute value")
+	}
+	switch q := t.src[t.i]; q {
+	case '"', '\'':
+		// JSX attribute strings have no escapes and may span lines.
+		end := bytes.IndexByte(t.src[t.i+1:], q)
+		if end < 0 {
+			return t.errorf("unterminated JSX attribute string")
+		}
+		t.emit(string(t.src[t.i:t.i+end+2]), false)
+		t.i += end + 2
+		return nil
+	case '{':
+		return t.jsxExpression()
+	case '<':
+		return t.element()
+	}
+	return t.errorf("unexpected %q as a JSX attribute value", string(t.src[t.i]))
+}
+
+// jsxExpression reads a JSX {expression} (or {...spread}, or a {/* comment */}
+// container) as JavaScript.
+func (t *jsTokenizer) jsxExpression() error {
+	t.braces = append(t.braces, braceJSX)
+	t.emit("{", false)
+	t.i++
+	return t.code(true)
+}
+
+// children reads an element's children up to and including its closing tag,
+// which must name the same element.
+func (t *jsTokenizer) children(name string) error {
+	for t.i < len(t.src) {
+		switch t.src[t.i] {
+		case '{':
+			if err := t.jsxExpression(); err != nil {
+				return err
+			}
+		case '<':
+			j := skipSpaces(t.src, t.i+1)
+			if j >= len(t.src) || t.src[j] != '/' {
+				if err := t.element(); err != nil {
+					return err
+				}
+				continue
+			}
+			t.emit("</", false)
+			t.i = j + 1
+			if err := t.jsxSpace(); err != nil {
+				return err
+			}
+			closing, plain := t.jsxName()
+			if closing != name {
+				return t.errorf("closing tag </%s> does not match <%s>", closing, name)
+			}
+			if closing != "" {
+				t.emit(closing, plain)
+			}
+			if err := t.jsxSpace(); err != nil {
+				return err
+			}
+			if t.i >= len(t.src) || t.src[t.i] != '>' {
+				return t.errorf("unterminated JSX closing tag")
+			}
+			t.emit(">", false)
+			t.i++
+			return nil
+		default:
+			start := t.i
+			for t.i < len(t.src) && t.src[t.i] != '{' && t.src[t.i] != '<' {
+				t.i++
+			}
+			text := string(t.src[start:t.i])
+			// JSX drops whitespace-only text that spans lines.
+			if strings.TrimSpace(text) != "" || !strings.ContainsAny(text, "\n\r") {
+				t.emit("jsxtext:"+text, false)
+			}
+		}
+	}
+	return t.errorf("unterminated JSX element <%s>", name)
 }
