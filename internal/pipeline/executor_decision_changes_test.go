@@ -429,3 +429,59 @@ func TestDecisionChanges_AskBoundSurvivesARestart(t *testing.T) {
 		t.Fatal("asked a third time or pushed")
 	}
 }
+
+// A change judged at Review's completion is never sent again: the hold before
+// Push sends only the change stored after it.
+func TestDecisionChanges_AJudgedChangeIsNeverSentAgain(t *testing.T) {
+	database, p, run, repo := setupTest(t)
+	review := &judgingReviewStep{}
+	review.execute = func(sctx *StepContext) (*StepOutcome, error) {
+		storeChange(t, database, sctx.Run, "a=use B")
+		return &StepOutcome{ReviewApprovedHeadSHA: sctx.Run.HeadSHA}, nil
+	}
+	_, _, push, steps := decisionPipeline(review, func(sctx *StepContext) {
+		storeChange(t, database, sctx.Run, "a=use B", "b=keep C")
+	})
+	exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), steps, nil)
+	if err := runToEnd(t, exec, run, repo); err != nil {
+		t.Fatal(err)
+	}
+	got := review.askedTurns()
+	if len(got) != 2 || strings.Join(got[0], ",") != "a@1" || strings.Join(got[1], ",") != "b@1" {
+		t.Fatalf("verdict turns = %v, want a@1 then only b@1", got)
+	}
+	if push.count() != 1 {
+		t.Fatal("push did not run")
+	}
+}
+
+// The completion boundary under -race: a change stored concurrently with
+// Review's completion is judged whichever side wins, and the run never
+// completes with a change pending.
+func TestDecisionChanges_ConcurrentChangeAtTheCompletionBoundaryIsAlwaysJudged(t *testing.T) {
+	for i := 0; i < 15; i++ {
+		database, p, run, repo := setupTest(t)
+		release := make(chan struct{})
+		stored := make(chan struct{})
+		review := &judgingReviewStep{}
+		review.execute = func(sctx *StepContext) (*StepOutcome, error) {
+			go func() {
+				<-release
+				storeChange(t, database, sctx.Run, "a=use B")
+				close(stored)
+			}()
+			close(release)
+			return &StepOutcome{ReviewApprovedHeadSHA: sctx.Run.HeadSHA}, nil
+		}
+		exec := NewExecutor(database, p, &config.Config{}, newFakeSessionAgent(), []Step{review, &stepFunc{name: types.StepDocument, fn: func(*StepContext) { <-stored }}, &stepFunc{name: types.StepPush}}, nil)
+		if err := runToEnd(t, exec, run, repo); err != nil {
+			t.Fatal(err)
+		}
+		if pending, _ := database.PendingDecisionChanges(run.ID); len(pending) != 0 {
+			t.Fatalf("iteration %d: run finished with %v pending", i, pending)
+		}
+		if got := review.askedTurns(); len(got) != 1 {
+			t.Fatalf("iteration %d: verdict turns = %v", i, got)
+		}
+	}
+}
