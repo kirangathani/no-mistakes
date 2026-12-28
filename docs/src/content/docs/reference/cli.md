@@ -167,7 +167,7 @@ no-mistakes axi run --intent "the task text" --decisions /path/to/decisions.json
 - Every review prompt, the deep review's turns included, and the Document step's prompt get a separate Decisions section stating that the decisions override the task text wherever they conflict. It replaces the review's settled-questions list. The [Intent step](/no-mistakes/reference/pipeline-steps/#intent) reads the record too.
 - **Resuming.** The [resume check](/no-mistakes/reference/global-config/#resume_after_fix) compares `--intent` exactly and never the decisions, so a run whose only change is its decisions still resumes. Its review covers the fix as usual, and also checks the whole branch, from its merge base, against the decisions added, changed (text or outcome), or withdrawn since a review last checked them; one the branch does not satisfy becomes an ask-user finding, even when no commit touches it. Changing `--intent` itself validates everything.
 - A decision stays owed until a review that was asked to check it completes or parks, so a review that fails part-way passes it to the next run.
-- Reattaching to an active run ignores the flag with a note. A rerun inherits the selected run's decisions with its intent.
+- Reattaching to an active run ignores the flag with a note; give a running or completed run a decision taken after it started with [`axi change-decisions`](#no-mistakes-axi-change-decisions). A rerun inherits the selected run's decisions with its intent.
 - Support can be detected from `no-mistakes axi run --help`, which lists `--decisions`. A daemon older than the flag would drop the capture, so `axi run` refuses to drive a run that was given `--decisions` and did not record them.
 
 ### Verification plan attachment
@@ -333,6 +333,49 @@ This is not a gate response, and `axi respond` does not accept an answer. The an
 Every answered question is recorded per branch, so a later cold reviewer receives it as settled and does not re-raise it, and the question and answer appear in the PR body's review conversation.
 
 Answering requires an active run, because only its executor can resume the reviewer.
+
+## no-mistakes axi change-decisions
+
+Give the current branch's run a decision taken after it started - added, changed, or withdrawn - for the run's own reviewer to judge. Works with [`review.conversation`](/no-mistakes/reference/repo-config/#reviewconversation) on or off and in the single and the [deep](/no-mistakes/reference/repo-config/#reviewdeep) review.
+
+```sh
+no-mistakes axi change-decisions --decisions /path/to/decisions.jsonl
+```
+
+| Flag          | Type     | Default | Description |
+| ------------- | -------- | ------- | ----------- |
+| `--decisions` | `string` | (none)  | The WHOLE current decisions list, JSON Lines in the [`--decisions`](#decisions) shape; required |
+
+**Input.** The file is the caller's complete current list, exactly as `axi run --decisions` takes it, and is validated the same way. It carries decisions only: there is no free text for the reviewer and no way to give a verdict, so a worker cannot use it to tell the reviewer to pass its own code. The daemon compares it with the run's current decisions (its starting list with every earlier change applied) by key:
+
+- a key the run lacks, or whose `text` or `outcome` differs, is stored as the next version of that key (`kind: set`);
+- a key the run holds that the file lacks is stored as withdrawn (`kind: withdraw`). Decisions the Intent step found in the conversation stay unless the file names them, so leaving them out withdraws nothing;
+- everything else stores nothing. Versions count from 1 per run and key; sending the same list again stores nothing.
+
+From then on every step of the run reads its decisions with the newest version of each key applied.
+
+**Which run.** The current branch's active run, else its most recent run. There is no `--run`, for the reason [`axi answer`](#no-mistakes-axi-answer) gives; run it from a clone on the branch. The caller's `HEAD` is sent too.
+
+**What happens.**
+
+- **Active run.** The reviewer gives every stored version a verdict before Review completes: a single reviewer may read it at its checkpoints, a deep review's lead gets every change stored before it starts, and any change still without a verdict when Review would complete resumes the reviewer's session with exactly that change. A change stored after Review completed holds the run before its next push, PR or CI outcome for the same verdict. See [Review](/no-mistakes/reference/pipeline-steps/#decision-changes).
+- **Completed run.** Reopened straight at Review with the same reviewer, without repeating intent, base check, lint or tests, when its code is unchanged apart from the Document step's commit (the run's head contains the caller's `HEAD`) and its PR is open. Every verdict unaffected completes the run again; anything else fails it at Review.
+- **Failed or cancelled run, or none.** Refused: start a run with the decisions file instead.
+
+**Output** (TOON on stdout):
+
+| Field | Present | Meaning |
+| ----- | ------- | ------- |
+| `outcome` | always | `stored` (on an active run, which judges it itself), `reopened` (a completed run reopened at Review), `unchanged` (nothing differed; nothing stored), or `refused` (nothing stored) |
+| `run` | when a run was found | the run ID |
+| `run_status` | when a run was found | the run's status after the call (`running` for a reopened run) |
+| `stored` | always | the versions stored by this call: `key`, `version`, `kind` (`set` or `withdraw`); empty unless `outcome` is `stored` or `reopened` |
+| `refusal` | when `outcome` is `refused` | `no-run`, `run-not-completed` (failed or cancelled), `review-not-completed`, `new-commits` (the branch has commits the run did not validate: push them for a new run), `pr-merged`, `pr-closed`, or `pr-state-unreadable` (the live PR lookup failed) |
+| `detail` | usually | a sentence on what happens next |
+
+The verdicts are read from the run: `axi status` for its state, and the run fails at Review naming the decision when a change needs code.
+
+**Exit codes.** `0` when `outcome` is `stored`, `reopened` or `unchanged`; `1` for an operational failure (repository not initialized, daemon unreachable, store failed); `2` for bad input (no `--decisions`, or a file that cannot be read or is not the `--decisions` shape - nothing is sent); `3` when `outcome` is `refused`.
 
 ## no-mistakes axi status
 
