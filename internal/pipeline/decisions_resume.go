@@ -138,7 +138,9 @@ func WriteDecisionsEvidence(evidenceDir string, rec *decisions.Record) {
 // resumeDecisions fills a resume's decisions facts. The diff is taken against
 // the decisions a review last checked, as of prev, so a review that failed
 // part-way passes what it owed to the next run; with no such review every
-// current decision is owed. A run without --decisions owes nothing.
+// current decision is owed. Both sides are the one list (loadRunDecisions), so a
+// decision the intent step added counts like a recorded one. A run without a
+// list owes nothing.
 func resumeDecisions(database *db.DB, resume *ResumeContext, prev, run *db.Run, facts *db.RunResumeFacts) error {
 	cur, err := loadRunDecisions(database, run.ID)
 	if err != nil {

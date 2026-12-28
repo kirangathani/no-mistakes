@@ -333,8 +333,10 @@ func TestIntentReconcile_AChangedRecordReadsAgain(t *testing.T) {
 // answer, and an answer whose every addition is dropped all go on.
 func TestIntentReconcile_NoOutcomeParks(t *testing.T) {
 	for name, answer := range map[string]func(context.Context, agent.RunOpts) (*agent.Result, error){
-		"agent fails":       func(context.Context, agent.RunOpts) (*agent.Result, error) { return nil, os.ErrDeadlineExceeded },
-		"unreadable answer": func(context.Context, agent.RunOpts) (*agent.Result, error) { return &agent.Result{Output: []byte("nope")}, nil },
+		"agent fails": func(context.Context, agent.RunOpts) (*agent.Result, error) { return nil, os.ErrDeadlineExceeded },
+		"unreadable answer": func(context.Context, agent.RunOpts) (*agent.Result, error) {
+			return &agent.Result{Output: []byte("nope")}, nil
+		},
 		"all dropped": func(context.Context, agent.RunOpts) (*agent.Result, error) {
 			return &agent.Result{Output: reconcileAnswer(nil, addition("x", 9, "anything"))}, nil
 		},
