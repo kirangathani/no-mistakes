@@ -152,6 +152,9 @@ const slug = /^[a-z]+\/[a-z]+$/i; // an ordinary regex
 export function Page({ items }: { items: Item[] }) {
   const [n, setN] = useState<number>(0);
   const ok = n < items.length && items.length > 0;
+  const el = document.body?.closest?.<HTMLElement>("li");
+  let i = 0;
+  if (i++ < n) i--;
   return (
     <div className="mb-8 flex" data-x='a/b'>
       {/* a comment inside JSX */}
@@ -162,6 +165,7 @@ export function Page({ items }: { items: Item[] }) {
       <>
         <Item.Row {...items[0]} onClick={() => setN(n + 1)} />
         <br/>
+        <Table<Row> rows={items} />
         {items.map((it) => (
           <span key={it.id}>{it.name}</span>
         ))}
@@ -203,6 +207,9 @@ func TestCheck_TSXCommentEditsPassAndCodeEditsAreRefused(t *testing.T) {
 		"generic":             modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "useState<number>", "useState<string>", 1)),
 		"regex body":          modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "[a-z]+$", "[a-z]*$", 1)),
 		"comment to code":     modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "{/* a comment inside JSX */}", "{n}", 1)),
+		"optional call type":  modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "<HTMLElement>", "<HTMLDivElement>", 1)),
+		"postfix comparison":  modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "i++ < n", "i++ <= n", 1)),
+		"jsx type argument":   modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "<Table<Row>", "<Table<Item>", 1)),
 		"element added":       modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "<br/>", "<br/><br/>", 1)),
 		"text added":          modified("page.tsx", tsxBefore, strings.Replace(tsxBefore, "</h1>", "</h1>\n      Hi", 1)),
 	}
@@ -222,6 +229,8 @@ func TestTokenizeJS_JSXFailsClosedOnUnreadableInput(t *testing.T) {
 		"const a = <div className=\"x>;",
 		"const a = <div>{x</div>;",
 		"const a = <div {...p} @>;",
+		"const a = <Table<Row @> />;",
+		"const a = <Table<Row />;",
 	} {
 		if _, err := tokenizeJS([]byte(src), true); err == nil {
 			t.Fatalf("tokenized %q", src)

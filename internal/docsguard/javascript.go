@@ -119,8 +119,15 @@ func (t *jsTokenizer) regexAllowed() bool {
 	}
 	prev := t.out[i].text
 	switch prev {
-	case ")", "]", "}":
+	case ")", "]", "}", "++", "--":
+		// A "++" or "--" before a slash or "<" is postfix: prefix use there
+		// would be a syntax error.
 		return false
+	case ".":
+		// "?.<T>(" is an optional call's type arguments.
+		if i > 0 && t.out[i-1].text == "?" {
+			return false
+		}
 	}
 	r, _ := utf8.DecodeRuneInString(prev)
 	if isJSIdentStart(r) || unicode.IsDigit(r) || r == '"' || r == '\'' || r == '`' {
@@ -217,6 +224,11 @@ func (t *jsTokenizer) code(inJSX bool) error {
 					t.i++
 				}
 				t.emit(string(t.src[start:t.i]), false)
+			case (c == '+' || c == '-') && t.i+1 < len(t.src) && t.src[t.i+1] == c:
+				// "++" and "--" are one token, so regexAllowed can tell a
+				// postfix "x++ < y" from "x + +y".
+				t.emit(string(t.src[t.i:t.i+2]), false)
+				t.i += 2
 			default:
 				t.emit(string(t.src[t.i:t.i+size]), false)
 				t.i += size
@@ -464,6 +476,14 @@ func (t *jsTokenizer) element() error {
 	name, plain := t.jsxName()
 	if name != "" {
 		t.emit(name, plain)
+		if err := t.jsxSpace(); err != nil {
+			return err
+		}
+		if t.i < len(t.src) && t.src[t.i] == '<' {
+			if err := t.typeArguments(); err != nil {
+				return err
+			}
+		}
 	}
 	for {
 		if err := t.jsxSpace(); err != nil {
@@ -505,6 +525,51 @@ func (t *jsTokenizer) element() error {
 			}
 		default:
 			return t.errorf("unexpected %q in JSX tag", string(r))
+		}
+	}
+}
+
+// typeArguments reads a JSX element's type arguments (<Table<Row> ...>), from
+// the "<" at t.i to its matching ">", as tokens. It accepts only what type
+// arguments hold - names, strings, and type punctuation - and fails on
+// anything else.
+func (t *jsTokenizer) typeArguments() error {
+	depth := 0
+	for {
+		if err := t.jsxSpace(); err != nil {
+			return err
+		}
+		if t.i >= len(t.src) {
+			return t.errorf("unterminated JSX type arguments")
+		}
+		c := t.src[t.i]
+		r, size := utf8.DecodeRune(t.src[t.i:])
+		switch {
+		case c == '"' || c == '\'':
+			if err := t.quoted(c); err != nil {
+				return err
+			}
+			continue
+		case isJSIdentStart(r) || unicode.IsDigit(r):
+			word, j := readWord(t.src, t.i)
+			t.emit(word, !jsKeywords[word])
+			t.i = j
+			continue
+		case c == '=' && t.i+1 < len(t.src) && t.src[t.i+1] == '>':
+			t.emit("=>", false)
+			t.i += 2
+			continue
+		case c == '<':
+			depth++
+		case c == '>':
+			depth--
+		case strings.IndexByte("[](){},.:;|&?", c) < 0:
+			return t.errorf("unexpected %q in JSX type arguments", string(r))
+		}
+		t.emit(string(t.src[t.i:t.i+size]), false)
+		t.i += size
+		if depth == 0 {
+			return nil
 		}
 	}
 }
