@@ -11,6 +11,10 @@ func TestMerge_ReviewDeepDefaults(t *testing.T) {
 	if got != want {
 		t.Fatalf("review.deep defaults = %+v, want %+v", got, want)
 	}
+	// Every default assignment runs at once (captain, 2026-12-28).
+	if got.MaxParallel != 4 || got.MaxParallel != got.MaxReviewers {
+		t.Fatalf("default max_parallel = %d, want 4, equal to max_reviewers %d", got.MaxParallel, got.MaxReviewers)
+	}
 	cfg, err := LoadRepoFromBytes([]byte("review:\n  deep:\n    enabled: false\n    min_files: 10\n    max_reviewers: 2\n    max_parallel: 5\n"))
 	if err != nil {
 		t.Fatal(err)
