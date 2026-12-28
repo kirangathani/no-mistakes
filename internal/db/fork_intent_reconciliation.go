@@ -34,9 +34,9 @@ func migrateForkIntentReconciliation(sqlDB *sql.DB) error {
 }
 
 // IntentReconciliation is one run's reconciled intent. RecordJSON is the
-// step's own record (changes with cited turns, decision-record gaps,
-// ambiguities, the dispatch-to-reconciled diff); the db package stores it
-// opaquely.
+// step's own record (changes with cited turns, ambiguities, the
+// dispatch-to-reconciled diff); the db package stores it opaquely. A record an
+// older daemon wrote may also hold decision_record_gaps, which nothing reads.
 type IntentReconciliation struct {
 	RunID              string
 	RepoID             string
