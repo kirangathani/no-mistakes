@@ -147,6 +147,19 @@ func (m *mainTestRun) oldFiles() ([]oldFile, error) {
 		}
 		candidates = append(candidates, f)
 	}
+	// Browser case files are those the branch's own browser run recorded,
+	// read from this run's coverage record: a harness that records nothing
+	// names no result either, so its cases are not run. Main's plan is listed
+	// (in main's checkout) only for a deleted file, which the branch's record
+	// cannot name.
+	branchCases := map[string]bool{}
+	if m.browserCmd != "" {
+		if c := loadBrowserCoverage(sctx, sctx.Run.ID, head); c != nil {
+			for _, rec := range c.Tests {
+				branchCases[rec.File] = true
+			}
+		}
+	}
 	var browserFiles map[string]bool
 	var files []oldFile
 	for _, f := range candidates {
@@ -161,17 +174,23 @@ func (m *mainTestRun) oldFiles() ([]oldFile, error) {
 			}
 		}
 		if !maintests.IsTestFile(f.path) {
-			if m.browserCmd == "" {
+			switch {
+			case len(branchCases) == 0:
 				continue
-			}
-			if browserFiles == nil {
-				browserFiles, err = m.mainBrowserCaseFiles()
-				if err != nil {
-					return nil, err
+			case f.branchPath != "":
+				if !branchCases[f.branchPath] {
+					continue
 				}
-			}
-			if !browserFiles[f.path] {
-				continue
+			default:
+				if browserFiles == nil {
+					browserFiles, err = m.mainBrowserCaseFiles()
+					if err != nil {
+						return nil, err
+					}
+				}
+				if !browserFiles[f.path] {
+					continue
+				}
 			}
 			f.browser = true
 		}

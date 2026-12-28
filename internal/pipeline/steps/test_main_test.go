@@ -333,3 +333,70 @@ func TestReadReport_JUnitAndGoJSON(t *testing.T) {
 		t.Fatal("a missing report read as a report")
 	}
 }
+
+// browserCaseRepo commits main with a browser case file and a config file,
+// then a branch that modifies both.
+func browserCaseRepo(t *testing.T) mainTestsRepo {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell commands")
+	}
+	dir := t.TempDir()
+	gitCmd(t, dir, "init", "-q", "-b", "main")
+	gitCmd(t, dir, "config", "user.name", "test")
+	gitCmd(t, dir, "config", "user.email", "test@test.com")
+	write := func(v string) {
+		os.MkdirAll(filepath.Join(dir, "e2e"), 0o755)
+		os.WriteFile(filepath.Join(dir, "e2e", "b.browser.mjs"), []byte("case "+v+"\n"), 0o644)
+		os.WriteFile(filepath.Join(dir, "settings.yaml"), []byte("v: "+v+"\n"), 0o644)
+		gitCmd(t, dir, "add", "-A")
+	}
+	write("1")
+	gitCmd(t, dir, "commit", "-q", "-m", "main")
+	mainSHA := gitCmd(t, dir, "rev-parse", "HEAD")
+	gitCmd(t, dir, "checkout", "-q", "-b", "feature")
+	write("2")
+	gitCmd(t, dir, "commit", "-q", "-m", "branch")
+	return mainTestsRepo{dir: dir, mainSHA: mainSHA, headSHA: gitCmd(t, dir, "rev-parse", "HEAD"), runsLog: filepath.Join(t.TempDir(), "runs.log")}
+}
+
+// A browser case file the branch changed and its own browser run recorded is
+// run in main's version through the browser command, with only that file
+// selected and a screenshot directory of its own.
+func TestMainTests_ABrowserCaseFileTheBranchChangedRuns(t *testing.T) {
+	t.Parallel()
+	r := browserCaseRepo(t)
+	log := filepath.Join(t.TempDir(), "log")
+	sctx := r.context(t, config.Commands{TestBrowser: fakeBrowserHarness(t, log, "")})
+	outcome, err := (&TestStep{}).Execute(sctx)
+	if err != nil || outcome.Stop != "" || outcome.NeedsApproval {
+		t.Fatalf("outcome = %+v, %v", outcome, err)
+	}
+	rec := storedRecord(t, sctx)
+	if len(rec.Tests) != 2 || !rec.Tests[0].Browser || statusOf(rec, "e2e/b.browser.mjs::t2") != maintests.StatusPass {
+		t.Fatalf("record = %+v, want main's two cases of e2e/b.browser.mjs run and passing", rec.Tests)
+	}
+	if got := logLines(t, log); len(got) != 5 {
+		t.Fatalf("browser ran %q, want the branch's three tests then main's two cases", got)
+	}
+}
+
+// A browser harness that records no coverage names no case file, so no old
+// browser case runs and the browser command is never called again (in list
+// mode or otherwise) for a changed file that is not a test.
+func TestMainTests_NoCoverageRecordRunsNoOldBrowserCase(t *testing.T) {
+	t.Parallel()
+	r := browserCaseRepo(t)
+	seen := filepath.Join(t.TempDir(), "seen")
+	sctx := r.context(t, config.Commands{TestBrowser: `printf '%s|%s\n' "$NO_MISTAKES_BROWSER_LIST" "$NO_MISTAKES_SCREENSHOT_DIR" >> ` + seen})
+	if outcome, err := (&TestStep{}).Execute(sctx); err != nil || outcome.Stop != "" {
+		t.Fatalf("outcome = %+v, %v", outcome, err)
+	}
+	got := logLines(t, seen)
+	if len(got) != 1 || strings.HasPrefix(got[0], "1|") || strings.HasSuffix(got[0], "|") {
+		t.Fatalf("browser invocations = %q, want only the branch run with its screenshot directory", got)
+	}
+	if rec := storedRecord(t, sctx); len(rec.Tests) != 0 {
+		t.Fatalf("record = %+v, want no old browser case", rec.Tests)
+	}
+}

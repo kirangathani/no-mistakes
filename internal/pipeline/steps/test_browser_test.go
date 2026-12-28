@@ -110,7 +110,10 @@ plan() {
 }
 if [ "$NO_MISTAKES_BROWSER_LIST" = 1 ]; then plan "$all"; exit 0; fi
 run="$all"
-if [ -n "$NO_MISTAKES_BROWSER_TESTS" ]; then run=$(printf '%s' "$NO_MISTAKES_BROWSER_TESTS" | tr '\n' ' '); fi
+if [ -n "$NO_MISTAKES_BROWSER_TESTS" ]; then
+  want=$(printf '%s' "$NO_MISTAKES_BROWSER_TESTS" | tr '\n' ' '); run=""
+  for w in $want; do case "$w" in *::*) run="$run $w";; *) for id in $all; do [ "$(file_of $id)" = "$w" ] && run="$run $id"; done;; esac; done
+fi
 plan "$run"
 printf '{"version":1,"sources":["src/server.ts"]}' > "$cov/startup.json"
 mkdir -p "$cov/tests"
@@ -237,6 +240,9 @@ func TestTestStep_BrowserTimeoutKeepsFinishedTests(t *testing.T) {
 		_ = os.Remove(log)
 		if recovers {
 			_ = os.WriteFile(flag, nil, 0o644)
+			// Only the hang needs the short limit; a slow runner must not
+			// time out the recovery run.
+			sctx.Config.CommandTimeout = 5 * time.Minute
 			outcome, err = (&TestStep{}).Execute(sctx)
 			if err != nil || outcome.NeedsApproval {
 				t.Fatalf("retry = %+v, %v", outcome, err)

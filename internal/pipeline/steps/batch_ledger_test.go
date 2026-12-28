@@ -169,6 +169,9 @@ func TestLintStep_TimeoutKeepsFinishedBatchesAndRetryRunsTheRest(t *testing.T) {
 			if err := os.WriteFile(flag, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
+			// Only the hang needs the short limit; a slow runner must not
+			// time out the recovery run.
+			sctx.Config.CommandTimeout = 5 * time.Minute
 			outcome, err = (&LintStep{}).Execute(sctx)
 			if err != nil || outcome.NeedsApproval {
 				t.Fatalf("retry = %+v, %v", outcome, err)
