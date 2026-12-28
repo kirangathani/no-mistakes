@@ -12,7 +12,6 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/conversation"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
-	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 // Every fixture here is synthetic. slackToken is split so no credential-shaped
@@ -33,7 +32,7 @@ var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","sessi
 
 const reconcileReconciled = "# Task\nAdd a weekly email digest.\nMark entries from the web ELN or the CLI.\n\n## Out of scope (deferred)\n- Attachments as objects (follow-up PR)."
 
-func reconcileAnswer(t *testing.T, gaps ...reconcileGap) json.RawMessage {
+func reconcileAnswer(t *testing.T) json.RawMessage {
 	t.Helper()
 	out := reconcileOutput{
 		ReconciledIntent: reconcileReconciled,
@@ -41,8 +40,7 @@ func reconcileAnswer(t *testing.T, gaps ...reconcileGap) json.RawMessage {
 			{Kind: "reverse", Summary: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "We still definitely need the CLI command"}}},
 			{Kind: "defer", Summary: "attachments as objects deferred", Quotes: []reconcileQuote{{Turn: 3, Text: "a follow-up PR, not now"}}},
 		},
-		DecisionRecordGaps: gaps,
-		Ambiguities:        []string{},
+		Ambiguities: []string{},
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -60,7 +58,7 @@ type reconcileFixture struct {
 
 // newReconcileFixture builds a run with an explicit dispatch intent and a
 // conversation captured for its exact submission, in a real git worktree that
-// holds a decision record.
+// holds a plan document.
 func newReconcileFixture(t *testing.T, conv string, answers ...json.RawMessage) *reconcileFixture {
 	t.Helper()
 	dir, baseSHA, _ := setupGitRepo(t)
@@ -108,11 +106,12 @@ func (f *reconcileFixture) capture(t *testing.T, head string) {
 
 func (f *reconcileFixture) log() string { return strings.Join(*f.logs, "\n") }
 
-func TestIntentReconcile_RecordsTheCitedReconciliationAndRaisesRecordGaps(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
-		reconcileGap{Record: "docs/plan.md", Decision: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "need the CLI command for marking"}}},
-		reconcileGap{Record: dispatchBriefRecord, Decision: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "need the CLI command for marking"}}},
-	))
+// The plan document still says "web ELN only" after the captain reversed it.
+// Intent records the reconciliation and goes on: it no longer reads or judges
+// repository documents, so the missing line never parks it (the Document step
+// writes it).
+func TestIntentReconcile_RecordsTheCitedReconciliationAndNeverParks(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
 	outcome, err := (&IntentStep{}).Execute(f.sctx)
 	if err != nil {
 		t.Fatal(err)
@@ -137,21 +136,13 @@ func TestIntentReconcile_RecordsTheCitedReconciliationAndRaisesRecordGaps(t *tes
 	if *f.sctx.Run.Intent != reconcileDispatch {
 		t.Fatal("runs.intent must keep the dispatch text")
 	}
-	if !outcome.NeedsApproval {
-		t.Fatal("a repository decision-record gap must park the step before review")
+	if outcome.NeedsApproval || outcome.Findings != "" {
+		t.Fatalf("a captain decision the plan document omits must not park the intent step: %+v", outcome)
 	}
-	var findings types.Findings
-	if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
-		t.Fatal(err)
-	}
-	// A gap against the dispatcher's brief is no longer raised: decisions
-	// arrive as their own record.
-	if len(findings.Items) != 1 {
-		t.Fatalf("findings = %+v", findings.Items)
-	}
-	repoGap := findings.Items[0]
-	if repoGap.Severity != "warning" || repoGap.Action != types.ActionAutoFix || repoGap.File != "docs/plan.md" || !strings.Contains(repoGap.Description, `captain, turn 2: "need the CLI command for marking"`) {
-		t.Fatalf("repo gap finding = %+v", repoGap)
+	for _, gone := range []string{"decision_record_gaps", "decision record", "docs/plan.md"} {
+		if strings.Contains(prompt, gone) {
+			t.Fatalf("the reconcile prompt still asks about repository decision records (%q)", gone)
+		}
 	}
 	log := f.log()
 	for _, want := range []string{"- Mark entries from the web ELN only.", "+ Mark entries from the web ELN or the CLI.", `captain, turn 3: "a follow-up PR, not now"`} {
@@ -164,8 +155,8 @@ func TestIntentReconcile_RecordsTheCitedReconciliationAndRaisesRecordGaps(t *tes
 func TestIntentReconcile_UncitedOrMisquotedChangesFallBackToTheDispatchIntent(t *testing.T) {
 	misquoted := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{
 		{Kind: "add", Summary: "invented", Quotes: []reconcileQuote{{Turn: 2, Text: "the captain never said this"}}},
-	}, DecisionRecordGaps: []reconcileGap{}, Ambiguities: []string{}}
-	uncited := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{}, DecisionRecordGaps: []reconcileGap{}, Ambiguities: []string{}}
+	}, Ambiguities: []string{}}
+	uncited := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{}, Ambiguities: []string{}}
 	a, _ := json.Marshal(misquoted)
 	b, _ := json.Marshal(uncited)
 	f := newReconcileFixture(t, reconcileConversation, a, b)
@@ -193,7 +184,7 @@ func TestIntentReconcile_UncitedOrMisquotedChangesFallBackToTheDispatchIntent(t 
 func TestIntentReconcile_TheQuestionAnAnswerRespondsToIsNotQuotable(t *testing.T) {
 	quotesQuestion := reconcileOutput{ReconciledIntent: reconcileReconciled + "\nSnapshots at planning done.", Changes: []reconcileChange{
 		{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "At which moments should an experiment pin a snapshot?"}}},
-	}, DecisionRecordGaps: []reconcileGap{}, Ambiguities: []string{}}
+	}, Ambiguities: []string{}}
 	quotesAnswer := quotesQuestion
 	quotesAnswer.Changes = []reconcileChange{{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "Planning done, marked done and signed"}}}}
 	a, _ := json.Marshal(quotesQuestion)
@@ -213,17 +204,17 @@ func TestIntentReconcile_TheQuestionAnAnswerRespondsToIsNotQuotable(t *testing.T
 	}
 }
 
-func TestIntentReconcile_CitingAMissingTurnOrRecordIsRejected(t *testing.T) {
+func TestIntentReconcile_CitingAMissingTurnIsRejected(t *testing.T) {
 	bad := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{
 		{Kind: "add", Summary: "x", Quotes: []reconcileQuote{{Turn: 9, Text: "anything"}}},
-	}, DecisionRecordGaps: []reconcileGap{{Record: "../outside.md", Decision: "d", Quotes: []reconcileQuote{{Turn: 2, Text: "CLI command"}}}}, Ambiguities: []string{}}
+	}, Ambiguities: []string{}}
 	a, _ := json.Marshal(bad)
 	f := newReconcileFixture(t, reconcileConversation, a, reconcileAnswer(t))
 	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
 		t.Fatal(err)
 	}
 	retry := f.agent.calls[1].Prompt
-	if !strings.Contains(retry, "cites turn 9, which does not exist") || !strings.Contains(retry, "is not a repository-relative path") {
+	if !strings.Contains(retry, "cites turn 9, which does not exist") {
 		t.Fatalf("retry feedback incomplete:\n%s", retry[strings.Index(retry, "rejected"):])
 	}
 	if rec, _ := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID); rec == nil || rec.ReconciledIntent != reconcileReconciled {
@@ -232,7 +223,7 @@ func TestIntentReconcile_CitingAMissingTurnOrRecordIsRejected(t *testing.T) {
 }
 
 func TestIntentReconcile_SkipsWhenNoTurnIsNewerThanTheLastReconciliation(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, reconcileGap{Record: "docs/plan.md", Decision: "d", Quotes: []reconcileQuote{{Turn: 2, Text: "CLI command"}}}))
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
 	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +248,7 @@ func TestIntentReconcile_SkipsWhenNoTurnIsNewerThanTheLastReconciliation(t *test
 		t.Fatalf("reused record = %+v", rec)
 	}
 	if outcome.NeedsApproval || outcome.Findings != "" {
-		t.Fatal("a reused reconciliation must not re-raise the earlier run's record gaps")
+		t.Fatal("a reused reconciliation must not park")
 	}
 
 	// A new captain turn reconciles again.
@@ -301,7 +292,7 @@ func TestIntentReconcile_AnAgentThatEditsTheWorktreeFailsTheStep(t *testing.T) {
 }
 
 func TestIntentReconcile_PRSectionShowsTheChangesWithTheirCitations(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, reconcileGap{Record: "docs/plan.md", Decision: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "CLI command"}}}))
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
 	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
 		t.Fatal(err)
 	}
@@ -310,9 +301,8 @@ func TestIntentReconcile_PRSectionShowsTheChangesWithTheirCitations(t *testing.T
 	got := publicPRIntent(f.sctx)
 	for _, want := range []string{
 		reconcileReconciled,
-		"Reconciled with the captain's conversation: 2 change(s), 1 decision-record gap(s)",
+		"Reconciled with the captain's conversation: 2 change(s)</summary>",
 		"> captain, turn 2: We still definitely need the CLI command",
-		"- decision record `docs/plan.md` did not reflect: marking also from the CLI",
 		"```diff\n- Mark entries from the web ELN only.",
 	} {
 		if !strings.Contains(got, want) {

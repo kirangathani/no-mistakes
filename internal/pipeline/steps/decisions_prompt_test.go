@@ -242,20 +242,20 @@ func TestDocumentPromptCarriesTheDecisions(t *testing.T) {
 }
 
 // Reconciliation reads the decisions record, never a "Gate decisions"
-// heading in the intent, and is no longer asked for gaps against the brief.
+// heading in the intent, and is asked for no repository-document gap at all.
 func TestReconcilePrompt_ReadsTheDecisionsRecord(t *testing.T) {
 	t.Parallel()
 	conv := &conversation.Conversation{Turns: []conversation.Turn{{Role: conversation.RoleCaptain, Text: "Keep the error codes."}}}
-	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv, "base", "head")
+	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv)
 	if !strings.Contains(p, "-----BEGIN RECORDED DECISIONS-----\n- [codes]") {
 		t.Fatal("the reconciler did not see the recorded decisions")
 	}
-	for _, gone := range []string{"Gate decisions", dispatchBriefRecord} {
+	for _, gone := range []string{"Gate decisions", "dispatch-brief", "decision_record_gaps"} {
 		if strings.Contains(p, gone) {
 			t.Fatalf("the reconcile prompt still mentions %q", gone)
 		}
 	}
-	if strings.Contains(reconcilePrompt("Ship the parser.", nil, conv, "base", "head"), "BEGIN RECORDED DECISIONS") {
+	if strings.Contains(reconcilePrompt("Ship the parser.", nil, conv), "BEGIN RECORDED DECISIONS") {
 		t.Fatal("an omitted --decisions rendered a recorded-decisions block")
 	}
 }
