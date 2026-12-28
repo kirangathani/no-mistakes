@@ -60,7 +60,7 @@ func TestMacOSWorkflowRunsOnlyByHand(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wf struct {
-		On   map[string]any     `yaml:"on"`
+		On   map[string]any    `yaml:"on"`
 		Jobs map[string]*wfJob `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
