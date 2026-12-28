@@ -275,6 +275,9 @@ type deepReviewInput struct {
 	// the lead get all of it, so each turn is self-sufficient.
 	reviewPrompt string
 	opts         agent.RunOpts
+	// verdicts receives the lead's decision verdicts: the lead writes the
+	// final result, so it owns them (review_decision_changes.go).
+	verdicts *[]decisionVerdictWire
 }
 
 // deepReview runs the deep first review. ok=false means "use the single
@@ -337,13 +340,30 @@ func (s *ReviewStep) deepReview(sctx *pipeline.StepContext, in deepReviewInput) 
 	leadOpts := in.opts
 	leadOpts.Purpose = "review-reconcile"
 	leadPrompt := in.reviewPrompt + deepReportsSection(results, uncoveredReviewablePaths(reviewerPaths, in.reviewable))
+	// Every decision change stored before the lead starts is in its prompt;
+	// one stored later resumes the lead's session. The behavior reviewers are
+	// not interrupted: the lead may discard or add findings for a change.
+	pending, err := pendingDecisionChanges(sctx)
+	if err != nil {
+		return Findings{}, false, err
+	}
+	if len(pending) > 0 {
+		leadPrompt += decisionChangesPromptSection(pending, "")
+		leadOpts.JSONSchema = withDecisionVerdicts(leadOpts.JSONSchema)
+	}
 	leadOpts.Prompt = leadPrompt
 	var lead Findings
 	for attempt := 1; ; attempt++ {
-		result, err := s.runReviewAgent(sctx, "agent review reconcile", "", leadOpts)
+		// The lead's session is kept so a later decision change can resume
+		// it; each attempt starts fresh, as it always has.
+		sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
+		result, err := s.runReviewAgent(sctx, "agent review reconcile", pipeline.SessionRoleReviewer, leadOpts)
 		if err == nil {
 			lead, err = parseReviewAnalyzerOutput(result)
 			if err == nil {
+				if in.verdicts != nil {
+					*in.verdicts = parseDecisionVerdicts(result.Output)
+				}
 				break
 			}
 		} else if !agent.IsStructuredOutputRejected(err) || sctx.Ctx.Err() != nil || errors.Is(err, errReviewAgentTimeout) {

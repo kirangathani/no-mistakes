@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -306,6 +307,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		} else if carried {
 			continue
 		}
+		if slices.Contains(outwardSteps, step.Name()) {
+			if err := e.holdForDecisionChanges(ctx, run, repo); err != nil {
+				return e.failRun(run, repo, err, ctx)
+			}
+		}
 		state, err := e.durableExecutionState(sr.ID)
 		if err != nil {
 			return e.failRun(run, repo, fmt.Errorf("restore step %s execution state: %w", step.Name(), err), ctx)
@@ -341,10 +347,7 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 
 	// Mark run as completed. A failure here must emit a terminal failure rather
 	// than leaving a silent running row after every step has finished.
-	if err := e.completeRun(run, repo); err != nil {
-		return e.failRun(run, repo, fmt.Errorf("update run status: %w", err))
-	}
-	return nil
+	return e.finishRun(ctx, run, repo)
 }
 
 func (e *Executor) initializeRunScopes(runID string) {
@@ -374,6 +377,12 @@ type stepExecutionState struct {
 	// the steps after it). Such a run started under an earlier daemon, so it
 	// keeps the review contract it started with: no deep first review.
 	recovered bool
+	// judgeDecisions re-enters the review step only to judge decision
+	// changes stored after its turn (executor_decision_changes.go), then
+	// returns it to judgePrevStatus, completing Review on judgeApprovedHead.
+	judgeDecisions    bool
+	judgeApprovedHead string
+	judgePrevStatus   types.StepStatus
 }
 
 func (e *Executor) durableExecutionState(stepResultID string) (stepExecutionState, error) {
@@ -446,7 +455,15 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			if gate.reviewedHeadSHA == "" {
 				return fmt.Errorf("recovered review has no durable reviewed head candidate")
 			}
-			if err := e.db.CompleteReviewStep(gate.stepResult.ID, run.ID, gate.reviewedHeadSHA, recoveredExitCode(gate.stepResult), duration, recoveredLogPath(gate.stepResult)); err != nil {
+			err := e.db.CompleteReviewStep(gate.stepResult.ID, run.ID, gate.reviewedHeadSHA, recoveredExitCode(gate.stepResult), duration, recoveredLogPath(gate.stepResult))
+			if errors.Is(err, db.ErrDecisionChangesPending) {
+				// The same reviewer judges the change before Review completes.
+				_, err = e.executeStep(ctx, gate.step, gate.stepResult, run, repo, workDir, logDir, stepExecutionState{
+					reentering: true, recovered: true, roundNum: gate.round, executionMS: duration,
+					judgeDecisions: true, judgeApprovedHead: gate.reviewedHeadSHA, judgePrevStatus: types.StepStatusCompleted,
+				})
+			}
+			if err != nil {
 				return err
 			}
 			reviewedHead := gate.reviewedHeadSHA
@@ -702,6 +719,11 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 		if results[index].Status == types.StepStatusSkipped {
 			continue
 		}
+		if slices.Contains(outwardSteps, e.steps[index].Name()) {
+			if err := e.holdForDecisionChanges(ctx, run, repo); err != nil {
+				return e.failRun(run, repo, err, ctx)
+			}
+		}
 		state, stateErr := e.durableExecutionState(results[index].ID)
 		if stateErr != nil {
 			return e.failRun(run, repo, fmt.Errorf("restore step %s execution state: %w", e.steps[index].Name(), stateErr), ctx)
@@ -715,10 +737,7 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 			return e.skipRecoveredRemainder(run, repo, index+1)
 		}
 	}
-	if err := e.completeRun(run, repo); err != nil {
-		return e.failRun(run, repo, fmt.Errorf("complete recovered run: %w", err), ctx)
-	}
-	return nil
+	return e.finishRun(ctx, run, repo)
 }
 
 func (e *Executor) skipRecoveredRemainder(run *db.Run, repo *db.Repo, start int) error {
@@ -735,10 +754,7 @@ func (e *Executor) skipRecoveredRemainder(run *db.Run, repo *db.Repo, start int)
 		}
 		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, e.steps[index].Name(), string(types.StepStatusSkipped), "", "", nil)
 	}
-	if err := e.completeRun(run, repo); err != nil {
-		return e.failRun(run, repo, fmt.Errorf("complete recovered run: %w", err))
-	}
-	return nil
+	return e.finishRun(context.Background(), run, repo)
 }
 
 func recoveredStepDuration(step *db.StepResult) int64 {
@@ -995,6 +1011,9 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	// Every step, not just review: the steps that used to re-apply a declined
 	// change were precisely the ones a decision never reached.
 	BindBranchDecisions(sctx)
+	if state.judgeDecisions {
+		return false, e.judgeOnlyReview(sctx, step, sr, state, markRunning, logPath)
+	}
 
 	// The entry trigger is persisted on the round, so a finalize turn delivered
 	// through daemon-restart recovery must read as "answer" exactly as the live
@@ -1322,8 +1341,21 @@ done:
 	// return earlier, and skipped reviews deliberately leave the binding empty.
 	// Completion and authority replacement are one DB transaction.
 	if stepName == types.StepReview && status == types.StepStatusCompleted && reviewApprovedHeadSHA != "" {
-		if err := e.db.CompleteReviewStep(sr.ID, run.ID, reviewApprovedHeadSHA, finalExitCode, durationMS, logPath); err != nil {
-			return false, fmt.Errorf("complete step %s: %w", stepName, err)
+		// Review cannot complete while a decision change awaits its verdict,
+		// and the completion refuses in the same transaction that checks: a
+		// change stored at that moment is judged here, by resuming the
+		// reviewer, before Review completes.
+		for {
+			err := e.db.CompleteReviewStep(sr.ID, run.ID, reviewApprovedHeadSHA, finalExitCode, durationMS, logPath)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, db.ErrDecisionChangesPending) {
+				return false, fmt.Errorf("complete step %s: %w", stepName, err)
+			}
+			if err := e.judgeAtReview(sctx, step, sr, roundNum+1, durationMS); err != nil {
+				return false, err
+			}
 		}
 		reviewedHead := reviewApprovedHeadSHA
 		run.ReviewApprovedHeadSHA = &reviewedHead
@@ -1703,13 +1735,10 @@ func (e *Executor) failRun(run *db.Run, repo *db.Repo, err error, ctxs ...contex
 
 func (e *Executor) completeRun(run *db.Run, repo *db.Repo) error {
 	verifiedHead, verified := e.reconcileTerminalRunHead(run)
-	var err error
-	if verified {
-		err = e.db.UpdateRunStatusWithVerifiedHead(run.ID, types.RunCompleted, verifiedHead)
-	} else {
-		err = e.db.UpdateRunStatus(run.ID, types.RunCompleted)
+	if !verified {
+		verifiedHead = ""
 	}
-	if err != nil {
+	if err := e.db.CompleteRunUnlessDecisionsPending(run.ID, verifiedHead); err != nil {
 		return err
 	}
 	if verified {

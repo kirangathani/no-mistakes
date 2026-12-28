@@ -55,6 +55,30 @@ func (sctx *StepContext) RunAgentSessionContext(parent context.Context, role Ses
 	return sctx.runAgent(parent, opts, role)
 }
 
+// RunAgentResumable resumes role's stored session with resume, or runs cold in
+// a fresh same-role session when there is none to resume, the resume fails, or
+// the turn did not actually resume (RunSessions.RunResumable). cold must be
+// self-sufficient: it is all a fresh session sees.
+func (sctx *StepContext) RunAgentResumable(parent context.Context, role SessionRole, resume, cold agent.RunOpts) (*agent.Result, error) {
+	var ag agent.Agent
+	timeout := AgentTimeout(nil)
+	if sctx != nil {
+		ag = sctx.Agent
+		timeout = AgentTimeout(sctx.Config)
+	}
+	activity := observeAgentActivity(&cold)
+	attachAgentActivity(activity, &resume)
+	return invokeAgent(parent, timeout, activity, func(ctx context.Context) (*agent.Result, error) {
+		if ag == nil {
+			return nil, errors.New("nil agent")
+		}
+		if sctx != nil && sctx.Sessions != nil {
+			return sctx.Sessions.RunResumable(ctx, ag, role, resume, cold, sctx.Log)
+		}
+		return ag.Run(ctx, cold)
+	})
+}
+
 func (sctx *StepContext) runAgent(parent context.Context, opts agent.RunOpts, sessionRole SessionRole) (*agent.Result, error) {
 	var ag agent.Agent
 	timeout := AgentTimeout(nil)
@@ -184,6 +208,13 @@ func roundActivity(d time.Duration) time.Duration {
 // The wrappers are pure observers: they always forward.
 func observeAgentActivity(opts *agent.RunOpts) *agentActivity {
 	activity := newAgentActivity()
+	attachAgentActivity(activity, opts)
+	return activity
+}
+
+// attachAgentActivity feeds one invocation's output and lifecycle into
+// activity.
+func attachAgentActivity(activity *agentActivity, opts *agent.RunOpts) {
 	onChunk := opts.OnChunk
 	opts.OnChunk = func(text string) {
 		activity.observe()
@@ -215,7 +246,6 @@ func observeAgentActivity(opts *agent.RunOpts) *agentActivity {
 			onLifecycle(event)
 		}
 	}
-	return activity
 }
 
 func bindAgentDeadline(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, time.Duration) {

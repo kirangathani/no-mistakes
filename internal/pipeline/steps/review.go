@@ -109,6 +109,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		Workload:   workload,
 	}
 	var findings Findings
+	var verdicts []decisionVerdictWire
 	// A large change's first round takes the deep review (review_deep.go),
 	// which returns an ordinary review payload or falls back here.
 	deepDone := false
@@ -121,17 +122,41 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			historySection: historySection,
 			reviewPrompt:   turnPrompt,
 			opts:           opts,
+			verdicts:       &verdicts,
 		})
 		if err != nil {
 			return nil, err
 		}
 		findings, deepDone = deep, ok
 	}
+	// The single review writes the final result, so it judges every decision
+	// change pending when it starts, and may pick up later ones at its
+	// checkpoints (review_decision_changes.go). Its session is kept for a
+	// change stored after it, so it runs as the reviewer role even with the
+	// conversation off; each attempt then starts fresh, as it always has.
+	singleOpts, singlePrompt := opts, turnPrompt
+	if !deepDone {
+		pending, err := pendingDecisionChanges(sctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(pending) > 0 {
+			singlePrompt += decisionChangesPromptSection(pending, pipeline.DecisionChangesPath(sctx.EvidenceDir))
+			singleOpts.Prompt = singlePrompt
+			singleOpts.JSONSchema = withDecisionVerdicts(opts.JSONSchema)
+		}
+	}
 	for attempt := 1; !deepDone; attempt++ {
-		result, err := s.runReviewAgent(sctx, "agent review", sessionRole, opts)
+		mainRole := sessionRole
+		if sessionRole == "" {
+			sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
+			mainRole = pipeline.SessionRoleReviewer
+		}
+		result, err := s.runReviewAgent(sctx, "agent review", mainRole, singleOpts)
 		if err == nil {
 			findings, err = parseReviewAnalyzerOutput(result)
 			if err == nil {
+				verdicts = parseDecisionVerdicts(result.Output)
 				break
 			}
 		} else if !agent.IsStructuredOutputRejected(err) || sctx.Ctx.Err() != nil || errors.Is(err, errReviewAgentTimeout) {
@@ -141,12 +166,17 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			return nil, fmt.Errorf("validate review analyzer findings after %d attempts: %w", reviewAnalyzerMaxAttempts, err)
 		}
 		sctx.Log(fmt.Sprintf("review analyzer findings rejected (%s); rerunning the review (attempt %d of %d)", strings.ReplaceAll(err.Error(), "\n", "; "), attempt+1, reviewAnalyzerMaxAttempts))
-		opts.Prompt = turnPrompt + reviewRetryNote(err)
+		singleOpts.Prompt = singlePrompt + reviewRetryNote(err)
 	}
 
 	if len(judged) > 0 {
 		mergeReviewJournal(&findings, judged, reviewable)
 	}
+	needsChange, err := recordDecisionVerdicts(sctx, verdicts)
+	if err != nil {
+		return nil, err
+	}
+	findings.Items = append(findings.Items, needsChange...)
 
 	// The handoff reports leave with the findings payload: normalized here so
 	// every note has an id a consuming step can report an outcome for, and
