@@ -12,7 +12,38 @@ on:
       - CHANGELOG.md
 
 jobs:
+  # Fork-only: a verified firstmate CI waiver (scripts/ci-waiver-verify.sh owns
+  # the rules) skips check, test and e2e at job level, so none waits for a
+  # runner. Any other outcome, including a fork PR (no secret) or this job
+  # failing (hence !cancelled() on the gated jobs), runs everything.
+  # The PR body reaches the script only through env. The verifier comes from
+  # the BASE commit, so a PR cannot swap the script that judges its own waiver;
+  # a base without it waives nothing.
+  ci-waiver:
+    runs-on: ubuntu-latest
+    outputs:
+      waived: ${{ steps.verify.outputs.waived }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+
+      - name: Verify the CI testing waiver
+        id: verify
+        env:
+          FM_CI_WAIVER_SECRET: ${{ secrets.FM_CI_WAIVER_SECRET }}
+          FM_CI_WAIVER_CLAIM: ${{ github.event.pull_request.body }}
+          FM_CI_WAIVER_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ ! -f scripts/ci-waiver-verify.sh ]; then
+            echo "waived=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash scripts/ci-waiver-verify.sh
+
   check:
+    needs: ci-waiver
+    if: ${{ !cancelled() && needs.ci-waiver.outputs.waived != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -35,6 +66,8 @@ jobs:
 
   test:
     name: ${{ matrix.name }}
+    needs: ci-waiver
+    if: ${{ !cancelled() && needs.ci-waiver.outputs.waived != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +165,8 @@ jobs:
         run: go build ./cmd/no-mistakes
 
   e2e:
+    needs: ci-waiver
+    if: ${{ !cancelled() && needs.ci-waiver.outputs.waived != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
