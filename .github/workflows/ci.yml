@@ -74,8 +74,8 @@ jobs:
         include:
           - os: ubuntu-latest
             name: test (ubuntu-latest)
-          - os: macos-latest
-            name: test (macos-latest)
+          # macOS runs only by hand, in ci-macos.yml (captain, 2026-12-29), so
+          # a pull request shows no Mac check at all.
           - os: windows-latest
             name: test (windows-core)
             shard: core
@@ -95,7 +95,7 @@ jobs:
     # remainder, and pipeline/steps is its own shard so it no longer serializes
     # behind the other git-heavy packages on a 4-core GitHub-hosted runner.
     # Each shard's wall stays below this cap so a real hang dumps goroutines.
-    # 40 is a runaway guard, not a target - Linux and macOS finish far inside
+    # 40 is a runaway guard, not a target - Linux finishes far inside
     # it, and it still keeps a wedged runner well short of the six-hour default.
     timeout-minutes: 40
     steps:
