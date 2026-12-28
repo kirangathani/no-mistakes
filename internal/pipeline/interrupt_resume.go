@@ -69,6 +69,11 @@ func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step
 		if gerr != nil || prevRun == nil || prevRun.ReviewApprovedHeadSHA == nil || *prevRun.ReviewApprovedHeadSHA != run.HeadSHA {
 			return false, nil
 		}
+		// The verdicts on main-test overrides go with the review that gave
+		// them, or the completion refuses on the carried record's overrides.
+		if err = e.db.CopyMainTestVerdicts(r.FromRunID, run.ID); err != nil {
+			return false, fmt.Errorf("carry step %s: %w", name, err)
+		}
 		err = e.db.CompleteReviewStep(sr.ID, run.ID, run.HeadSHA, exitCode, 0, "")
 		// A review that passed cleanly stays a pass when it is carried.
 		if prevFacts, ferr := e.db.GetRunResumeFacts(r.FromRunID); err == nil && ferr == nil && prevFacts != nil && prevFacts.CertifiedHead == run.HeadSHA {

@@ -244,3 +244,14 @@ func refuseWhileMainTestVerdictsPending(tx *sql.Tx, runID string) error {
 	}
 	return nil
 }
+
+// CopyMainTestVerdicts gives toRunID every verdict fromRunID holds, for a
+// Review carried from that run on the same head.
+func (d *DB) CopyMainTestVerdicts(fromRunID, toRunID string) error {
+	_, err := d.sql.Exec(`INSERT OR IGNORE INTO main_test_verdicts (run_id, repo_id, branch, file, name, status, main_blob, branch_blob, verdict, reason, created_at)
+ SELECT ?, repo_id, branch, file, name, status, main_blob, branch_blob, verdict, reason, created_at FROM main_test_verdicts WHERE run_id = ?`, toRunID, fromRunID)
+	if err != nil {
+		return fmt.Errorf("copy main-test verdicts: %w", err)
+	}
+	return nil
+}

@@ -235,3 +235,40 @@ func TestMainTestsRoute_SurvivesAnInterruptedReview(t *testing.T) {
 		t.Fatalf("pending = %+v, %v: the resumed run lost the override Review must judge", pending, err)
 	}
 }
+
+// A run interrupted after its Review judged the overrides carries Review on
+// the same head with those verdicts, so Review's completion does not refuse.
+func TestMainTestsRoute_ACarriedReviewCarriesItsVerdicts(t *testing.T) {
+	t.Parallel()
+	f := stoppedRunFixture(t)
+	run := f.newRun(t, f.head, betaOverride())
+	f.execute(t, run, "tip")
+	if _, err := f.db.RecordMainTestVerdicts(run.ID, []db.MainTestVerdict{{File: "tests/x.test.sh", Name: "beta", Status: "missing", MainBlob: routeBlob, Verdict: "approved", Reason: "the task changes it"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpdateRunReviewApprovedHeadSHA(run.ID, f.head); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpdateRunStatus(run.ID, types.RunFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetRunInterruptedStep(run.ID, string(types.StepDocument)); err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.db.InsertRun(f.repo.ID, "feature", f.head, "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, doc := newPassStep(types.StepReview), newPassStep(types.StepDocument)
+	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: f.head}
+	e := NewExecutor(f.db, f.p, cfg, nil, []Step{baseTipStep{tip: "tip"}, newPassStep(types.StepLint), newPassStep(types.StepTest), review, doc}, nil)
+	if err := e.Execute(context.Background(), next, f.repo, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	if review.callCount() != 0 || doc.callCount() != 1 {
+		t.Fatalf("review %d, document %d: want Review carried and Document run", review.callCount(), doc.callCount())
+	}
+	if pending, err := f.db.PendingMainTestOverrides(next.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+}
