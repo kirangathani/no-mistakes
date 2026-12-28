@@ -13,6 +13,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/reviewqa"
 	"github.com/kunchenguid/no-mistakes/internal/testguidance"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -34,293 +35,14 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 }
 
 func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
-	planSection, err := verificationPlanPromptSection(sctx)
-	if err != nil {
-		return nil, err
+	p, done, err := s.plan(sctx, false)
+	if err != nil || p == nil {
+		return done, err
 	}
-	ctx := sctx.Ctx
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
-	if err != nil {
-		return nil, err
-	}
-	// A run resuming the previous one after the coding agent's fix reviews only
-	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
-	// the change was reviewed there.
-	//
-	// A run resuming an interrupted run on the same head has no fix: its
-	// review covers the whole change again, keeping the interrupted
-	// attempt's journal (agent_progress.go). Scoping it to the empty fix
-	// would approve a head nobody reviewed.
-	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
-	branchBaseSHA := baseSHA
-	if fixCommitReview {
-		baseSHA = sctx.Resume.PrevHead
-		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
-	}
-	branch := sctx.Run.Branch
-	ignorePatterns := "none"
-	if len(sctx.Config.IgnorePatterns) > 0 {
-		ignorePatterns = strings.Join(sctx.Config.IgnorePatterns, ", ")
-	}
-
-	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
-	if fixCommitReview {
-		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
-		if len(sctx.Resume.MergeCommits) > 0 {
-			reviewScope += "; for each merge of the base, only its conflict resolution"
-		}
-	}
-
-	// Bounded workload size (changed files + net lines) for local telemetry, so
-	// review/fix efficiency can be normalized without external git archaeology.
-	// Best-effort: a diff-stat failure leaves the workload unknown.
-	workload := reviewWorkload(ctx, sctx.WorkDir, baseSHA, sctx.Run.HeadSHA)
-
-	// The review conversation (see
-	// docs/src/content/docs/concepts/review-conversation.md).
-	//
-	// A reviewer session may be resumed by exactly one kind of turn: the
-	// finalize turn that receives the answers to the questions that same pass
-	// asked, where no code has changed in between. Every other entry into this
-	// step drops the identity first, so a stale session can never be seated as
-	// the certifier of code written after it reviewed. Dropping it here - before
-	// any turn of this round runs - also survives a daemon restart, because
-	// Forget deletes the persisted row too.
-	// askDir gates whether the reviewer may ASK (config only); readDir gates
-	// reading a conversation that already exists (config, or files on disk).
-	askDir := reviewConversationDir(sctx)
-	convDir := reviewConversationReadDir(sctx)
-	resumingAnswers := sctx.FinalizingAnswers && convDir != ""
-	if !resumingAnswers {
-		sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
-	}
-
-	reviewTargetSHA := sctx.Run.HeadSHA
-
-	// The changed-file set is read once and viewed two ways on purpose: the
-	// ignore-filtered subset decides whether there is anything to review, while
-	// trusted path instructions are selected against the complete set (see
-	// matchPathInstructions).
-	var changed []string
-	if fixCommitReview && len(sctx.Resume.MergeCommits) > 0 {
-		// PrevHead..HEAD also holds everything the merge brought in from the
-		// base; the fix's own commits and each merge's resolution are what
-		// this review covers (NM-F3).
-		changed = sctx.Resume.ReviewFiles
-	} else {
-		changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
-		if err != nil {
-			return nil, fmt.Errorf("get changed files: %w", err)
-		}
-		changed = changedPathList(changedFiles)
-	}
-
-	reviewable := reviewablePaths(changed, sctx.Config.IgnorePatterns)
-	// Changed decisions are checked against the whole branch, so a fix with
-	// nothing reviewable of its own still needs the turn.
-	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
-	if len(reviewable) == 0 && !decisionsOwed {
-		sctx.Log("no changes to review")
-		noChangeFindings := Findings{
-			RiskLevel:     "low",
-			RiskRationale: "no reviewable changes",
-		}
-		// Nothing changed, so nothing needed covering; an empty coverage record
-		// is honest here and cannot clear any outstanding finding.
-		noChangeFindings.ReviewedPaths = nil
-		findingsJSON, _ := json.Marshal(noChangeFindings)
-		return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
-			Findings:        string(findingsJSON),
-			ReviewablePaths: reviewable,
-		})
-	}
-
-	// Ask agent to review. The review turn never edits the worktree; the
-	// executor's no-write guard fails the step if it does.
-	sctx.Log("reviewing changes...")
-
-	// The progress journal (agent_progress.go): an attempt resuming one a
-	// dropped connection interrupted keeps the files it already judged.
-	journal, journalLines := startJournal(sctx, s.Name())
-	judged := reviewJournalEntries(journalLines, reviewable)
-	coverageTargets := reviewable
-	if len(judged) > 0 {
-		sctx.Log(fmt.Sprintf("resuming an interrupted review: %d of %d file(s) were already judged in its journal", len(judged), len(reviewable)))
-		coverageTargets = nil
-		for _, p := range reviewable {
-			if _, ok := judged[p]; !ok {
-				coverageTargets = append(coverageTargets, p)
-			}
-		}
-	}
-
-	// Files an interrupted attempt judged are not read again, and it judged
-	// them against the decisions of its own run.
-	if len(judged) > 0 && sctx.Resume.OwesDecisionsCheck() {
-		decisionsOwed = true
-	}
-
-	// The review turn (initial and every post-fix rereview) carries the intent
-	// conformance obligation: when the intent is authoritative acceptance
-	// criteria (explicit --intent), a change that contradicts it must park via
-	// an ask-user finding. The clause is empty for inferred intent, leaving the
-	// prompt unchanged. This is what makes a fixer round that removed a
-	// required behavior park instead of silently completing.
-	//
-	// Review is always pre-push (StepReview.Order < StepPush/PR/CI). The phase
-	// clause and the post-parse strip below keep pipeline-owned delivery
-	// outcomes (remote branch, PR, CI for this run) out of source-review
-	// findings; later steps own those. External / pre-existing lifecycle
-	// requirements stay in scope.
-	//
-	// TODO(intent-conformance-C, HELD): add the deterministic, zero-LLM
-	// net-deleted-author-lines git-diff backstop for the removal-of-required
-	// class - a fixer round that net-deletes author-added lines parks
-	// regardless of intent source. Held pending a scope decision.
-	asked, err := loadReviewConversation(sctx, convDir)
-	if err != nil {
-		return nil, err
-	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed)
-
-	// Path-scoped repository review guidance, taken from the trusted
-	// default-branch config copy (regardless of allow_repo_commands) so a pushed
-	// branch cannot steer the reviewer that gates it. Selection runs against the
-	// complete changed-file set, never the ignore-filtered one, so a pushed
-	// ignore_patterns entry cannot suppress a trusted rule. Only blocks whose
-	// glob matches a changed path are appended, so a repository with none
-	// configured - or none relevant to this diff - gets the prompt above
-	// unchanged.
-	pathInstructionMatches := matchPathInstructions(changed, sctx.Config.Review.PathInstructions)
-	logPathInstructions(sctx.Log, pathInstructionMatches)
-	pathInstructions := reviewPathInstructionsSection(pathInstructionMatches)
-
-	// The authorization/privacy obligation below specializes the existing
-	// concrete-state trace only when changed behavior crosses a potentially
-	// protected resource or user-data boundary. The repository still owns access
-	// policy through project instructions and trusted path instructions; the
-	// generic prompt owns only the tracing method and source-evidence threshold.
-	// Material policy ambiguity uses the existing ask-user action, while a
-	// source-proven routine defect retains the existing auto-fix semantics.
-	//
-	// The action vocabulary below also classifies by remedy as well as by topic:
-	// a finding whose smallest honest remedy would extend the change (durable
-	// state, a schema change, background/retry/persistence machinery, a new
-	// subsystem) parks at the existing ask-user gate even when the defect reads
-	// as mechanical, because the authorization needed is for the remedy, not the
-	// defect. This deliberately adds no field, detector, or second reviewer - a
-	// scope verifier would be exactly the machinery being prevented - and it
-	// runs with the grain of ActionOrDefault, which already fails an
-	// unclassified finding closed to ask-user.
-	//
-	// A finding names its class, not one site: the rule after the anchor rule
-	// asks the reviewer to list, in the same finding, every other place in the
-	// changed code where the same invariant is violated or must hold, and for
-	// incomplete validation every consumed field still unvalidated. One finding
-	// per site let a class be rediscovered one site per round (the other clamp
-	// axis, the sibling command, the same map in a second file, the next
-	// unvalidated field) while the fixer, told the instance, fixed the instance.
-	// The list is prose in the description; the anchor stays one file and line
-	// so the carry-forward set and finding identity are unchanged.
-	//
-	// Findings also require an intended-usage sequence. A rare but real path
-	// those callers actually take still qualifies; a hypothetical unused
-	// execution does not. This is an evidence threshold for what counts as a
-	// finding, not a general instruction to emit fewer of them.
-	//
-	// The dedicated Simplification section asks a different question from the
-	// defect pass: not "is this component correct" but "does the intent
-	// require this component at all". A reviewed spiral (backpass PR #107)
-	// showed why the defect pass alone cannot catch over-engineering: a
-	// permissive resolver with seven acceptance branches and a second,
-	// skill-only budget semantics each yielded a concrete, intended-usage
-	// defect per round, so every finding cleared the evidence threshold and
-	// every fix hardened the unrequired path instead of removing it, across
-	// thirteen rounds that never converged. The section reports the unrequired
-	// component itself as an ask-user warning whose remedy is removal, and asks
-	// defect findings inside such a component to name removal too, so the
-	// fixer's removal rule has something to act on. It stays ask-user because
-	// whether extra surface is wanted is the author's call; the section
-	// deliberately adds no schema field or second reviewer.
-	prompt := fmt.Sprintf(
-		`Review the code changes and return structured findings with a risk assessment.
-
-Context:
-- branch: %s
-- base commit: %s
-- target commit: %s
-- review scope: %s
-- default branch: %s
-- ignore patterns: %s
-
-Task:
-- Read the relevant history and diff yourself.
-- Focus findings on risks introduced by changed code, but inspect surrounding code, call sites, shared helpers, tests, and invariants when needed to understand root cause.
-- Determine from the stated intent and relevant evidence whether a bug-fix change claims a durable fix or explicitly authorized short-term containment.
-- For a claimed durable fix, reconstruct the concrete failing sequence and required invariant, inspect relevant sibling paths and shared state transitions, and ask whether the same authorized failure remains reachable.
-- For any new or changed logic, construct at least one concrete input or state and trace it through the code, looking for a case that produces a wrong result without erroring.
-- When changed behavior reads, writes, returns, indexes, caches, logs, or otherwise processes potentially protected resources or user data, trace a concrete operation or disclosure across the relevant boundaries. Check where identity is established and whether unauthenticated execution remains reachable; whether authorization is enforced at the earliest shared boundary used by every caller; ownership, role, tenant, organization, and administrative scope including alternate call paths; public responses and serialization of private fields, PII, drafts, internal metadata, or reviewer/admin-only data; secondary disclosure through search projections, caches, logs, telemetry, error details, exports, and generated artifacts; and fail-open defaults, missing-context behavior, preview or bypass paths, and stale authorization assumptions.
-- Report an authorization or privacy finding only with source-backed evidence of a concrete reachable operation or disclosure path. Identify the protected resource or field, the bypass or missing control, and the resulting unauthorized action or exposure. Do not infer a finding merely because middleware, an authorization call, or an auth-related test is absent by name; accept equivalent controls and intentionally public data when the source proves them.
-- Repository instructions own access policy. If changed behavior introduces a concrete material operation or disclosure involving potentially protected resources or user data, and the instructions and source do not establish whether it is allowed, you MUST emit an "ask-user" finding that names the missing policy decision. Do not report immaterial or pre-existing ambiguity, and do not invent access policy. A source-proven routine defect retains the existing "auto-fix" semantics.
-- When source evidence proves the failure remains reachable, report the concrete path and recommend the earliest supported shared boundary that would make the invariant hold, rather than duplicating another symptom patch.
-- Do not infer a systemic flaw from code shape, duplication, or architectural preference alone. Do not demand a shared abstraction or broad redesign without a concrete reachable path, violated invariant, or immediately competing semantic owner.
-- Report a finding only when you can construct a concrete sequence that occurs during the change's intended usage, including rare but real sequences those callers actually perform. Do not report a finding whose only supporting path is a hypothetical unused execution that intended callers, the public API, or documented usage never take.
-- Do not block explicitly authorized honest containment merely because a later durable fix is possible. Do not expand user scope or turn optional broader improvements into blockers.
-- Do NOT run tests or linters during review. The pipeline's deterministic lint and test steps already ran on this change before review.
-- Analyze for bugs, risks, and code simplification opportunities.
-- "Simplification" opportunities in this pass mean reducing code complexity through non-functional refactoring (e.g. deduplication, clearer control flow). They do NOT mean removing features, changing product behavior, or stripping intentional user-facing output; a component the intent does not require is reported through the dedicated Simplification section below, never as an "auto-fix" refactor.
-- Treat security issues, performance regressions, breaking changes, insufficient error handling, and a computation that returns a wrong value, label, or set without failing as risks.
-- Do a full review pass before returning. Do not stop after the first valid finding. Continue inspecting the rest of the changed code until you have enumerated all material issues you can substantiate.
-- Report reviewed_paths as the exact set of changed files you actually read and judged in this pass. It is a coverage record, not a summary: list a changed file only if your findings verdict for it is current, and never list a file you did not examine. A file you omit is treated as unreviewed by the pipeline, never as clean.
-%s
-Rules:
-- Anchor every finding to a specific file and one-indexed line number in the changed code when possible.
-- When you report a defect, enumerate in that same finding every other place in the changed code where the same invariant is violated or must hold (another axis, direction, or representation; a sibling call path, command, action, or state transition; another consumer of the same input, field, or record), each as file:line with a few words. Report the class once, anchored at the primary site, instead of one site now and its siblings after the next fix. When the defect is incomplete validation of an input, response, or record, list every consumed field that is still unvalidated in that one finding.
-- Use severity "error" for problems that should absolutely not get merged, "warning" for things that are worth addressing but can be done in a follow up, and "info" for things that are nice to have.
-- Be concise and actionable. No generic advice like "add more tests".
-- Only comment on things that genuinely matter.
-- Do NOT report styling, formatting, linting, compilation, or type-checking issues as findings: the pipeline's deterministic lint step owns them.
-- If the change is clean, return an empty findings array.
-- For each finding, set the action field to one of:
-  - "ask-user": the finding is about functional requirements or product behavior, or otherwise challenges the author's deliberate intent. Even if it seems obviously wrong, we should ask the user for review. Examples: "this feature seems unnecessary", "this hardcoded value should be configurable", "this deletion looks wrong". When in doubt, default to "ask-user".
-  - "auto-fix": the finding is a non-functional, non user-visible issue (correctness, error handling, security, performance, mechanical code quality) that can be safely fixed without any discussion about the author's intent.
-  - "no-op": the finding is informational and does not require any action (e.g. noting a pattern, acknowledging a tradeoff).
-- Classify by the remedy, not only by the topic. If the smallest honest remedy for a finding would add new durable state, a schema change, new background, retry, or persistence machinery, a new subsystem, or otherwise EXTEND the change beyond its stated intent rather than CORRECT what it already does, the action must be "ask-user" even when the defect itself looks mechanical. Say in the description that the remedy, not the defect, is what needs authorization.
-- For each finding, set review_scope to exactly one of:
-  - "source": every source-verifiable finding, including any finding that mixes a source defect with a delivery claim.
-  - "pipeline-owned-delivery": only a finding whose sole claim is that this run's remote branch, push, PR, or CI output is not present yet.
-  - "external-delivery": a pre-existing or external PR, third-party artifact, or other lifecycle requirement not owned by this run.
-
-Simplification (a dedicated pass over what the change introduced, in addition to the findings above):
-- Enumerate every component the change introduced: a new branch, acceptance or matching path, fallback, alias, mode, flag, option, a second definition of a concept the code already defines once, or a parallel copy of a rule. Judge each one against the User intent when one is stated, otherwise against the change's own stated purpose. The stated purpose sets the required scope, not the implementation.
-- For each component that is not strictly required to satisfy that intent, report a finding with severity "warning" and action "ask-user". Name the component, state that no intent requirement needs it or which requirement it exceeds, and recommend removing it as the remedy. Do not recommend hardening, validating, or documenting a component the intent does not require.
-- When a defect you reported above lives inside such a component, say so in that finding and name removal of the component as the smallest honest remedy, instead of prescribing a repair that keeps the component and hardens it.
-- Report each unrequired component once. When a component is required but a strictly narrower form satisfies the intent (for example an exact match where the change accepts several spellings), name the narrower form.
-
-Risk assessment (after listing all findings):
-- Assess source code, source-verifiable criteria, and enforceable external lifecycle requirements normally, while excluding findings scoped "pipeline-owned-delivery" from risk.
-- Set risk_level to "low" if the change is well-bounded, mostly cosmetic, or straightforward with little ambiguity.
-- Set risk_level to "medium" if the change has room to improve but is safe to merge first with concerns addressed as follow-ups.
-- Set risk_level to "high" if the change should not be merged without explicit human approval - it is fundamental, risky, ambiguous, or has strong negative signals.
-- Provide a one-sentence risk_rationale explaining why you chose that risk level.
-- Set risk_scope to "source-or-external" when the assessment reflects source risk or enforceable external state, and to "pipeline-owned-delivery" only when it is based solely on a deferred outcome this run owns.%s%s%s%s`,
-		branch,
-		baseSHA,
-		sctx.Run.HeadSHA,
-		reviewScope,
-		sctx.Repo.DefaultBranch,
-		ignorePatterns,
-		reviewCoverageSection(coverageTargets),
-		historySection,
-		pathInstructions,
-		agent.MemoryFilesRule,
-		// LAST, so the on-prompt is the off-prompt plus this section and
-		// nothing else - the append-only property
-		// TestReviewStep_ConversationOffIsTodaysReview pins. It used to sit at
-		// the end of historySection, which upstream's later MemoryFilesRule
-		// then followed, inserting the protocol mid-prompt instead.
-		reviewQuestionProtocolSection(askDir, asked),
-	)
+	baseSHA, reviewTargetSHA := p.baseSHA, p.reviewTargetSHA
+	decisionsOwed, resumingAnswers := p.decisionsOwed, p.resumingAnswers
+	askDir, convDir, reviewable, workload := p.askDir, p.convDir, p.reviewable, p.workload
+	judged, asked, historySection, prompt := p.judged, p.asked, p.historySection, p.prompt
 
 	// A review PASS keeps one session; a review ROUND never inherits another
 	// round's. Round N's fixes implement round N-1's review findings, so
@@ -496,6 +218,331 @@ Risk assessment (after listing all findings):
 		WithdrawnFindings: withdrawnFindings(findings),
 		ReviewablePaths:   reviewable,
 	})
+}
+
+// reviewPlan is everything a review turn is built from: its scope, the
+// changed and reviewable files, and the full review prompt.
+type reviewPlan struct {
+	baseSHA, branchBaseSHA, reviewTargetSHA         string
+	fixCommitReview, decisionsOwed, resumingAnswers bool
+	askDir, convDir                                 string
+	changed, reviewable, coverageTargets            []string
+	workload                                        *agent.InvocationWorkload
+	journal                                         string
+	judged                                          map[string][]Finding
+	asked                                           reviewqa.Conversation
+	historySection, prompt                          string
+}
+
+// plan builds the review prompt. With judge set it is the cold fallback of a
+// decision-verdict turn: it starts no journal, drops no session and never
+// returns the no-change outcome. Otherwise a nil plan comes with the outcome
+// of a review with nothing to review.
+func (s *ReviewStep) plan(sctx *pipeline.StepContext, judge bool) (*reviewPlan, *pipeline.StepOutcome, error) {
+	planSection, err := verificationPlanPromptSection(sctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx := sctx.Ctx
+	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A run resuming the previous one after the coding agent's fix reviews only
+	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
+	// the change was reviewed there.
+	//
+	// A run resuming an interrupted run on the same head has no fix: its
+	// review covers the whole change again, keeping the interrupted
+	// attempt's journal (agent_progress.go). Scoping it to the empty fix
+	// would approve a head nobody reviewed.
+	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
+	branchBaseSHA := baseSHA
+	if fixCommitReview {
+		baseSHA = sctx.Resume.PrevHead
+		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+	}
+	branch := sctx.Run.Branch
+	ignorePatterns := "none"
+	if len(sctx.Config.IgnorePatterns) > 0 {
+		ignorePatterns = strings.Join(sctx.Config.IgnorePatterns, ", ")
+	}
+
+	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
+	if fixCommitReview {
+		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		if len(sctx.Resume.MergeCommits) > 0 {
+			reviewScope += "; for each merge of the base, only its conflict resolution"
+		}
+	}
+
+	// Bounded workload size (changed files + net lines) for local telemetry, so
+	// review/fix efficiency can be normalized without external git archaeology.
+	// Best-effort: a diff-stat failure leaves the workload unknown.
+	workload := reviewWorkload(ctx, sctx.WorkDir, baseSHA, sctx.Run.HeadSHA)
+
+	// The review conversation (see
+	// docs/src/content/docs/concepts/review-conversation.md).
+	//
+	// A reviewer session may be resumed by exactly one kind of turn: the
+	// finalize turn that receives the answers to the questions that same pass
+	// asked, where no code has changed in between. Every other entry into this
+	// step drops the identity first, so a stale session can never be seated as
+	// the certifier of code written after it reviewed. Dropping it here - before
+	// any turn of this round runs - also survives a daemon restart, because
+	// Forget deletes the persisted row too.
+	// askDir gates whether the reviewer may ASK (config only); readDir gates
+	// reading a conversation that already exists (config, or files on disk).
+	askDir := reviewConversationDir(sctx)
+	convDir := reviewConversationReadDir(sctx)
+	resumingAnswers := sctx.FinalizingAnswers && convDir != ""
+	if !resumingAnswers && !judge {
+		sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
+	}
+
+	reviewTargetSHA := sctx.Run.HeadSHA
+
+	// The changed-file set is read once and viewed two ways on purpose: the
+	// ignore-filtered subset decides whether there is anything to review, while
+	// trusted path instructions are selected against the complete set (see
+	// matchPathInstructions).
+	var changed []string
+	if fixCommitReview && len(sctx.Resume.MergeCommits) > 0 {
+		// PrevHead..HEAD also holds everything the merge brought in from the
+		// base; the fix's own commits and each merge's resolution are what
+		// this review covers (NM-F3).
+		changed = sctx.Resume.ReviewFiles
+	} else {
+		changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
+		if err != nil {
+			return nil, nil, fmt.Errorf("get changed files: %w", err)
+		}
+		changed = changedPathList(changedFiles)
+	}
+
+	reviewable := reviewablePaths(changed, sctx.Config.IgnorePatterns)
+	// Changed decisions are checked against the whole branch, so a fix with
+	// nothing reviewable of its own still needs the turn.
+	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
+	if len(reviewable) == 0 && !decisionsOwed {
+		sctx.Log("no changes to review")
+		noChangeFindings := Findings{
+			RiskLevel:     "low",
+			RiskRationale: "no reviewable changes",
+		}
+		// Nothing changed, so nothing needed covering; an empty coverage record
+		// is honest here and cannot clear any outstanding finding.
+		noChangeFindings.ReviewedPaths = nil
+		findingsJSON, _ := json.Marshal(noChangeFindings)
+		if !judge {
+			out, _ := approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
+				Findings:        string(findingsJSON),
+				ReviewablePaths: reviewable,
+			})
+			return nil, out, nil
+		}
+	}
+
+	// Ask agent to review. The review turn never edits the worktree; the
+	// executor's no-write guard fails the step if it does.
+	// A verdict turn's cold fallback rebuilds this prompt without touching the
+	// journal or the session (review_decision_changes.go).
+	var journal string
+	var journalLines []json.RawMessage
+	if !judge {
+		sctx.Log("reviewing changes...")
+		// The progress journal (agent_progress.go): an attempt resuming one a
+		// dropped connection interrupted keeps the files it already judged.
+		journal, journalLines = startJournal(sctx, s.Name())
+	}
+	judged := reviewJournalEntries(journalLines, reviewable)
+	coverageTargets := reviewable
+	if len(judged) > 0 {
+		sctx.Log(fmt.Sprintf("resuming an interrupted review: %d of %d file(s) were already judged in its journal", len(judged), len(reviewable)))
+		coverageTargets = nil
+		for _, p := range reviewable {
+			if _, ok := judged[p]; !ok {
+				coverageTargets = append(coverageTargets, p)
+			}
+		}
+	}
+
+	// Files an interrupted attempt judged are not read again, and it judged
+	// them against the decisions of its own run.
+	if len(judged) > 0 && sctx.Resume.OwesDecisionsCheck() {
+		decisionsOwed = true
+	}
+
+	// The review turn (initial and every post-fix rereview) carries the intent
+	// conformance obligation: when the intent is authoritative acceptance
+	// criteria (explicit --intent), a change that contradicts it must park via
+	// an ask-user finding. The clause is empty for inferred intent, leaving the
+	// prompt unchanged. This is what makes a fixer round that removed a
+	// required behavior park instead of silently completing.
+	//
+	// Review is always pre-push (StepReview.Order < StepPush/PR/CI). The phase
+	// clause and the post-parse strip below keep pipeline-owned delivery
+	// outcomes (remote branch, PR, CI for this run) out of source-review
+	// findings; later steps own those. External / pre-existing lifecycle
+	// requirements stay in scope.
+	//
+	// TODO(intent-conformance-C, HELD): add the deterministic, zero-LLM
+	// net-deleted-author-lines git-diff backstop for the removal-of-required
+	// class - a fixer round that net-deletes author-added lines parks
+	// regardless of intent source. Held pending a scope decision.
+	asked, err := loadReviewConversation(sctx, convDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed)
+
+	// Path-scoped repository review guidance, taken from the trusted
+	// default-branch config copy (regardless of allow_repo_commands) so a pushed
+	// branch cannot steer the reviewer that gates it. Selection runs against the
+	// complete changed-file set, never the ignore-filtered one, so a pushed
+	// ignore_patterns entry cannot suppress a trusted rule. Only blocks whose
+	// glob matches a changed path are appended, so a repository with none
+	// configured - or none relevant to this diff - gets the prompt above
+	// unchanged.
+	pathInstructionMatches := matchPathInstructions(changed, sctx.Config.Review.PathInstructions)
+	logPathInstructions(sctx.Log, pathInstructionMatches)
+	pathInstructions := reviewPathInstructionsSection(pathInstructionMatches)
+
+	// The authorization/privacy obligation below specializes the existing
+	// concrete-state trace only when changed behavior crosses a potentially
+	// protected resource or user-data boundary. The repository still owns access
+	// policy through project instructions and trusted path instructions; the
+	// generic prompt owns only the tracing method and source-evidence threshold.
+	// Material policy ambiguity uses the existing ask-user action, while a
+	// source-proven routine defect retains the existing auto-fix semantics.
+	//
+	// The action vocabulary below also classifies by remedy as well as by topic:
+	// a finding whose smallest honest remedy would extend the change (durable
+	// state, a schema change, background/retry/persistence machinery, a new
+	// subsystem) parks at the existing ask-user gate even when the defect reads
+	// as mechanical, because the authorization needed is for the remedy, not the
+	// defect. This deliberately adds no field, detector, or second reviewer - a
+	// scope verifier would be exactly the machinery being prevented - and it
+	// runs with the grain of ActionOrDefault, which already fails an
+	// unclassified finding closed to ask-user.
+	//
+	// A finding names its class, not one site: the rule after the anchor rule
+	// asks the reviewer to list, in the same finding, every other place in the
+	// changed code where the same invariant is violated or must hold, and for
+	// incomplete validation every consumed field still unvalidated. One finding
+	// per site let a class be rediscovered one site per round (the other clamp
+	// axis, the sibling command, the same map in a second file, the next
+	// unvalidated field) while the fixer, told the instance, fixed the instance.
+	// The list is prose in the description; the anchor stays one file and line
+	// so the carry-forward set and finding identity are unchanged.
+	//
+	// Findings also require an intended-usage sequence. A rare but real path
+	// those callers actually take still qualifies; a hypothetical unused
+	// execution does not. This is an evidence threshold for what counts as a
+	// finding, not a general instruction to emit fewer of them.
+	//
+	// The dedicated Simplification section asks a different question from the
+	// defect pass: not "is this component correct" but "does the intent
+	// require this component at all". A reviewed spiral (backpass PR #107)
+	// showed why the defect pass alone cannot catch over-engineering: a
+	// permissive resolver with seven acceptance branches and a second,
+	// skill-only budget semantics each yielded a concrete, intended-usage
+	// defect per round, so every finding cleared the evidence threshold and
+	// every fix hardened the unrequired path instead of removing it, across
+	// thirteen rounds that never converged. The section reports the unrequired
+	// component itself as an ask-user warning whose remedy is removal, and asks
+	// defect findings inside such a component to name removal too, so the
+	// fixer's removal rule has something to act on. It stays ask-user because
+	// whether extra surface is wanted is the author's call; the section
+	// deliberately adds no schema field or second reviewer.
+	prompt := fmt.Sprintf(
+		`Review the code changes and return structured findings with a risk assessment.
+
+Context:
+- branch: %s
+- base commit: %s
+- target commit: %s
+- review scope: %s
+- default branch: %s
+- ignore patterns: %s
+
+Task:
+- Read the relevant history and diff yourself.
+- Focus findings on risks introduced by changed code, but inspect surrounding code, call sites, shared helpers, tests, and invariants when needed to understand root cause.
+- Determine from the stated intent and relevant evidence whether a bug-fix change claims a durable fix or explicitly authorized short-term containment.
+- For a claimed durable fix, reconstruct the concrete failing sequence and required invariant, inspect relevant sibling paths and shared state transitions, and ask whether the same authorized failure remains reachable.
+- For any new or changed logic, construct at least one concrete input or state and trace it through the code, looking for a case that produces a wrong result without erroring.
+- When changed behavior reads, writes, returns, indexes, caches, logs, or otherwise processes potentially protected resources or user data, trace a concrete operation or disclosure across the relevant boundaries. Check where identity is established and whether unauthenticated execution remains reachable; whether authorization is enforced at the earliest shared boundary used by every caller; ownership, role, tenant, organization, and administrative scope including alternate call paths; public responses and serialization of private fields, PII, drafts, internal metadata, or reviewer/admin-only data; secondary disclosure through search projections, caches, logs, telemetry, error details, exports, and generated artifacts; and fail-open defaults, missing-context behavior, preview or bypass paths, and stale authorization assumptions.
+- Report an authorization or privacy finding only with source-backed evidence of a concrete reachable operation or disclosure path. Identify the protected resource or field, the bypass or missing control, and the resulting unauthorized action or exposure. Do not infer a finding merely because middleware, an authorization call, or an auth-related test is absent by name; accept equivalent controls and intentionally public data when the source proves them.
+- Repository instructions own access policy. If changed behavior introduces a concrete material operation or disclosure involving potentially protected resources or user data, and the instructions and source do not establish whether it is allowed, you MUST emit an "ask-user" finding that names the missing policy decision. Do not report immaterial or pre-existing ambiguity, and do not invent access policy. A source-proven routine defect retains the existing "auto-fix" semantics.
+- When source evidence proves the failure remains reachable, report the concrete path and recommend the earliest supported shared boundary that would make the invariant hold, rather than duplicating another symptom patch.
+- Do not infer a systemic flaw from code shape, duplication, or architectural preference alone. Do not demand a shared abstraction or broad redesign without a concrete reachable path, violated invariant, or immediately competing semantic owner.
+- Report a finding only when you can construct a concrete sequence that occurs during the change's intended usage, including rare but real sequences those callers actually perform. Do not report a finding whose only supporting path is a hypothetical unused execution that intended callers, the public API, or documented usage never take.
+- Do not block explicitly authorized honest containment merely because a later durable fix is possible. Do not expand user scope or turn optional broader improvements into blockers.
+- Do NOT run tests or linters during review. The pipeline's deterministic lint and test steps already ran on this change before review.
+- Analyze for bugs, risks, and code simplification opportunities.
+- "Simplification" opportunities in this pass mean reducing code complexity through non-functional refactoring (e.g. deduplication, clearer control flow). They do NOT mean removing features, changing product behavior, or stripping intentional user-facing output; a component the intent does not require is reported through the dedicated Simplification section below, never as an "auto-fix" refactor.
+- Treat security issues, performance regressions, breaking changes, insufficient error handling, and a computation that returns a wrong value, label, or set without failing as risks.
+- Do a full review pass before returning. Do not stop after the first valid finding. Continue inspecting the rest of the changed code until you have enumerated all material issues you can substantiate.
+- Report reviewed_paths as the exact set of changed files you actually read and judged in this pass. It is a coverage record, not a summary: list a changed file only if your findings verdict for it is current, and never list a file you did not examine. A file you omit is treated as unreviewed by the pipeline, never as clean.
+%s
+Rules:
+- Anchor every finding to a specific file and one-indexed line number in the changed code when possible.
+- When you report a defect, enumerate in that same finding every other place in the changed code where the same invariant is violated or must hold (another axis, direction, or representation; a sibling call path, command, action, or state transition; another consumer of the same input, field, or record), each as file:line with a few words. Report the class once, anchored at the primary site, instead of one site now and its siblings after the next fix. When the defect is incomplete validation of an input, response, or record, list every consumed field that is still unvalidated in that one finding.
+- Use severity "error" for problems that should absolutely not get merged, "warning" for things that are worth addressing but can be done in a follow up, and "info" for things that are nice to have.
+- Be concise and actionable. No generic advice like "add more tests".
+- Only comment on things that genuinely matter.
+- Do NOT report styling, formatting, linting, compilation, or type-checking issues as findings: the pipeline's deterministic lint step owns them.
+- If the change is clean, return an empty findings array.
+- For each finding, set the action field to one of:
+  - "ask-user": the finding is about functional requirements or product behavior, or otherwise challenges the author's deliberate intent. Even if it seems obviously wrong, we should ask the user for review. Examples: "this feature seems unnecessary", "this hardcoded value should be configurable", "this deletion looks wrong". When in doubt, default to "ask-user".
+  - "auto-fix": the finding is a non-functional, non user-visible issue (correctness, error handling, security, performance, mechanical code quality) that can be safely fixed without any discussion about the author's intent.
+  - "no-op": the finding is informational and does not require any action (e.g. noting a pattern, acknowledging a tradeoff).
+- Classify by the remedy, not only by the topic. If the smallest honest remedy for a finding would add new durable state, a schema change, new background, retry, or persistence machinery, a new subsystem, or otherwise EXTEND the change beyond its stated intent rather than CORRECT what it already does, the action must be "ask-user" even when the defect itself looks mechanical. Say in the description that the remedy, not the defect, is what needs authorization.
+- For each finding, set review_scope to exactly one of:
+  - "source": every source-verifiable finding, including any finding that mixes a source defect with a delivery claim.
+  - "pipeline-owned-delivery": only a finding whose sole claim is that this run's remote branch, push, PR, or CI output is not present yet.
+  - "external-delivery": a pre-existing or external PR, third-party artifact, or other lifecycle requirement not owned by this run.
+
+Simplification (a dedicated pass over what the change introduced, in addition to the findings above):
+- Enumerate every component the change introduced: a new branch, acceptance or matching path, fallback, alias, mode, flag, option, a second definition of a concept the code already defines once, or a parallel copy of a rule. Judge each one against the User intent when one is stated, otherwise against the change's own stated purpose. The stated purpose sets the required scope, not the implementation.
+- For each component that is not strictly required to satisfy that intent, report a finding with severity "warning" and action "ask-user". Name the component, state that no intent requirement needs it or which requirement it exceeds, and recommend removing it as the remedy. Do not recommend hardening, validating, or documenting a component the intent does not require.
+- When a defect you reported above lives inside such a component, say so in that finding and name removal of the component as the smallest honest remedy, instead of prescribing a repair that keeps the component and hardens it.
+- Report each unrequired component once. When a component is required but a strictly narrower form satisfies the intent (for example an exact match where the change accepts several spellings), name the narrower form.
+
+Risk assessment (after listing all findings):
+- Assess source code, source-verifiable criteria, and enforceable external lifecycle requirements normally, while excluding findings scoped "pipeline-owned-delivery" from risk.
+- Set risk_level to "low" if the change is well-bounded, mostly cosmetic, or straightforward with little ambiguity.
+- Set risk_level to "medium" if the change has room to improve but is safe to merge first with concerns addressed as follow-ups.
+- Set risk_level to "high" if the change should not be merged without explicit human approval - it is fundamental, risky, ambiguous, or has strong negative signals.
+- Provide a one-sentence risk_rationale explaining why you chose that risk level.
+- Set risk_scope to "source-or-external" when the assessment reflects source risk or enforceable external state, and to "pipeline-owned-delivery" only when it is based solely on a deferred outcome this run owns.%s%s%s%s`,
+		branch,
+		baseSHA,
+		sctx.Run.HeadSHA,
+		reviewScope,
+		sctx.Repo.DefaultBranch,
+		ignorePatterns,
+		reviewCoverageSection(coverageTargets),
+		historySection,
+		pathInstructions,
+		agent.MemoryFilesRule,
+		// LAST, so the on-prompt is the off-prompt plus this section and
+		// nothing else - the append-only property
+		// TestReviewStep_ConversationOffIsTodaysReview pins. It used to sit at
+		// the end of historySection, which upstream's later MemoryFilesRule
+		// then followed, inserting the protocol mid-prompt instead.
+		reviewQuestionProtocolSection(askDir, asked),
+	)
+
+	return &reviewPlan{
+		baseSHA: baseSHA, branchBaseSHA: branchBaseSHA, reviewTargetSHA: reviewTargetSHA,
+		fixCommitReview: fixCommitReview, decisionsOwed: decisionsOwed, resumingAnswers: resumingAnswers,
+		askDir: askDir, convDir: convDir,
+		changed: changed, reviewable: reviewable, coverageTargets: coverageTargets,
+		workload: workload, journal: journal, judged: judged, asked: asked,
+		historySection: historySection, prompt: prompt,
+	}, nil, nil
 }
 
 // reviewAnalyzerMaxAttempts bounds the review turns one Execute spends on

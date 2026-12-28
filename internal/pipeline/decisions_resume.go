@@ -20,7 +20,23 @@ const DecisionsEvidenceDirName = "decisions"
 // loadRunDecisions reads the one decisions list every step of a run reads: the
 // record it was started with (--decisions) followed by the decisions the intent
 // step found in the conversation (decisions.Merge). Nil when there is neither.
+//
+// Decision changes sent after the run started (decision_changes.go) apply on
+// top: the newest version of each key replaces the decision, or removes it.
 func loadRunDecisions(database *db.DB, runID string) (*decisions.Record, error) {
+	rec, err := loadStartingDecisions(database, runID)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := database.DecisionChanges(runID)
+	if err != nil {
+		return nil, err
+	}
+	return applyDecisionChanges(rec, changes, false)
+}
+
+// loadStartingDecisions is the list the run started with, before any change.
+func loadStartingDecisions(database *db.DB, runID string) (*decisions.Record, error) {
 	body, supplied, err := database.GetRunDecisions(runID)
 	if err != nil {
 		return nil, err
@@ -153,7 +169,9 @@ func resumeDecisions(database *db.DB, resume *ResumeContext, prev, run *db.Run, 
 	var checkedRec *decisions.Record
 	if checked := decisionsCheckedRun(database, prev, facts, resume.Steps[types.StepReview]); checked != "" {
 		resume.decisionsCheckedRunID = checked
-		if checkedRec, err = loadRunDecisions(database, checked); err != nil {
+		// Only the changes a review judged unaffected were checked; a pending
+		// or needs-change version is still owed.
+		if checkedRec, err = loadCheckedRunDecisions(database, checked); err != nil {
 			return err
 		}
 	}
