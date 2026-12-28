@@ -1078,7 +1078,7 @@ func receiptForRun(run *db.Run, created bool) (ipc.LaunchReceipt, error) {
 // retarget can prove it is moving the same still-open review object.
 // A supplied clean caller head must match the selected head before any run
 // starts or is superseded. It never changes head selection.
-func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRunID string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, callerHeadSHA, planID, overridesID string, profiles ...*agentcfg.PiProfile) (string, error) {
+func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRunID string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, callerHeadSHA, planID string, captures runCaptureIDs, profiles ...*agentcfg.PiProfile) (string, error) {
 	repo, err := m.db.GetRepo(repoID)
 	if err != nil {
 		return "", fmt.Errorf("get repo: %w", err)
@@ -1159,10 +1159,14 @@ func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRu
 	// selected run's decision is inherited and this rerun can only add to it.
 	// The locked start then folds in the operator's live global default, which
 	// likewise can only add omission, never remove it.
-	// Decisions are inherited with the intent: a rerun validates against what
-	// the selected run was given.
+	// Decisions are inherited with the intent - a rerun validates against what
+	// the selected run was given - unless this rerun was given its own.
 	var in runInputs
-	if body, supplied, err := m.db.GetRunDecisions(selectedRun.ID); err != nil {
+	if captures.decisions != "" {
+		if in.dec, err = decisions.Resolve(m.paths.DecisionsDir(), captures.decisions, repoID, branch, headSHA); err != nil {
+			return "", err
+		}
+	} else if body, supplied, err := m.db.GetRunDecisions(selectedRun.ID); err != nil {
 		return "", fmt.Errorf("read the selected run's decisions: %w", err)
 	} else if supplied {
 		if in.dec, err = decisions.Parse([]byte(body)); err != nil {
@@ -1171,8 +1175,8 @@ func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRu
 	}
 	// Main-test overrides given with this rerun are its own; without them
 	// the selected run's are inherited like its decisions.
-	if overridesID != "" {
-		if in.overrides, err = maintests.Resolve(m.paths.MainTestOverridesDir(), overridesID, repoID, branch, headSHA); err != nil {
+	if captures.overrides != "" {
+		if in.overrides, err = maintests.Resolve(m.paths.MainTestOverridesDir(), captures.overrides, repoID, branch, headSHA); err != nil {
 			return "", err
 		}
 	} else if body, supplied, err := m.db.GetRunMainTestOverrides(selectedRun.ID); err != nil {
@@ -1320,6 +1324,11 @@ func loadRepoConfigAtSHA(ctx context.Context, dir, sha string) *config.RepoConfi
 // step uses it instead of inferring from transcripts.
 func (m *RunManager) startRun(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, planID string, profiles ...*agentcfg.PiProfile) (string, error) {
 	return m.startRunWithDecisions(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, prBaseBranch, omitIntent, planID, runInputs{}, profiles...)
+}
+
+// runCaptureIDs name the captures a rerun was given.
+type runCaptureIDs struct {
+	decisions, overrides string
 }
 
 // runInputs are what the caller supplied beside --intent: the decisions

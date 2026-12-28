@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/maintests"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -50,5 +51,36 @@ func TestRunStoresItsMainTestOverridesCapture(t *testing.T) {
 	body, supplied, err := d.GetRunMainTestOverrides(runID)
 	if err != nil || !supplied || strings.TrimSpace(body) != line {
 		t.Fatalf("stored overrides = %q, %v, %v", body, supplied, err)
+	}
+	waitForRunTerminalState(t, d, runID)
+
+	// A rerun on the same head - how the direct route starts - takes the
+	// overrides and decisions it is given, and otherwise inherits them.
+	decSrc := filepath.Join(t.TempDir(), "decisions.jsonl")
+	if err := os.WriteFile(decSrc, []byte(`{"key":"k","text":"several","source":"gate","outcome":"change","finding":"","recorded_at":"2026-12-29T10:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dec, err := decisions.Capture(p.DecisionsDir(), decSrc, repo.ID, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rerun ipc.RerunResult
+	if err := client.Call(ipc.MethodRerun, &ipc.RerunParams{RepoID: repo.ID, Branch: "main", PreviousRunID: runID, MainTestOverridesID: capture(head), DecisionsID: dec.ID}, &rerun); err != nil {
+		t.Fatal(err)
+	}
+	waitForRunTerminalState(t, d, rerun.RunID)
+	if _, ok, _ := d.GetRunMainTestOverrides(rerun.RunID); !ok {
+		t.Fatal("a rerun dropped the overrides it was given")
+	}
+	if body, ok, _ := d.GetRunDecisions(rerun.RunID); !ok || !strings.Contains(body, `"key":"k"`) {
+		t.Fatalf("a rerun dropped the decisions it was given: %q", body)
+	}
+	var inherit ipc.RerunResult
+	if err := client.Call(ipc.MethodRerun, &ipc.RerunParams{RepoID: repo.ID, Branch: "main", PreviousRunID: rerun.RunID}, &inherit); err != nil {
+		t.Fatal(err)
+	}
+	waitForRunTerminalState(t, d, inherit.RunID)
+	if _, ok, _ := d.GetRunMainTestOverrides(inherit.RunID); !ok {
+		t.Fatal("a rerun did not inherit the selected run's overrides")
 	}
 }

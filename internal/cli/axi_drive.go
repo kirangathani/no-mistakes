@@ -816,6 +816,7 @@ func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, sk
 	params.PiProfile = profile
 	params.VerificationPlanID = planID
 	params.MainTestOverridesID = captures.overridesID
+	params.DecisionsID = captures.decisionsID
 	params.CallerHeadSHA, err = rerunCallerHead(ctx)
 	if err != nil {
 		return "", err

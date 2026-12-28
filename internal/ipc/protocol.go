@@ -222,8 +222,9 @@ type GetActiveRunParams struct {
 // leaves the new run to perform fresh inference.
 type RerunParams struct {
 	VerificationPlanID string `json:"verification_plan_id,omitempty"`
-	// MainTestOverridesID names this rerun's `--main-test-overrides` capture;
-	// empty inherits the selected run's overrides.
+	// DecisionsID and MainTestOverridesID name this rerun's `--decisions` and
+	// `--main-test-overrides` captures; empty inherits the selected run's.
+	DecisionsID         string              `json:"decisions_id,omitempty"`
 	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
 	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
