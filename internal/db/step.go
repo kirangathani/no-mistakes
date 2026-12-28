@@ -331,6 +331,12 @@ func (d *DB) CompleteReviewStep(id, runID, approvedHeadSHA string, exitCode int,
 	}
 	defer tx.Rollback()
 
+	// Review cannot complete while a decision change awaits its verdict, and
+	// the check shares this transaction, so a change stored at this moment is
+	// either seen here or stored after Review completed (fork_decision_changes.go).
+	if err := refuseWhileDecisionsPending(tx, runID); err != nil {
+		return err
+	}
 	ts := now()
 	result, err := tx.Exec(
 		`UPDATE step_results SET status = ?, exit_code = ?, duration_ms = ?, log_path = ?, completed_at = ?, last_activity_at = ?, last_activity = ?, agent_pid = NULL WHERE id = ?`,
