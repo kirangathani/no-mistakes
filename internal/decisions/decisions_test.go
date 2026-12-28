@@ -128,7 +128,7 @@ func TestParse_OptionalFields(t *testing.T) {
 	if err != nil || string(r.Encode()) != plain+"\n" || !r.Supplied {
 		t.Fatalf("a plain line did not round-trip byte for byte: %q, %v", r.Encode(), err)
 	}
-	full := strings.TrimSuffix(dline("b", "B"), "}") + `,"supersedes":"a","quote":"do B","role":"dispatcher"}`
+	full := strings.Replace(strings.TrimSuffix(dline("b", "B"), "}"), "2026-12-26T10", "2026-12-27T10", 1) + `,"supersedes":"a","quote":"do B","role":"dispatcher"}`
 	r, err = Parse([]byte(plain + "\n" + full))
 	if err != nil || r.Items[1].Supersedes != "a" || r.Items[1].Quote != "do B" || r.Items[1].Role != "dispatcher" {
 		t.Fatalf("optional fields lost: %+v, %v", r, err)
@@ -163,5 +163,21 @@ func TestMerge(t *testing.T) {
 	}
 	if only := Merge(nil, add); only.Supplied || len(only.Items) != 2 {
 		t.Fatalf("additions alone = %+v", only)
+	}
+}
+
+// A supersession holds only over an older statement: when the caller records
+// the superseded key again after the addition, that newer ruling stands and the
+// addition does not.
+func TestSupersededBy_TheNewerStatementStands(t *testing.T) {
+	k := func(at string) Decision {
+		return Decision{Key: "K", Text: "K", Source: "gate", Outcome: "change", RecordedAt: at}
+	}
+	conv := Decision{Key: "conv-1", Text: "reverses K", Source: SourceIntentConversation, Outcome: "change", RecordedAt: "2026-12-28T10:00:00Z", Supersedes: "K"}
+	if by := (&Record{Items: []Decision{k("2026-12-27T10:00:00Z"), conv}}).SupersededBy(); by["K"] != "conv-1" || len(by) != 1 {
+		t.Fatalf("an older K: SupersededBy = %v, want K superseded by conv-1", by)
+	}
+	if by := (&Record{Items: []Decision{k("2026-12-29T10:00:00+00:00"), conv}}).SupersededBy(); by["conv-1"] != "K" || len(by) != 1 {
+		t.Fatalf("K re-recorded after conv-1: SupersededBy = %v, want conv-1 superseded by K", by)
 	}
 }
