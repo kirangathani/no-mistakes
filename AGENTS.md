@@ -6,7 +6,7 @@ This repository is a Go CLI app named `no-mistakes`.
 The binary entrypoint is `cmd/no-mistakes`; implementation code lives under `internal/`, and the package names there are the layout map (CLI in `internal/cli`, daemon in `internal/daemon`, pipeline and steps in `internal/pipeline`, agent adapters in `internal/agent`, terminal UI in `internal/tui`, shared infrastructure in `internal/git`, `internal/ipc`, `internal/config`, `internal/db`, `internal/paths`, `internal/types`).
 Build, test, and release commands are owned by the `Makefile`; read it for the full target list instead of relying on a copy here.
 
-Verification: locally run `gofmt -w .`, `make lint` (generated-skill drift check plus `go vet`), and `go test` on the packages you touched; the full `go test -race ./...`, the e2e suite, and the macOS/Windows shards run in CI on the PR, so do not duplicate them locally.
+Verification: locally run `gofmt -w .`, `make lint` (generated-skill drift check plus `go vet`), and `go test` on the packages you touched; the full `go test -race ./...` on Linux, the e2e suite, and the Windows shards run in CI on the PR, so do not duplicate them locally. The macOS job runs only by hand (`.github/workflows/ci-macos.yml`, `workflow_dispatch`; captain, 2026-12-29), so a PR shows no Mac check.
 
 ## Where detail lives
 
