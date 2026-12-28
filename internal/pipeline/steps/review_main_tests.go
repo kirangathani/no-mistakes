@@ -7,6 +7,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/maintests"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -272,4 +273,33 @@ func (s *ReviewStep) settleMainTestVerdicts(sctx *pipeline.StepContext, prompt s
 		return nil, fmt.Errorf("review gave no verdict for %d override(s) of main's old tests after being asked twice: %s", len(left), strings.Join(names, "; "))
 	}
 	return append(findings, more...), nil
+}
+
+// buildMainTestOverridesSection lists the run's approved overrides of main's
+// old tests with their reasons, for the PR body's Testing section.
+func buildMainTestOverridesSection(sctx *pipeline.StepContext) string {
+	if sctx == nil || sctx.DB == nil || sctx.Run == nil {
+		return ""
+	}
+	lines, err := maintests.Lines(sctx.DB, sctx.Run)
+	if err != nil {
+		sctx.LogFile(fmt.Sprintf("warning: could not read main's old tests for the PR body: %v", err))
+		return ""
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		if l.Type != "override" {
+			continue
+		}
+		cited := "decision [" + l.Decision + "]"
+		if l.Decision == "" {
+			cited = fmt.Sprintf("the task (%q)", l.Task)
+		}
+		fmt.Fprintf(&b, "- `%s` %q (%s on the branch), approved by the %s: %s. Cites %s. Review: %s\n",
+			l.File, l.Name, l.Status, l.ApprovedBy, oneLine(l.Reason), oneLine(cited), oneLine(l.ReviewReason))
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "### Overridden main tests\n\nMain's version of these tests fails against this branch; each was approved as outdated by the task or a decision.\n\n" + b.String()
 }
