@@ -1,6 +1,9 @@
 package steps
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
@@ -35,10 +38,39 @@ func publicPRIntent(sctx *pipeline.StepContext) string {
 		return ""
 	}
 	cleaned := cleanedUserIntent(sctx)
+	list := prDecisionsSection(sctx)
 	if cleaned == "" {
+		return list
+	}
+	if list == "" {
+		return cleaned
+	}
+	return cleaned + "\n\n" + list
+}
+
+// maxPRDecisionsBytes bounds the PR body's decisions list; the run keeps the
+// whole list (`axi decisions` prints the additions).
+const maxPRDecisionsBytes = 16000
+
+// prDecisionsSection renders the run's whole decisions list under the task
+// text, each decision word for word (sanitized like the intent), each one the
+// intent step found in the conversation marked with the turn's words. It rides
+// publicPRIntent, so it is published exactly when the intent would be.
+func prDecisionsSection(sctx *pipeline.StepContext) string {
+	if sctx == nil || sctx.Decisions == nil || len(sctx.Decisions.Items) == 0 {
 		return ""
 	}
-	return cleaned + intentReconciliationPRSection(sctx)
+	supersededBy := sctx.Decisions.SupersededBy()
+	var b strings.Builder
+	b.WriteString("### Decisions\n\n" + strings.TrimSpace(laterStandsRule) + "\n\n")
+	for _, d := range sctx.Decisions.Items {
+		fmt.Fprintf(&b, "- `%s` (%s) %s\n", strings.ReplaceAll(oneLine(cleanIntentText(d.Key)), "`", "'"), decisionMeta(d, supersededBy), oneLine(cleanIntentText(d.Text)))
+	}
+	body := strings.TrimRight(b.String(), "\n")
+	if len(body) > maxPRDecisionsBytes {
+		body = truncateTextAtLineBoundary(body, maxPRDecisionsBytes-200, "\n(truncated; `no-mistakes axi decisions` prints the decisions the intent step added)")
+	}
+	return body
 }
 
 // runOmitsIntent reports whether this run was started with the caller-side,

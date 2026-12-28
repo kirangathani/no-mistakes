@@ -524,7 +524,7 @@ func TestDeepReview_EveryTurnCarriesTheDecisions(t *testing.T) {
 	for _, purpose := range []string{"review-plan", "review-assignment", "review-reconcile"} {
 		for _, call := range ag.byPurpose(purpose) {
 			turns++
-			for _, want := range []string{"These decisions override the task text in the User intent wherever they conflict.", "- [csv] (outcome: change, from captain-in-window) Also export CSV"} {
+			for _, want := range []string{"These decisions override the task text in the User intent wherever they conflict.", "- [csv] (outcome: change, from captain-in-window, recorded 2026-12-26T10:00:00Z) Also export CSV"} {
 				if !strings.Contains(call.Prompt, want) {
 					t.Errorf("%s turn lacks %q", purpose, want)
 				}

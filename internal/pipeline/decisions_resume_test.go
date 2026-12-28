@@ -288,3 +288,90 @@ func TestExecutor_StepsAndTheEvidenceCopyReadTheStoredDecisions(t *testing.T) {
 		}
 	}
 }
+
+// A resumed run keeps the additions earlier runs of the branch found, and a
+// decision its own intent step adds after the fence was taken is owed by the
+// resumed review's decisions check, without turning the fix-commit review into
+// a full one.
+func TestConfirmResume_ADecisionAddedThisRunIsOwedAndKeepsTheFixCommitReview(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newResumeFixture(t) // the previous run's review parked: it checked its list
+	setDecisions(t, f.database, f.prev.ID, decs(dec("a", "A")))
+	if _, err := AppendDecisionAdditions(f.database, f.prev, []decisions.Decision{convAddition("conv-1", "B")}); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{db: f.database, config: &config.Config{ResumeAfterFix: true, TrustedConfigSHA: f.run.HeadSHA}}
+	if err := f.database.RecordRunResumeFacts(f.prev.ID, trustedConfigIdentity(ctx, f.dir, f.run.HeadSHA), f.skips); err != nil {
+		t.Fatal(err)
+	}
+	setDecisions(t, f.database, f.run.ID, decs(dec("a", "A")))
+	if err := carryDecisionAdditions(f.database, f.run); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := loadRunDecisions(f.database, f.run.ID); err != nil || keyString(list.Items) != "a,conv-1" {
+		t.Fatalf("the resumed run's list = %+v, %v; want the earlier run's addition carried", list, err)
+	}
+	e.prepareResume(ctx, f.run, f.dir)
+	if e.resume == nil || e.resume.OwesDecisionsCheck() {
+		t.Fatalf("resume = %+v; nothing is owed before this run adds a decision", e.resume)
+	}
+
+	// This run's intent step adds a decision, then its base check passes.
+	if _, err := AppendDecisionAdditions(f.database, f.run, []decisions.Decision{convAddition("conv-2", "C")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.SetRunBaseTip(f.run.ID, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	e.confirmResume(ctx, f.run, f.dir)
+	r := e.confirmedResume()
+	if r == nil {
+		t.Fatal("an added decision dropped the resume")
+	}
+	if keyString(r.DecisionsDiff.Added) != "conv-2" || !r.DecisionsChanged {
+		t.Fatalf("owed = %+v (changed %v); want only the decision added this run", r.DecisionsDiff, r.DecisionsChanged)
+	}
+	if !r.StepRan(types.StepReview) || r.InterruptedStep != "" {
+		t.Fatal("the resumed review must stay a fix-commit review")
+	}
+}
+
+// An addition the caller handed back through --decisions and then withdrew
+// stays out: the branch's carried additions do not bring it back, while the
+// runs before the withdrawal keep the list they had.
+func TestLoadRunDecisions_AWithdrawnHandedBackAdditionStaysOut(t *testing.T) {
+	t.Parallel()
+	database, _, run1, repo := setupTest(t)
+	setDecisions(t, database, run1.ID, decs(dec("a", "A")))
+	if _, err := AppendDecisionAdditions(database, run1, []decisions.Decision{convAddition("conv-1", "B")}); err != nil {
+		t.Fatal(err)
+	}
+	next := func(body string) *db.Run {
+		t.Helper()
+		r, err := database.InsertRun(repo.ID, run1.Branch, "head", "base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setDecisions(t, database, r.ID, body)
+		if err := carryDecisionAdditions(database, r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	handedBack := (&decisions.Record{Items: []decisions.Decision{convAddition("conv-1", "B")}}).Encode()
+	run2 := next(decs(dec("a", "A")) + "\n" + string(handedBack)) // the caller took it into its record
+	run3 := next(decs(dec("a", "A")))                             // and then withdrew it
+	for _, tc := range []struct {
+		run  *db.Run
+		want string
+	}{{run1, "a,conv-1"}, {run2, "a,conv-1"}, {run3, "a"}} {
+		list, err := loadRunDecisions(database, tc.run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := keyString(list.Items); got != tc.want {
+			t.Fatalf("run %s list = %q, want %q", tc.run.ID, got, tc.want)
+		}
+	}
+}

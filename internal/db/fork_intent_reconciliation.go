@@ -7,10 +7,11 @@ import (
 )
 
 // forkIntentReconciliationSQL is the kirangathani fork's record of the intent
-// step reconciling a run's dispatch intent with its captured conversation. It
-// lives in its own table rather than as columns on runs so upstream merges of
-// runs/scanRun stay conflict-free, and so runs.intent keeps the DISPATCH
-// intent: a rerun inherits that, never a reconciled text, and reconciles again.
+// step reading a run's captured conversation for decisions its list lacks (the
+// decisions themselves live in run_decision_additions). It lives in its own
+// table rather than as columns on runs so upstream merges of runs/scanRun stay
+// conflict-free. reconciled_intent is a column an older daemon wrote a
+// rewritten intent to; nothing reads it, and new rows store "".
 const forkIntentReconciliationSQL = `
 CREATE TABLE IF NOT EXISTS intent_reconciliations (
     run_id              TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
@@ -33,10 +34,10 @@ func migrateForkIntentReconciliation(sqlDB *sql.DB) error {
 	return err
 }
 
-// IntentReconciliation is one run's reconciled intent. RecordJSON is the
-// step's own record (changes with cited turns, decision-record gaps,
-// ambiguities, the dispatch-to-reconciled diff); the db package stores it
-// opaquely.
+// IntentReconciliation is one run's pass over its conversation. RecordJSON is
+// the step's own record (the keys it added, what it dropped and why, its
+// ambiguities); the db package stores it opaquely. DispatchDigest names the
+// task text and decisions list the pass left, for the skip rule.
 type IntentReconciliation struct {
 	RunID              string
 	RepoID             string
@@ -45,7 +46,6 @@ type IntentReconciliation struct {
 	ConversationID     string
 	ConversationSHA256 string
 	TurnDigestsJSON    string
-	ReconciledIntent   string
 	RecordJSON         string
 	ReusedFromRunID    string
 	CreatedAt          int64
@@ -63,7 +63,7 @@ func (d *DB) RecordIntentReconciliation(r IntentReconciliation) error {
      turn_digests_json, reconciled_intent, record_json, reused_from_run_id, created_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RunID, r.RepoID, r.Branch, r.DispatchDigest, r.ConversationID, r.ConversationSHA256,
-		r.TurnDigestsJSON, r.ReconciledIntent, r.RecordJSON, reused, now())
+		r.TurnDigestsJSON, "", r.RecordJSON, reused, now())
 	if err != nil {
 		return fmt.Errorf("record intent reconciliation: %w", err)
 	}
@@ -71,12 +71,12 @@ func (d *DB) RecordIntentReconciliation(r IntentReconciliation) error {
 }
 
 const intentReconciliationColumns = `run_id, repo_id, branch, dispatch_digest, conversation_id, conversation_sha256,
-    turn_digests_json, reconciled_intent, record_json, COALESCE(reused_from_run_id, ''), created_at`
+    turn_digests_json, record_json, COALESCE(reused_from_run_id, ''), created_at`
 
 func scanIntentReconciliation(row interface{ Scan(...any) error }) (*IntentReconciliation, error) {
 	var r IntentReconciliation
 	err := row.Scan(&r.RunID, &r.RepoID, &r.Branch, &r.DispatchDigest, &r.ConversationID, &r.ConversationSHA256,
-		&r.TurnDigestsJSON, &r.ReconciledIntent, &r.RecordJSON, &r.ReusedFromRunID, &r.CreatedAt)
+		&r.TurnDigestsJSON, &r.RecordJSON, &r.ReusedFromRunID, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

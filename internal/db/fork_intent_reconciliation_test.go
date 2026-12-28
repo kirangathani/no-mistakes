@@ -22,16 +22,16 @@ func TestIntentReconciliationRoundTripAndBranchLookup(t *testing.T) {
 	if got, err := d.GetIntentReconciliation(first.ID); err != nil || got != nil {
 		t.Fatalf("empty lookup = %+v, %v", got, err)
 	}
-	rec := IntentReconciliation{RunID: first.ID, RepoID: repo.ID, Branch: "fm/x", DispatchDigest: "d", ConversationID: "c", ConversationSHA256: "s", TurnDigestsJSON: `["a"]`, ReconciledIntent: "goal", RecordJSON: `{}`}
+	rec := IntentReconciliation{RunID: first.ID, RepoID: repo.ID, Branch: "fm/x", DispatchDigest: "d", ConversationID: "c", ConversationSHA256: "s", TurnDigestsJSON: `["a"]`, RecordJSON: `{}`}
 	if err := d.RecordIntentReconciliation(rec); err != nil {
 		t.Fatal(err)
 	}
-	rec.ReconciledIntent = "goal v2"
+	rec.RecordJSON = `{"added":["k"]}`
 	if err := d.RecordIntentReconciliation(rec); err != nil {
 		t.Fatalf("a crash-resumed step must be able to replace its record: %v", err)
 	}
 	got, err := d.GetIntentReconciliation(first.ID)
-	if err != nil || got == nil || got.ReconciledIntent != "goal v2" || got.ReusedFromRunID != "" {
+	if err != nil || got == nil || got.RecordJSON != `{"added":["k"]}` || got.ReusedFromRunID != "" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 	if prev, _ := d.LatestBranchIntentReconciliation(repo.ID, "fm/x", second.ID); prev == nil || prev.RunID != first.ID {

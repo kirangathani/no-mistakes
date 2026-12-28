@@ -254,7 +254,7 @@ When telemetry is enabled, `no-mistakes` sends command, run, approval, and wizar
 Mutation pageviews are sent alongside command events, so command status and duration remain available.
 They include only flag-derived context: `/axi/run` records whether `--yes`, `--intent`, or `--skip` was present, and `/axi/respond` records the sanitized action and whether `--yes` was present.
 
-Read-only surfaces (`axi` home, `axi status`, `axi logs`, `status`, `runs`) emit no telemetry at all, so agent status polling cannot flood remote analytics. Mutation surfaces (`axi run`, `axi respond`, `axi abort`, run lifecycle, and approvals) stay full-fidelity. An approval event carries the step category and the gate action (`approve`, `retry`, `skip`, `abort`, or `answer`).
+Read-only surfaces (`axi` home, `axi status`, `axi logs`, `axi decisions`, `status`, `runs`) emit no telemetry at all, so agent status polling cannot flood remote analytics. Mutation surfaces (`axi run`, `axi respond`, `axi abort`, run lifecycle, and approvals) stay full-fidelity. An approval event carries the step category and the gate action (`approve`, `retry`, `skip`, `abort`, or `answer`).
 Each explicit human CLI, AXI, or TUI branch-sync check/apply attempt emits one command event and no additional pageview.
 Its fields are bounded enums and booleans only: surface, mode, state, relation, target kind, pipeline phase, PR state, result, refusal reason, dirty state, and duration.
 It never sends a SHA, run ID, path, branch name, URL, remote name, or command argument.

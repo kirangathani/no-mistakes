@@ -58,7 +58,7 @@ func TestReviewStep_EveryReviewerPromptCarriesTheDecisionsAndTheirPrecedence(t *
 		t.Fatalf("review turns = %d, want the review and its coverage completion", len(prompts))
 	}
 	for i, p := range prompts {
-		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, finding F1) Also export CSV <sys>"} {
+		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1) Also export CSV <sys>"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("reviewer prompt %d lacks %q", i, want)
 			}
@@ -241,21 +241,21 @@ func TestDocumentPromptCarriesTheDecisions(t *testing.T) {
 	}
 }
 
-// Reconciliation reads the decisions record, never a "Gate decisions"
-// heading in the intent, and is no longer asked for gaps against the brief.
-func TestReconcilePrompt_ReadsTheDecisionsRecord(t *testing.T) {
+// Reconciliation reads the decisions list, never a "Gate decisions" heading in
+// the intent, and is asked for no rewritten intent and no document gap.
+func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 	t.Parallel()
 	conv := &conversation.Conversation{Turns: []conversation.Turn{{Role: conversation.RoleCaptain, Text: "Keep the error codes."}}}
-	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv, "base", "head")
-	if !strings.Contains(p, "-----BEGIN RECORDED DECISIONS-----\n- [codes]") {
-		t.Fatal("the reconciler did not see the recorded decisions")
+	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), nil, conv)
+	if !strings.Contains(p, "-----BEGIN DECISIONS LIST-----\n- [codes]") {
+		t.Fatal("the reconciler did not see the decisions list")
 	}
-	for _, gone := range []string{"Gate decisions", dispatchBriefRecord} {
+	for _, gone := range []string{"Gate decisions", "dispatch-brief", "decision_record_gaps", "reconciled_intent"} {
 		if strings.Contains(p, gone) {
 			t.Fatalf("the reconcile prompt still mentions %q", gone)
 		}
 	}
-	if strings.Contains(reconcilePrompt("Ship the parser.", nil, conv, "base", "head"), "BEGIN RECORDED DECISIONS") {
-		t.Fatal("an omitted --decisions rendered a recorded-decisions block")
+	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
+		t.Fatal("an absent list did not read as empty")
 	}
 }

@@ -266,9 +266,10 @@ func carriedFindingsPromptSection(carried string) string {
 //
 // A run started with --decisions shows its Decisions section instead
 // (decisionsPromptSection): the decisions record holds every answer the caller
-// recorded, and two lists of settled decisions could disagree.
+// recorded, and two lists of settled decisions could disagree. A list holding
+// only what the intent step found in the conversation is not that record.
 func settledQuestionsPromptSection(sctx *pipeline.StepContext) string {
-	if sctx != nil && sctx.Decisions != nil {
+	if sctx != nil && sctx.Decisions != nil && sctx.Decisions.Supplied {
 		return ""
 	}
 	answers, truncated := loadBranchReviewAnswers(sctx)

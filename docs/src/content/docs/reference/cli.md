@@ -160,12 +160,14 @@ no-mistakes axi run --intent "the task text" --decisions /path/to/decisions.json
 {"key":"csv-export","text":"Also export CSV.","source":"gate","outcome":"change","finding":"F2","recorded_at":"2026-12-26T10:00:00Z"}
 ```
 
-- Every field is required and is a string. `source` is `gate`, `reviewer-question`, `firstmate-conversation`, or `captain-in-window`; `outcome` is `change` or `no-change` (a decision to keep behavior as it is); `finding` may be empty; `recorded_at` is an RFC 3339 time in UTC (`Z` or `+00:00`); any other offset refuses the file. A key appears once per file, carrying the decision's latest text.
+- Every field is required and is a string. `source` is `gate`, `reviewer-question`, `firstmate-conversation`, `captain-in-window`, or `intent-conversation` (found in the conversation by the Intent step); `outcome` is `change` or `no-change` (a decision to keep behavior as it is); `finding` may be empty; `recorded_at` is an RFC 3339 time in UTC (`Z` or `+00:00`); any other offset refuses the file. A key appears once per file, carrying the decision's latest text.
+- Three optional string fields: `supersedes` names the key of an earlier decision this one reverses (both stay; a decision may not supersede itself), and `quote` with `role` (`captain` or `dispatcher`) carry the turn a conversation decision was found in. A line without them is stored exactly as before.
+- **Which decision stands.** A `supersedes` link holds only over an older statement: when the decision it names was recorded later (for example, the caller re-recorded that key with a newer ruling), the named decision stands and the linking one does not. Where two standing decisions conflict with no link between them, the one recorded later stands. Every rendering shows each decision's `recorded_at`, marks a decision that does not stand, and states the later-stands rule.
 - An empty file means "decisions supplied, none yet". Omitting the flag means the caller does not use this channel, and the run behaves as before the flag existed.
 - The file is read once, credential-redacted, and captured before the push, so a later edit cannot change what the run sees. Only the capture's ID rides the push, so there is no push-option size limit. An unreadable file, a line that is not an object with every field as a string, a `source` or `outcome` outside its set, a `recorded_at` that is not RFC 3339 UTC, or a repeated key refuses the run with exit code 2 and pushes nothing.
 - The run stores its decisions as their own record, and writes a read-only copy to `decisions/decisions.jsonl` in its evidence directory for auditing. The copy is never published with the test evidence.
-- Every review prompt, the deep review's turns included, and the Document step's prompt get a separate Decisions section stating that the decisions override the task text wherever they conflict. It replaces the review's settled-questions list. The [Intent step](/no-mistakes/reference/pipeline-steps/#intent) reads the record too.
-- **Resuming.** The [resume check](/no-mistakes/reference/global-config/#resume_after_fix) compares `--intent` exactly and never the decisions, so a run whose only change is its decisions still resumes. Its review covers the fix as usual, and also checks the whole branch, from its merge base, against the decisions added, changed (text or outcome), or withdrawn since a review last checked them; one the branch does not satisfy becomes an ask-user finding, even when no commit touches it. Changing `--intent` itself validates everything.
+- Every step reads one decisions list: the record, then the decisions the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) added from the conversation. An addition whose key the record already holds is left out, so handing additions back never repeats one. A decision an earlier run's record on the branch held and this run's record no longer does counts as withdrawn by the caller: an addition with that key stays out, and the Intent step does not add it again in any wording. A run started without `--decisions` withdraws nothing. Every review prompt, the deep review's turns included, and the Document step's prompt get it as a separate Decisions section stating that the decisions override the task text wherever they conflict, with each conversation decision's words and each superseded decision marked as not standing. It replaces the review's settled-questions list when the caller supplied a record. The PR body's `## Intent` section shows the task text and the whole list word for word, each conversation decision marked as found in the conversation, under the same publication rules as the intent.
+- **Resuming.** The [resume check](/no-mistakes/reference/global-config/#resume_after_fix) compares `--intent` exactly and never the decisions, so a run whose only change is its decisions still resumes. Its review covers the fix as usual, and also checks the whole branch, from its merge base, against the decisions added, changed (text or outcome), or withdrawn since a review last checked them, a decision the Intent step added in this run included; one the branch does not satisfy becomes an ask-user finding, even when no commit touches it. Changing `--intent` itself validates everything.
 - A decision stays owed until a review that was asked to check it completes or parks, so a review that fails part-way passes it to the next run.
 - Reattaching to an active run ignores the flag with a note. A rerun inherits the selected run's decisions with its intent.
 - Support can be detected from `no-mistakes axi run --help`, which lists `--decisions`. A daemon older than the flag would drop the capture, so `axi run` refuses to drive a run that was given `--decisions` and did not record them.
@@ -192,7 +194,7 @@ Only attached runs receive plan-aware guidance. Review assesses the proposed sce
 no-mistakes axi run --intent "the dispatch brief" --conversation /path/to/conversation.jsonl
 ```
 
-`--intent` is a summary somebody wrote at dispatch, and the person who owns the work usually refines it afterwards. `--conversation` hands no-mistakes that refinement so the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) can reconcile the two before anything is scored. The file is JSON Lines, one object per line:
+`--intent` is a summary somebody wrote at dispatch, and the person who owns the work usually settles more afterwards. `--conversation` hands no-mistakes that conversation so the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) can add the decisions the run's [decisions list](#decisions) is missing before anything is scored; `--intent` itself is never rewritten. The file is JSON Lines, one object per line:
 
 ```json
 {"kind":"provenance","task":"...","session":"..."}
@@ -202,9 +204,9 @@ no-mistakes axi run --intent "the dispatch brief" --conversation /path/to/conver
 
 - `role` is `captain` (the human who owns the work) or `dispatcher` (whoever assigned it). Any other role or kind, invalid JSON, non-UTF-8 text, or a file over 1 MiB is refused before the push. Dropping assistant turns, tool output, and pasted material is the producer's job; no-mistakes refuses rather than filters them.
 - `provenance` is optional, must be the first line, and is recorded with the capture (at most 4 KiB). `at` and `basis` (how the producer attributed the turn) are optional.
-- `context`, also optional, is the question a turn answers when the captain replied to the coding agent's own question, such as an option picker. The reconciler sees it for meaning, but it is not the captain's words and can never be cited.
+- `context`, also optional, is the question a turn answers when the captain replied to the coding agent's own question, such as an option picker. The Intent step's agent sees it for meaning, but it is not the captain's words and can never be quoted.
 - Every turn is credential-redacted before it is written to disk, using the same patterns that guard intent text (Slack `xox*-`/`xapp-` tokens, `sk-` keys, GitHub tokens, JWTs, private-key blocks, and passwords among them).
-- The capture is private, under `<NM_HOME>/run-inputs/conversations/`, bound to the repository, branch, and submitted commit, and pruned after 14 days. A run on that commit, including a rerun of it, reconciles against the newest capture; a run on any other commit does not. Reattaching to an active run ignores the flag with a note, because that run reconciled at its start.
+- The capture is private, under `<NM_HOME>/run-inputs/conversations/`, bound to the repository, branch, and submitted commit, and pruned after 14 days. A run on that commit, including a rerun of it, reads the newest capture; a run on any other commit does not. Reattaching to an active run ignores the flag with a note, because that run read it at its start.
 
 ### Other run options
 
@@ -468,6 +470,21 @@ Without `--full`, the summary is bounded like the gate's and long logs show the 
 Step logs include native subprocess agent lifecycle lines such as `codex started pid=4242`, `codex exited pid=4242 status=success`, and transient retry messages when the selected agent supports lifecycle events.
 They also include re-entry markers such as `retry requested; re-running test after round 1` and `answers received; resuming the review after round 2`.
 `--step` accepts the ten core step names and valid repository gate names such as `gate.test.mutation-budget`. Use the exact gate name shown by `axi status`.
+
+## no-mistakes axi decisions
+
+Print the decisions the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) found in the captured conversation that the run's [decisions record](#decisions) lacks.
+
+```sh
+no-mistakes axi decisions
+no-mistakes axi decisions --run <id>
+```
+
+| Flag    | Type     | Default            | Description       |
+| ------- | -------- | ------------------ | ----------------- |
+| `--run` | `string` | current-branch run | Run ID to inspect |
+
+The output is JSON Lines in exactly the shape `--decisions` accepts, one decision per line, with `source` `intent-conversation`, a stable `key`, the `quote`, the `role` of the turn it came from (`captain` or `dispatcher`), and `supersedes` when it reverses a decision. Append the lines to the decisions file to keep them: no-mistakes never writes to a file outside its own state. A decision whose key the run's record already holds is not printed, and the same key arriving through `--decisions` is never listed twice, so a round trip never duplicates one. Nor is a decision the caller withdrew from its record after taking it. The output is readable as soon as the Intent step ends, includes what earlier runs on the branch found, and is empty when there is nothing to add. The run is resolved like [`axi logs`](#no-mistakes-axi-logs). It is a read-only query and emits no telemetry.
 
 ## no-mistakes axi abort
 
