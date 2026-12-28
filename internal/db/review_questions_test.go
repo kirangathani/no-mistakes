@@ -356,3 +356,43 @@ func TestReviewAnswersAreKeyedPerAskWithinOneRun(t *testing.T) {
 		}
 	}
 }
+
+// Runs that stopped before Review (their review step recorded no round) are
+// passed over, so the review's open findings reach the next run past any
+// number of them.
+func TestGetPreviousRunReviewRoundsSkipsRunsThatNeverReachedReview(t *testing.T) {
+	d := openTestDB(t)
+	repo, err := d.InsertRepo("/work/repo", "https://example.com/repo.git", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewed, err := d.InsertRun(repo.ID, "feature", "head-1", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := d.InsertStepResult(reviewed.ID, types.StepReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := `{"findings":[{"id":"f-1","severity":"error","description":"bug","action":"auto-fix"}]}`
+	if _, err := d.InsertStepRound(sr.ID, 1, "initial", &findings, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, head := range []string{"head-2", "head-3"} { // stopped at lint, then at test
+		stopped, err := d.InsertRun(repo.ID, "feature", head, "base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.InsertStepResult(stopped.ID, types.StepReview); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current, err := d.InsertRun(repo.ID, "feature", "head-4", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetPreviousRunReviewRounds(repo.ID, "feature", current.ID)
+	if err != nil || got == nil || got.RunID != reviewed.ID || len(got.Rounds) != 1 {
+		t.Fatalf("got (%#v, %v), want the reviewed run's round", got, err)
+	}
+}

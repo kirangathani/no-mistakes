@@ -529,7 +529,7 @@ How the first review of a large change is run. A large change is reviewed by beh
 | `min_files` | integer, at least 1 | `25` | A change with at least this many reviewable changed files is large. |
 | `min_lines` | integer, at least 1 | `1500` | A change with at least this many changed lines (added plus deleted) is large. Either threshold suffices. |
 | `max_reviewers` | integer, 2 to 8 | `4` | The most behavior assignments the planner may return. |
-| `max_parallel` | integer, 1 to 8 | `3` | The most reviewer agents running at once; capped at `max_reviewers`. Lower it on machines short of memory. |
+| `max_parallel` | integer, 1 to 8 | `4` | The most reviewer agents running at once; capped at `max_reviewers`. Lower it on machines short of memory. |
 
 ```yaml
 review:

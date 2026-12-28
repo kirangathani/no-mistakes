@@ -1,0 +1,28 @@
+name: CI (macOS)
+
+# The macOS test job, kept with its tests but never run on a pull request or a
+# push: only when someone starts this workflow by hand (captain, 2026-12-29:
+# "keep the Mac tests in the code but don't run the MacBook tests on GitHub
+# CI"). Nothing needs it, and no required or aggregate check names it, so a
+# pull request shows no pending or failed Mac check. ci.yml owns Linux and
+# Windows.
+on:
+  workflow_dispatch:
+
+jobs:
+  test-macos:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test on Unix
+        run: go test -race ./...
+
+      - name: Build
+        run: go build ./cmd/no-mistakes

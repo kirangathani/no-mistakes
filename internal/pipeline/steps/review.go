@@ -13,6 +13,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/reviewqa"
 	"github.com/kunchenguid/no-mistakes/internal/testguidance"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -34,14 +35,248 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 }
 
 func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
-	planSection, err := verificationPlanPromptSection(sctx)
+	p, done, err := s.plan(sctx, false)
+	if err != nil || p == nil {
+		return done, err
+	}
+	baseSHA, reviewTargetSHA := p.baseSHA, p.reviewTargetSHA
+	decisionsOwed, intentOwed, resumingAnswers := p.decisionsOwed, p.intentOwed, p.resumingAnswers
+	askDir, convDir, reviewable, workload := p.askDir, p.convDir, p.reviewable, p.workload
+	judged, asked, historySection, prompt := p.judged, p.asked, p.historySection, p.prompt
+
+	// A review PASS keeps one session; a review ROUND never inherits another
+	// round's. Round N's fixes implement round N-1's review findings, so
+	// resuming a review session across a code change would seat the prescriber
+	// of those fixes as their certifier: the rereview then verifies that its
+	// own prescription was implemented instead of judging whether the
+	// pipeline-authored code is correct (the mechanism behind a real shipped
+	// defect where one fix round wrote both wrong code and the test blessing
+	// it, and the resumed reviewer session passed them). Forget above is what
+	// enforces that, so what the reviewer role spans here is exactly one pass:
+	// the turn that asks, and the finalize turn that receives the answers. The
+	// cross-round context a rereview legitimately needs still travels only in
+	// the explicit sanitized round-history section above.
+	//
+	// The finalize turn's prompt is the WHOLE review prompt plus the answers,
+	// not a bare "here are your answers" message, because a resume can fail
+	// (dead session id, an adapter without resume support, session_reuse off).
+	// RunSessions then re-runs the same turn cold, and a self-sufficient prompt
+	// makes that a slower review rather than a meaningless one.
+	//
+	// A review whose final JSON fails validation is a formatting slip, not a
+	// verdict, so it is rerun with the same prompt plus the validation error,
+	// up to reviewAnalyzerMaxAttempts. Findings come only from the attempt that
+	// validates. Every other failure returns at once, and so does a rejection
+	// from a turn its deadline or a cancellation cut short.
+	turnPrompt := prompt
+	sessionRole := pipeline.SessionRole("")
+	if convDir != "" {
+		// A fresh identity unless this is the finalize turn of the pass that
+		// asked; Forget above already dropped any stale one.
+		sessionRole = pipeline.SessionRoleReviewer
+	}
+	// The answers ride the prompt whenever a finalize turn runs, including the
+	// cold one that replays a fix round's rereview. Gating this on the session
+	// would mean answering a question a rereview asked did nothing at all and
+	// the step re-parked on the same question forever, because a fix round's
+	// rereview is deliberately session-free.
+	if sctx.FinalizingAnswers && convDir != "" {
+		// Reuses the load the prompt was built from rather than reading the two
+		// files again: no agent turn has run in between, so a second read can
+		// only return the same conversation, and loadReviewConversation logs
+		// every protocol note it finds - so re-reading also repeats each note
+		// in the operator's step log. The post-turn load further down is a
+		// different matter and stays: the turn itself may have written to the
+		// conversation.
+		if answers := reviewAnswersPromptSection(asked); answers != "" {
+			// The carried findings ride immediately after the answers, so the
+			// turn re-adjudicates what it already judged before it carries on.
+			turnPrompt = prompt + answers + carriedFindingsPromptSection(sctx.CarriedFindings)
+			how := "resuming"
+			if !resumingAnswers {
+				how = "replaying"
+			}
+			sctx.Log(fmt.Sprintf("%s the review with %d answered question(s)", how, len(asked.Answered())))
+		}
+	}
+	opts := agent.RunOpts{
+		Prompt:     turnPrompt,
+		CWD:        sctx.WorkDir,
+		Env:        sctx.Env,
+		JSONSchema: reviewSchemaForFinalize(sctx.FinalizingAnswers && convDir != ""),
+		OnChunk:    sctx.LogChunk,
+		Purpose:    "review",
+		Workload:   workload,
+	}
+	var findings Findings
+	var verdicts []decisionVerdictWire
+	// A large change's first round takes the deep review (review_deep.go),
+	// which returns an ordinary review payload or falls back here.
+	deepDone := false
+	// A resumed attempt continues the single review from its journal; the
+	// deep review's parallel turns keep no journal.
+	if len(judged) == 0 && sctx.Interruptions == 0 && deepReviewApplies(sctx, reviewable, workload, convDir) {
+		deep, ok, err := s.deepReview(sctx, deepReviewInput{
+			baseSHA:        baseSHA,
+			reviewable:     reviewable,
+			historySection: historySection,
+			reviewPrompt:   turnPrompt,
+			opts:           opts,
+			verdicts:       &verdicts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		findings, deepDone = deep, ok
+	}
+	// The single review writes the final result, so it judges every decision
+	// change pending when it starts, and may pick up later ones at its
+	// checkpoints (review_decision_changes.go). Its session is kept for a
+	// change stored after it, so it runs as the reviewer role even with the
+	// conversation off; each attempt then starts fresh, as it always has.
+	singleOpts, singlePrompt := opts, turnPrompt
+	if !deepDone {
+		pending, err := pendingDecisionChanges(sctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(pending) > 0 {
+			singlePrompt += decisionChangesPromptSection(pending, pipeline.DecisionChangesPath(sctx.EvidenceDir))
+			singleOpts.Prompt = singlePrompt
+			singleOpts.JSONSchema = withDecisionVerdicts(opts.JSONSchema)
+		}
+	}
+	for attempt := 1; !deepDone; attempt++ {
+		mainRole := sessionRole
+		if sessionRole == "" {
+			sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
+			mainRole = pipeline.SessionRoleReviewer
+		}
+		result, err := s.runReviewAgent(sctx, "agent review", mainRole, singleOpts)
+		if err == nil {
+			findings, err = parseReviewAnalyzerOutput(result)
+			if err == nil {
+				verdicts = parseDecisionVerdicts(result.Output)
+				break
+			}
+		} else if !agent.IsStructuredOutputRejected(err) || sctx.Ctx.Err() != nil || errors.Is(err, errReviewAgentTimeout) {
+			return nil, err
+		}
+		if attempt == reviewAnalyzerMaxAttempts {
+			return nil, fmt.Errorf("validate review analyzer findings after %d attempts: %w", reviewAnalyzerMaxAttempts, err)
+		}
+		sctx.Log(fmt.Sprintf("review analyzer findings rejected (%s); rerunning the review (attempt %d of %d)", strings.ReplaceAll(err.Error(), "\n", "; "), attempt+1, reviewAnalyzerMaxAttempts))
+		singleOpts.Prompt = singlePrompt + reviewRetryNote(err)
+	}
+
+	if len(judged) > 0 {
+		mergeReviewJournal(&findings, judged, reviewable)
+	}
+	needsChange, err := recordDecisionVerdicts(sctx, verdicts)
 	if err != nil {
 		return nil, err
+	}
+	findings.Items = append(findings.Items, needsChange...)
+
+	// The handoff reports leave with the findings payload: normalized here so
+	// every note has an id a consuming step can report an outcome for, and
+	// logged so `axi logs --step review` shows what left the findings list.
+
+	// Phase ownership boundary: drop findings that only claim later pipeline-
+	// owned delivery (push/PR/CI for this run) has not happened yet. Prompt
+	// guidance alone is not enough - models still emit these under
+	// authoritative intent criteria like "Open PR A unmerged".
+	if stripped, n := stripDeferredPipelineOwnedDeliveryFindings(findings); n > 0 {
+		sctx.Log(fmt.Sprintf("dropped %d deferred pipeline-owned delivery finding(s) (owned by later push/PR/CI steps)", n))
+		findings = stripped
+	}
+
+	// Read the conversation the turn that just ended left behind. Answers
+	// arriving mid-turn are recorded here, once, so the next COLD reviewer -
+	// in this run or a later one - reads them as settled; open questions
+	// become ask-user findings, which is what parks the step in
+	// waiting-on-answers. The step never completes on its own with a question
+	// open; a human's approval still can, and the PR body says so.
+	// Keyed on askDir, not the read dir: emitting a question finding is what
+	// PARKS the step, and a repository that has turned the conversation off
+	// must not have a fresh review inherit questions an earlier run asked.
+	// Delivering an answer to a finalize turn is the read-side case and is
+	// handled above; this is the ask-side one.
+	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
+		return nil, err
+	}
+	needsApproval := hasBlockingFindings(findings.Items)
+	if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
+		// A clean round certifies the whole head, so it is held to a positive
+		// coverage record over every trusted reviewable path. An omitted
+		// reviewed_paths is not a legacy pass: the field is optional in the
+		// schema only so an older payload still parses, and an absent list is
+		// the same missing evidence as an empty or partial one (VISION.md R4:
+		// every review pass covers the complete change).
+		//
+		// Before parking, one focused completion turn reviews exactly the
+		// uncovered files and merges its record into this round's. Self-reported
+		// coverage is lossy in exactly this way on real multi-file diffs (a
+		// 15-file branch saw three consecutive zero-finding rounds each omit a
+		// different file), and the only non-waiver path used to be a full
+		// re-review that re-rolled the same dice after a fixer round with
+		// nothing to fix. The completion turn keeps the operator out of that
+		// loop; whatever is still uncovered after it parks with the explicit
+		// remainder named, so a partial or fabricated record never approves.
+		completed, err := s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir)
+		if err != nil {
+			return nil, err
+		}
+		findings = completed
+		if decisionsOwed || intentOwed {
+			// The decisions and task-text checks read files outside this review's scope;
+			// one listed here is expected, and must not fail the coverage gate.
+			findings.ReviewedPaths = inScopeReviewedPaths(findings.ReviewedPaths, reviewable)
+		}
+		needsApproval = hasBlockingFindings(findings.Items)
+		if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
+			sctx.Log(uncoveredReviewMessage(findings.ReviewedPaths, reviewable))
+			needsApproval = true
+		}
+	}
+	findingsJSON, _ := json.Marshal(findings)
+
+	return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
+		NeedsApproval:     needsApproval,
+		Findings:          string(findingsJSON),
+		ReviewedPaths:     findings.ReviewedPaths,
+		WithdrawnFindings: withdrawnFindings(findings),
+		ReviewablePaths:   reviewable,
+	})
+}
+
+// reviewPlan is everything a review turn is built from: its scope, the
+// changed and reviewable files, and the full review prompt.
+type reviewPlan struct {
+	baseSHA, branchBaseSHA, reviewTargetSHA                     string
+	fixCommitReview, decisionsOwed, intentOwed, resumingAnswers bool
+	askDir, convDir                                             string
+	changed, reviewable, coverageTargets                        []string
+	workload                                                    *agent.InvocationWorkload
+	journal                                                     string
+	judged                                                      map[string][]Finding
+	asked                                                       reviewqa.Conversation
+	historySection, prompt                                      string
+}
+
+// plan builds the review prompt. With judge set it is the cold fallback of a
+// decision-verdict turn: it starts no journal, drops no session and never
+// returns the no-change outcome. Otherwise a nil plan comes with the outcome
+// of a review with nothing to review.
+func (s *ReviewStep) plan(sctx *pipeline.StepContext, judge bool) (*reviewPlan, *pipeline.StepOutcome, error) {
+	planSection, err := verificationPlanPromptSection(sctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	ctx := sctx.Ctx
 	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// A run resuming the previous one after the coding agent's fix reviews only
 	// the fix commit(s) when the previous run's review ran (NM-C3): the rest of
@@ -51,11 +286,21 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// review covers the whole change again, keeping the interrupted
 	// attempt's journal (agent_progress.go). Scoping it to the empty fix
 	// would approve a head nobody reviewed.
+	//
+	// A run continuing from a head whose review passed (Resume.Certified)
+	// reviews only the commits after it the same way.
 	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
 	branchBaseSHA := baseSHA
+	if sctx.ResumeNote != "" && !judge {
+		sctx.Log(sctx.ResumeNote)
+	}
 	if fixCommitReview {
 		baseSHA = sctx.Resume.PrevHead
-		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		if sctx.Resume.Certified {
+			sctx.Log(fmt.Sprintf("continuing from run %s: reviewing only the commit(s) after %s, the head its review passed", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		} else {
+			sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		}
 	}
 	branch := sctx.Run.Branch
 	ignorePatterns := "none"
@@ -66,6 +311,9 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
 	if fixCommitReview {
 		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		if sctx.Resume.Certified {
+			reviewScope = fmt.Sprintf("the commit(s) added since the reviewed head, between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		}
 		if len(sctx.Resume.MergeCommits) > 0 {
 			reviewScope += "; for each merge of the base, only its conflict resolution"
 		}
@@ -91,7 +339,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	askDir := reviewConversationDir(sctx)
 	convDir := reviewConversationReadDir(sctx)
 	resumingAnswers := sctx.FinalizingAnswers && convDir != ""
-	if !resumingAnswers {
+	if !resumingAnswers && !judge {
 		sctx.Sessions.Forget(pipeline.SessionRoleReviewer)
 	}
 
@@ -110,7 +358,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	} else {
 		changedFiles, err := git.Run(ctx, sctx.WorkDir, "diff", "--name-only", "-z", "--no-renames", baseSHA+".."+sctx.Run.HeadSHA)
 		if err != nil {
-			return nil, fmt.Errorf("get changed files: %w", err)
+			return nil, nil, fmt.Errorf("get changed files: %w", err)
 		}
 		changed = changedPathList(changedFiles)
 	}
@@ -119,7 +367,8 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// Changed decisions are checked against the whole branch, so a fix with
 	// nothing reviewable of its own still needs the turn.
 	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
-	if len(reviewable) == 0 && !decisionsOwed {
+	intentOwed := fixCommitReview && sctx.Resume.OwesIntentCheck()
+	if len(reviewable) == 0 && !decisionsOwed && !intentOwed {
 		sctx.Log("no changes to review")
 		noChangeFindings := Findings{
 			RiskLevel:     "low",
@@ -129,19 +378,27 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		// is honest here and cannot clear any outstanding finding.
 		noChangeFindings.ReviewedPaths = nil
 		findingsJSON, _ := json.Marshal(noChangeFindings)
-		return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
-			Findings:        string(findingsJSON),
-			ReviewablePaths: reviewable,
-		})
+		if !judge {
+			out, _ := approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
+				Findings:        string(findingsJSON),
+				ReviewablePaths: reviewable,
+			})
+			return nil, out, nil
+		}
 	}
 
 	// Ask agent to review. The review turn never edits the worktree; the
 	// executor's no-write guard fails the step if it does.
-	sctx.Log("reviewing changes...")
-
-	// The progress journal (agent_progress.go): an attempt resuming one a
-	// dropped connection interrupted keeps the files it already judged.
-	journal, journalLines := startJournal(sctx, s.Name())
+	// A verdict turn's cold fallback rebuilds this prompt without touching the
+	// journal or the session (review_decision_changes.go).
+	var journal string
+	var journalLines []json.RawMessage
+	if !judge {
+		sctx.Log("reviewing changes...")
+		// The progress journal (agent_progress.go): an attempt resuming one a
+		// dropped connection interrupted keeps the files it already judged.
+		journal, journalLines = startJournal(sctx, s.Name())
+	}
 	judged := reviewJournalEntries(journalLines, reviewable)
 	coverageTargets := reviewable
 	if len(judged) > 0 {
@@ -158,6 +415,9 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// them against the decisions of its own run.
 	if len(judged) > 0 && sctx.Resume.OwesDecisionsCheck() {
 		decisionsOwed = true
+	}
+	if len(judged) > 0 && sctx.Resume.OwesIntentCheck() {
+		intentOwed = true
 	}
 
 	// The review turn (initial and every post-fix rereview) carries the intent
@@ -179,9 +439,9 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// regardless of intent source. Held pending a scope decision.
 	asked, err := loadReviewConversation(sctx, convDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed)
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed) + intentReviewClause(sctx, branchBaseSHA, intentOwed)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -322,180 +582,14 @@ Risk assessment (after listing all findings):
 		reviewQuestionProtocolSection(askDir, asked),
 	)
 
-	// A review PASS keeps one session; a review ROUND never inherits another
-	// round's. Round N's fixes implement round N-1's review findings, so
-	// resuming a review session across a code change would seat the prescriber
-	// of those fixes as their certifier: the rereview then verifies that its
-	// own prescription was implemented instead of judging whether the
-	// pipeline-authored code is correct (the mechanism behind a real shipped
-	// defect where one fix round wrote both wrong code and the test blessing
-	// it, and the resumed reviewer session passed them). Forget above is what
-	// enforces that, so what the reviewer role spans here is exactly one pass:
-	// the turn that asks, and the finalize turn that receives the answers. The
-	// cross-round context a rereview legitimately needs still travels only in
-	// the explicit sanitized round-history section above.
-	//
-	// The finalize turn's prompt is the WHOLE review prompt plus the answers,
-	// not a bare "here are your answers" message, because a resume can fail
-	// (dead session id, an adapter without resume support, session_reuse off).
-	// RunSessions then re-runs the same turn cold, and a self-sufficient prompt
-	// makes that a slower review rather than a meaningless one.
-	//
-	// A review whose final JSON fails validation is a formatting slip, not a
-	// verdict, so it is rerun with the same prompt plus the validation error,
-	// up to reviewAnalyzerMaxAttempts. Findings come only from the attempt that
-	// validates. Every other failure returns at once, and so does a rejection
-	// from a turn its deadline or a cancellation cut short.
-	turnPrompt := prompt
-	sessionRole := pipeline.SessionRole("")
-	if convDir != "" {
-		// A fresh identity unless this is the finalize turn of the pass that
-		// asked; Forget above already dropped any stale one.
-		sessionRole = pipeline.SessionRoleReviewer
-	}
-	// The answers ride the prompt whenever a finalize turn runs, including the
-	// cold one that replays a fix round's rereview. Gating this on the session
-	// would mean answering a question a rereview asked did nothing at all and
-	// the step re-parked on the same question forever, because a fix round's
-	// rereview is deliberately session-free.
-	if sctx.FinalizingAnswers && convDir != "" {
-		// Reuses the load the prompt was built from rather than reading the two
-		// files again: no agent turn has run in between, so a second read can
-		// only return the same conversation, and loadReviewConversation logs
-		// every protocol note it finds - so re-reading also repeats each note
-		// in the operator's step log. The post-turn load further down is a
-		// different matter and stays: the turn itself may have written to the
-		// conversation.
-		if answers := reviewAnswersPromptSection(asked); answers != "" {
-			// The carried findings ride immediately after the answers, so the
-			// turn re-adjudicates what it already judged before it carries on.
-			turnPrompt = prompt + answers + carriedFindingsPromptSection(sctx.CarriedFindings)
-			how := "resuming"
-			if !resumingAnswers {
-				how = "replaying"
-			}
-			sctx.Log(fmt.Sprintf("%s the review with %d answered question(s)", how, len(asked.Answered())))
-		}
-	}
-	opts := agent.RunOpts{
-		Prompt:     turnPrompt,
-		CWD:        sctx.WorkDir,
-		Env:        sctx.Env,
-		JSONSchema: reviewSchemaForFinalize(sctx.FinalizingAnswers && convDir != ""),
-		OnChunk:    sctx.LogChunk,
-		Purpose:    "review",
-		Workload:   workload,
-	}
-	var findings Findings
-	// A large change's first round takes the deep review (review_deep.go),
-	// which returns an ordinary review payload or falls back here.
-	deepDone := false
-	// A resumed attempt continues the single review from its journal; the
-	// deep review's parallel turns keep no journal.
-	if len(judged) == 0 && sctx.Interruptions == 0 && deepReviewApplies(sctx, reviewable, workload, convDir) {
-		deep, ok, err := s.deepReview(sctx, deepReviewInput{
-			baseSHA:        baseSHA,
-			reviewable:     reviewable,
-			historySection: historySection,
-			reviewPrompt:   turnPrompt,
-			opts:           opts,
-		})
-		if err != nil {
-			return nil, err
-		}
-		findings, deepDone = deep, ok
-	}
-	for attempt := 1; !deepDone; attempt++ {
-		result, err := s.runReviewAgent(sctx, "agent review", sessionRole, opts)
-		if err == nil {
-			findings, err = parseReviewAnalyzerOutput(result)
-			if err == nil {
-				break
-			}
-		} else if !agent.IsStructuredOutputRejected(err) || sctx.Ctx.Err() != nil || errors.Is(err, errReviewAgentTimeout) {
-			return nil, err
-		}
-		if attempt == reviewAnalyzerMaxAttempts {
-			return nil, fmt.Errorf("validate review analyzer findings after %d attempts: %w", reviewAnalyzerMaxAttempts, err)
-		}
-		sctx.Log(fmt.Sprintf("review analyzer findings rejected (%s); rerunning the review (attempt %d of %d)", strings.ReplaceAll(err.Error(), "\n", "; "), attempt+1, reviewAnalyzerMaxAttempts))
-		opts.Prompt = turnPrompt + reviewRetryNote(err)
-	}
-
-	if len(judged) > 0 {
-		mergeReviewJournal(&findings, judged, reviewable)
-	}
-
-	// The handoff reports leave with the findings payload: normalized here so
-	// every note has an id a consuming step can report an outcome for, and
-	// logged so `axi logs --step review` shows what left the findings list.
-
-	// Phase ownership boundary: drop findings that only claim later pipeline-
-	// owned delivery (push/PR/CI for this run) has not happened yet. Prompt
-	// guidance alone is not enough - models still emit these under
-	// authoritative intent criteria like "Open PR A unmerged".
-	if stripped, n := stripDeferredPipelineOwnedDeliveryFindings(findings); n > 0 {
-		sctx.Log(fmt.Sprintf("dropped %d deferred pipeline-owned delivery finding(s) (owned by later push/PR/CI steps)", n))
-		findings = stripped
-	}
-
-	// Read the conversation the turn that just ended left behind. Answers
-	// arriving mid-turn are recorded here, once, so the next COLD reviewer -
-	// in this run or a later one - reads them as settled; open questions
-	// become ask-user findings, which is what parks the step in
-	// waiting-on-answers. The step never completes on its own with a question
-	// open; a human's approval still can, and the PR body says so.
-	// Keyed on askDir, not the read dir: emitting a question finding is what
-	// PARKS the step, and a repository that has turned the conversation off
-	// must not have a fresh review inherit questions an earlier run asked.
-	// Delivering an answer to a finalize turn is the read-side case and is
-	// handled above; this is the ask-side one.
-	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
-		return nil, err
-	}
-	needsApproval := hasBlockingFindings(findings.Items)
-	if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
-		// A clean round certifies the whole head, so it is held to a positive
-		// coverage record over every trusted reviewable path. An omitted
-		// reviewed_paths is not a legacy pass: the field is optional in the
-		// schema only so an older payload still parses, and an absent list is
-		// the same missing evidence as an empty or partial one (VISION.md R4:
-		// every review pass covers the complete change).
-		//
-		// Before parking, one focused completion turn reviews exactly the
-		// uncovered files and merges its record into this round's. Self-reported
-		// coverage is lossy in exactly this way on real multi-file diffs (a
-		// 15-file branch saw three consecutive zero-finding rounds each omit a
-		// different file), and the only non-waiver path used to be a full
-		// re-review that re-rolled the same dice after a fixer round with
-		// nothing to fix. The completion turn keeps the operator out of that
-		// loop; whatever is still uncovered after it parks with the explicit
-		// remainder named, so a partial or fabricated record never approves.
-		completed, err := s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir)
-		if err != nil {
-			return nil, err
-		}
-		findings = completed
-		if decisionsOwed {
-			// The decisions check reads files outside this review's scope;
-			// one listed here is expected, and must not fail the coverage gate.
-			findings.ReviewedPaths = inScopeReviewedPaths(findings.ReviewedPaths, reviewable)
-		}
-		needsApproval = hasBlockingFindings(findings.Items)
-		if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
-			sctx.Log(uncoveredReviewMessage(findings.ReviewedPaths, reviewable))
-			needsApproval = true
-		}
-	}
-	findingsJSON, _ := json.Marshal(findings)
-
-	return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
-		NeedsApproval:     needsApproval,
-		Findings:          string(findingsJSON),
-		ReviewedPaths:     findings.ReviewedPaths,
-		WithdrawnFindings: withdrawnFindings(findings),
-		ReviewablePaths:   reviewable,
-	})
+	return &reviewPlan{
+		baseSHA: baseSHA, branchBaseSHA: branchBaseSHA, reviewTargetSHA: reviewTargetSHA,
+		fixCommitReview: fixCommitReview, decisionsOwed: decisionsOwed, intentOwed: intentOwed, resumingAnswers: resumingAnswers,
+		askDir: askDir, convDir: convDir,
+		changed: changed, reviewable: reviewable, coverageTargets: coverageTargets,
+		workload: workload, journal: journal, judged: judged, asked: asked,
+		historySection: historySection, prompt: prompt,
+	}, nil, nil
 }
 
 // reviewAnalyzerMaxAttempts bounds the review turns one Execute spends on
@@ -913,14 +1007,18 @@ func fixCommitReviewClause(sctx *pipeline.StepContext, fixCommitReview bool) str
 	if !fixCommitReview {
 		return ""
 	}
-	return fmt.Sprintf(`
+	lead := fmt.Sprintf("- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.", sctx.Resume.FromRunID, sctx.Resume.PrevHead)
+	if sctx.Resume.Certified {
+		lead = fmt.Sprintf("- This run continues from run %s, whose review passed at %s. Review ONLY the commit(s) after %s; the code up to it already passed review.", sctx.Resume.FromRunID, sctx.Resume.PrevHead, sctx.Resume.PrevHead)
+	}
+	return `
 
 Fix-commit review:
-- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.
+` + lead + `
 - Report only problems these commits introduce or cause, including breakage in code that calls, or is called by, what they changed.
 - Never report pre-existing issues elsewhere in the change or the codebase.
 - The previous review's findings are history (the superseded review rounds above): re-raise one only if these commits fail to fix it or reintroduce it.
-`, sctx.Resume.FromRunID, sctx.Resume.PrevHead) + mergeCommitReviewClause(sctx)
+` + mergeCommitReviewClause(sctx)
 }
 
 // mergeCommitReviewClause scopes the review of a fix that merged the base

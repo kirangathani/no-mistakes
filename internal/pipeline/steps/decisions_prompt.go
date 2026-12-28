@@ -107,3 +107,22 @@ Decisions check (for the decisions below only, an exception to every scope limit
 	}
 	return b.String()
 }
+
+// intentReviewClause asks a resumed run's review to check the whole branch
+// against a task text no review has checked it against (--intent changed), the
+// way decisionsReviewClause checks changed decisions: the already reviewed
+// code is checked against the new goal only, and the new commits get the
+// normal review.
+func intentReviewClause(sctx *pipeline.StepContext, branchBaseSHA string, owed bool) string {
+	if !owed {
+		return ""
+	}
+	return fmt.Sprintf(`
+
+Task text check (for the User intent above only, an exception to every scope limit above, including an instruction to return no findings):
+- The task text changed since a review last checked this branch. Check the WHOLE branch, from its merge base (git diff %s..%s) and the code it touches, against the User intent above and nothing else.
+- For each requirement it states that the branch does not meet, and each behavior it forbids that the branch has, report an "ask-user" finding that quotes the requirement and names what is missing or contradicts it, even when the code involved is outside the commits and files this review is otherwise limited to. Every other finding stays limited to that scope.
+- reviewed_paths still lists only files from the changed-file list above; when that list is empty, return an empty reviewed_paths.
+- If a section below makes you one of several reviewers of one behavior each, leave this check to the lead.
+`, branchBaseSHA, sctx.Run.HeadSHA)
+}

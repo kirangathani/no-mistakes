@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -111,6 +112,47 @@ func (rs *RunSessions) Run(ctx context.Context, a agent.Agent, role SessionRole,
 		})
 	}
 	result, err = a.Run(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	rs.remember(role, result.SessionID, sessionProvider(a, result))
+	return result, nil
+}
+
+// RunResumable is Run for a turn whose resumed form differs from its cold
+// form: resume carries only what the stored session has not seen, cold the
+// whole context. A stored session is resumed with resume; with none stored, an
+// adapter that cannot resume, or reuse off, cold runs instead. A resume that
+// fails, or returns without having resumed (a review-role agent runs review
+// turns session-free), is replaced by cold in a fresh same-role session, so a
+// turn is never judged on a prompt its session lacks the context for.
+func (rs *RunSessions) RunResumable(ctx context.Context, a agent.Agent, role SessionRole, resume, cold agent.RunOpts, logf func(string)) (*agent.Result, error) {
+	if rs == nil || !rs.enabled || !agent.SupportsSessionResume(a) {
+		return a.Run(ctx, cold)
+	}
+	stored := rs.id(role)
+	if stored.ID != "" {
+		resume.Session = &stored
+		result, err := a.Run(ctx, resume)
+		if err == nil && result != nil && result.Resumed {
+			rs.remember(role, result.SessionID, sessionProvider(a, result))
+			return result, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if logf != nil {
+			if err == nil {
+				err = errors.New("the turn did not resume the session")
+			}
+			logf(fmt.Sprintf("resume of %s session failed (%v); running the turn cold with the full prompt", role, err))
+		}
+		rs.forget(role)
+		cold.SessionFallback = true
+		cold.SessionFallbackReason = classifyFallbackReason(err)
+	}
+	cold.Session = &agent.SessionRef{}
+	result, err := a.Run(ctx, cold)
 	if err != nil {
 		return nil, err
 	}

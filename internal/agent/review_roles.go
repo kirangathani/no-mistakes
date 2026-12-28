@@ -95,11 +95,13 @@ func (a *reviewAgents) NeutralizesGateInstructions() bool {
 func (a *reviewAgents) Run(ctx context.Context, opts RunOpts) (*Result, error) {
 	selected := a.primary
 	switch opts.Purpose {
-	case "review", "review-coverage", "review-plan", "review-assignment", "review-reconcile":
+	case "review", "review-coverage", "review-plan", "review-assignment", "review-reconcile", "review-decisions":
 		// "review-coverage" is the review step's focused coverage completion
 		// turn, and the other three are the deep first review's planner,
 		// behavior reviewers and lead: all are review turns of one pass with no
 		// code change in between, so they route through the same reviewer chain.
+		// "review-decisions" is the verdict turn on a decision change, which
+		// resumes that pass's reviewer (pipeline/decision_changes.go).
 		selected = a.reviewer.pick(opts.Round, a.primary)
 		opts.Session = nil
 	}

@@ -308,7 +308,7 @@ func runHappyPath(t *testing.T, agentName string) {
 		assertDocumentAgentErrorRun(t, h)
 		assertDocumentCodeEditRefusedRun(t, h)
 		assertReviewAgentErrorRun(t, h)
-		assertReviewExistingBranchUsesMergeBaseScope(t, h)
+		assertReviewAfterAPassedReviewCoversOnlyNewCommits(t, h)
 		assertExplicitAttachUsesRepoWideActiveRun(t, h)
 		assertDocumentWarningRun(t, h)
 		assertDocumentInfoRun(t, h)
@@ -1602,7 +1602,7 @@ func assertReviewAgentErrorRun(t *testing.T, h *Harness) {
 	}
 }
 
-func assertReviewExistingBranchUsesMergeBaseScope(t *testing.T, h *Harness) {
+func assertReviewAfterAPassedReviewCoversOnlyNewCommits(t *testing.T, h *Harness) {
 	t.Helper()
 	branch := "review-merge-base-scope"
 	firstHead := h.CommitChange(branch, "review-merge-base-first.txt", "first review merge-base change\n", "add first review merge-base change")
@@ -1625,16 +1625,28 @@ func assertReviewExistingBranchUsesMergeBaseScope(t *testing.T, h *Harness) {
 		t.Fatalf("second review merge-base head = %s, want %s", secondRun.HeadSHA, secondHead)
 	}
 
+	// The first run's review passed and the run went green, so the second
+	// run continues from that reviewed head and reviews only the commit
+	// added since (captain, 2026-12-28): reviewed code is never reviewed
+	// again because it was pushed.
 	prompt, ok := promptContainingAll(h.AgentInvocations(), "Review the code changes", "branch: "+branch, secondHead)
 	if !ok {
-		t.Fatalf("expected second review merge-base prompt for branch %s and head %s", branch, secondHead)
+		t.Fatalf("expected second review prompt for branch %s and head %s", branch, secondHead)
 	}
-	mergeBase := h.WorktreeRefSHA("main")
-	if !strings.Contains(prompt, mergeBase) {
-		t.Fatalf("expected existing-branch review prompt to contain merge-base SHA %s, got:\n%s", mergeBase, prompt)
+	for _, want := range []string{
+		"This run continues from run " + firstRun.ID + ", whose review passed at " + firstHead,
+		"the commit(s) added since the reviewed head, between " + firstHead + " and " + secondHead,
+		"review-merge-base-second.txt",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected the continued review prompt to contain %q, got:\n%s", want, prompt)
+		}
 	}
-	if strings.Contains(prompt, firstHead) {
-		t.Fatalf("expected existing-branch review prompt to avoid old remote SHA %s, got:\n%s", firstHead, prompt)
+	if strings.Contains(prompt, "review-merge-base-first.txt") {
+		t.Fatalf("the continued review listed the already reviewed file, got:\n%s", prompt)
+	}
+	if info := h.RunInfo(secondRun.ID); info == nil || !strings.Contains(info.Resume, firstRun.ID) || !strings.Contains(info.Resume, "whose review passed") {
+		t.Fatalf("axi status resume = %+v, want it to name run %s", info, firstRun.ID)
 	}
 }
 

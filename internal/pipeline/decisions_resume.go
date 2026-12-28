@@ -21,7 +21,23 @@ const DecisionsEvidenceDirName = "decisions"
 // record it was started with (--decisions) followed by the decisions the intent
 // step found in the conversation (decisions.Merge), less any the caller has
 // withdrawn (withdrawnDecisions). Nil when there is neither.
+//
+// Decision changes sent after the run started (decision_changes.go) apply on
+// top: the newest version of each key replaces the decision, or removes it.
 func loadRunDecisions(database *db.DB, runID string) (*decisions.Record, error) {
+	rec, err := loadStartingDecisions(database, runID)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := database.DecisionChanges(runID)
+	if err != nil {
+		return nil, err
+	}
+	return applyDecisionChanges(rec, changes, false)
+}
+
+// loadStartingDecisions is the list the run started with, before any change.
+func loadStartingDecisions(database *db.DB, runID string) (*decisions.Record, error) {
 	rec, err := loadRecordedDecisions(database, runID)
 	if err != nil {
 		return nil, err
@@ -230,13 +246,40 @@ func resumeDecisions(database *db.DB, resume *ResumeContext, prev, run *db.Run, 
 	var checkedRec *decisions.Record
 	if checked := decisionsCheckedRun(database, prev, facts, resume.Steps[types.StepReview]); checked != "" {
 		resume.decisionsCheckedRunID = checked
-		if checkedRec, err = loadRunDecisions(database, checked); err != nil {
+		// Only the changes a review judged unaffected were checked; a pending
+		// or needs-change version is still owed.
+		if checkedRec, err = loadCheckedRunDecisions(database, checked); err != nil {
 			return err
 		}
 	}
 	if cur != nil {
 		resume.DecisionsDiff = decisions.Compare(checkedRec, cur)
 	}
+	return resumeIntent(database, resume, prev, run)
+}
+
+// resumeIntent fills a resume's task-text facts, the way resumeDecisions fills
+// its decisions: the task text is owed a whole-branch check when it is the
+// author's own (--intent) and differs from the one the run whose review last
+// checked the branch had (prev, when no review checked any). An inferred
+// intent is a hint and owes nothing.
+func resumeIntent(database *db.DB, resume *ResumeContext, prev, run *db.Run) error {
+	resume.IntentChanged = stringValue(prev.Intent) != stringValue(run.Intent)
+	resume.IntentOwed = false
+	if strings.TrimSpace(stringValue(run.Intent)) == "" || !db.IsAuthoritativeRunIntentSource(stringValue(run.IntentSource)) {
+		return nil
+	}
+	checked := prev
+	if id := resume.decisionsCheckedRunID; id != "" && id != prev.ID {
+		r, err := database.GetRun(id)
+		if err != nil {
+			return err
+		}
+		if r != nil {
+			checked = r
+		}
+	}
+	resume.IntentOwed = stringValue(checked.Intent) != stringValue(run.Intent)
 	return nil
 }
 

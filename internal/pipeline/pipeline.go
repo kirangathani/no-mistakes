@@ -46,6 +46,9 @@ type StepContext struct {
 	// agent's fix commit (resume.go); steps then re-check only what the fix
 	// affects. Nil means validate everything.
 	Resume *ResumeContext
+	// ResumeNote says what the run continued from and reviews, or the first
+	// reason it could not; Review writes it to its log.
+	ResumeNote string
 	// Interruptions counts this execution's earlier attempts that a network
 	// drop cut short (interrupt.go). When it is non-zero the step resumes
 	// from the progress those attempts recorded instead of starting over.
