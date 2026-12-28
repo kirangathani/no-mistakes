@@ -110,6 +110,13 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	}
 	var findings Findings
 	var verdicts []decisionVerdictWire
+	// finalOutput is the raw output of the turn that wrote the final result,
+	// which carries the main-test verdicts (review_main_tests.go).
+	var finalOutput json.RawMessage
+	mainPending, err := pendingMainTestOverrides(sctx)
+	if err != nil {
+		return nil, err
+	}
 	// A large change's first round takes the deep review (review_deep.go),
 	// which returns an ordinary review payload or falls back here.
 	deepDone := false
@@ -123,6 +130,8 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			reviewPrompt:   turnPrompt,
 			opts:           opts,
 			verdicts:       &verdicts,
+			mainPending:    mainPending,
+			finalOutput:    &finalOutput,
 		})
 		if err != nil {
 			return nil, err
@@ -145,6 +154,11 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			singleOpts.Prompt = singlePrompt
 			singleOpts.JSONSchema = withDecisionVerdicts(opts.JSONSchema)
 		}
+		if len(mainPending) > 0 {
+			singlePrompt += mainTestsPromptSection(sctx, mainPending)
+			singleOpts.Prompt = singlePrompt
+			singleOpts.JSONSchema = withMainTestVerdicts(singleOpts.JSONSchema)
+		}
 	}
 	for attempt := 1; !deepDone; attempt++ {
 		mainRole := sessionRole
@@ -157,6 +171,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			findings, err = parseReviewAnalyzerOutput(result)
 			if err == nil {
 				verdicts = parseDecisionVerdicts(result.Output)
+				finalOutput = result.Output
 				break
 			}
 		} else if !agent.IsStructuredOutputRejected(err) || sctx.Ctx.Err() != nil || errors.Is(err, errReviewAgentTimeout) {
@@ -177,6 +192,11 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		return nil, err
 	}
 	findings.Items = append(findings.Items, needsChange...)
+	mainFindings, err := s.settleMainTestVerdicts(sctx, turnPrompt, workload, mainPending, finalOutput)
+	if err != nil {
+		return nil, err
+	}
+	findings.Items = append(findings.Items, mainFindings...)
 
 	// The handoff reports leave with the findings payload: normalized here so
 	// every note has an id a consuming step can report an outcome for, and
@@ -368,7 +388,16 @@ func (s *ReviewStep) plan(sctx *pipeline.StepContext, judge bool) (*reviewPlan, 
 	// nothing reviewable of its own still needs the turn.
 	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
 	intentOwed := fixCommitReview && sctx.Resume.OwesIntentCheck()
-	if len(reviewable) == 0 && !decisionsOwed && !intentOwed {
+	// So do overrides of main's old tests awaiting a verdict.
+	mainOwed := false
+	if sctx.DB != nil && sctx.Run != nil && !sctx.EvalReplay {
+		pending, err := sctx.DB.PendingMainTestOverrides(sctx.Run.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		mainOwed = len(pending) > 0
+	}
+	if len(reviewable) == 0 && !decisionsOwed && !intentOwed && !mainOwed {
 		sctx.Log("no changes to review")
 		noChangeFindings := Findings{
 			RiskLevel:     "low",
