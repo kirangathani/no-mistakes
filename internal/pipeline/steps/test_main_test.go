@@ -333,4 +333,3 @@ func TestReadReport_JUnitAndGoJSON(t *testing.T) {
 		t.Fatal("a missing report read as a report")
 	}
 }
-
