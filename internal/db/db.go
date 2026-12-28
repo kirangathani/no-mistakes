@@ -16,6 +16,13 @@ import (
 var (
 	entropyMu sync.Mutex
 	entropy   = ulid.Monotonic(rand.Reader, 0)
+	// lastIDMS is the newest timestamp newID has used, so a wall clock that
+	// steps backwards (an NTP or Hyper-V time sync on WSL) never orders a new
+	// ID before an older one: GetPreviousRun and every "latest run" read
+	// order by ID.
+	lastIDMS uint64
+	// idClock is time.Now, replaced only by tests.
+	idClock = time.Now
 )
 
 // DB wraps a SQLite database connection.
@@ -101,11 +108,18 @@ func (d *DB) Close() error {
 	return d.sql.Close()
 }
 
-// newID generates a new ULID with monotonic ordering.
+// newID generates a new ULID, strictly after every ID this process made
+// before, even when the wall clock stepped back: a timestamp behind the last
+// one is held at it, and the monotonic entropy then increments within it.
 func newID() string {
 	entropyMu.Lock()
 	defer entropyMu.Unlock()
-	return ulid.MustNew(ulid.Timestamp(time.Now()), entropy).String()
+	ms := ulid.Timestamp(idClock())
+	if ms < lastIDMS {
+		ms = lastIDMS
+	}
+	lastIDMS = ms
+	return ulid.MustNew(ms, entropy).String()
 }
 
 // now returns the current unix timestamp in seconds.
