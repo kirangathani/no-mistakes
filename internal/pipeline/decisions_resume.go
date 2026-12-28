@@ -255,6 +255,31 @@ func resumeDecisions(database *db.DB, resume *ResumeContext, prev, run *db.Run, 
 	if cur != nil {
 		resume.DecisionsDiff = decisions.Compare(checkedRec, cur)
 	}
+	return resumeIntent(database, resume, prev, run)
+}
+
+// resumeIntent fills a resume's task-text facts, the way resumeDecisions fills
+// its decisions: the task text is owed a whole-branch check when it is the
+// author's own (--intent) and differs from the one the run whose review last
+// checked the branch had (prev, when no review checked any). An inferred
+// intent is a hint and owes nothing.
+func resumeIntent(database *db.DB, resume *ResumeContext, prev, run *db.Run) error {
+	resume.IntentChanged = stringValue(prev.Intent) != stringValue(run.Intent)
+	resume.IntentOwed = false
+	if strings.TrimSpace(stringValue(run.Intent)) == "" || !db.IsAuthoritativeRunIntentSource(stringValue(run.IntentSource)) {
+		return nil
+	}
+	checked := prev
+	if id := resume.decisionsCheckedRunID; id != "" && id != prev.ID {
+		r, err := database.GetRun(id)
+		if err != nil {
+			return err
+		}
+		if r != nil {
+			checked = r
+		}
+	}
+	resume.IntentOwed = stringValue(checked.Intent) != stringValue(run.Intent)
 	return nil
 }
 

@@ -861,7 +861,7 @@ const (
 	DefaultReviewDeepMinFiles     = 25
 	DefaultReviewDeepMinLines     = 1500
 	DefaultReviewDeepMaxReviewers = 4
-	DefaultReviewDeepMaxParallel  = 3
+	DefaultReviewDeepMaxParallel  = 4
 	// MaxReviewDeepReviewers caps max_reviewers (and so max_parallel).
 	MaxReviewDeepReviewers = 8
 )

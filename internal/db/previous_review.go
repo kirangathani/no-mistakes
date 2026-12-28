@@ -16,8 +16,10 @@ type PreviousReviewRounds struct {
 }
 
 // GetPreviousRunReviewRounds returns the review rounds of the most recently
-// created run on this repo and branch other than excludeRunID, or nil when
-// there is no such run or it recorded no review round.
+// created run on this repo and branch other than excludeRunID whose review
+// recorded a round, or nil when there is none. A run that stopped before
+// Review (at intent, the base check, lint, or test) is passed over, so the
+// review's place, and its open findings, survive any number of such runs.
 //
 // It exists for the supersede case. When the change author fixes review
 // findings in their own worktree and pushes, that push supersedes the parked
@@ -47,6 +49,7 @@ func (d *DB) GetPreviousRunReviewRounds(repoID, branch, excludeRunID string) (*P
 		   FROM step_results res
 		   JOIN runs r ON r.id = res.run_id
 		  WHERE r.repo_id = ? AND r.branch = ? AND r.id != ? AND res.step_name = ?
+		    AND EXISTS (SELECT 1 FROM step_rounds sr WHERE sr.step_result_id = res.id)
 		  ORDER BY r.created_at DESC, r.id DESC
 		  LIMIT 1`,
 		repoID, branch, excludeRunID, string(types.StepReview),

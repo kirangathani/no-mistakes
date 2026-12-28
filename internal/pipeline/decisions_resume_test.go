@@ -42,15 +42,16 @@ func keyString(items []decisions.Decision) string {
 	return strings.Join(out, ",")
 }
 
-// The resume compares --intent exactly and never the decisions; the decisions
-// diff is what the resumed review checks against the whole branch.
+// The resume refuses neither a changed --intent nor changed decisions: the
+// decisions diff and a changed task text are what the resumed review checks
+// against the whole branch (captain, 2026-12-28: "New code + goal check").
 func TestEvaluateResume_Decisions(t *testing.T) {
 	t.Parallel()
 	none := "\x00none" // the run was started without --decisions
 	for _, tc := range []struct {
 		name, prevIntent, intent  string
 		prev, cur                 string
-		refuse                    bool
+		intentOwed                bool
 		added, changed, withdrawn string
 		changedSincePrev          bool
 	}{
@@ -63,8 +64,9 @@ func TestEvaluateResume_Decisions(t *testing.T) {
 		{name: "every decision withdrawn, file still supplied", prev: decs(dec("a", "A")), cur: "", withdrawn: "a", changedSincePrev: true},
 		{name: "flag omitted owes nothing", prev: decs(dec("a", "A")), cur: none, changedSincePrev: true},
 		{name: "both omitted", prev: none, cur: none},
-		{name: "task text changed", prevIntent: "goal", intent: "other goal", prev: decs(dec("a", "A")), cur: decs(dec("a", "A")), refuse: true},
-		{name: "task text changed with the decisions", prevIntent: "goal", intent: "other goal", prev: decs(dec("a", "A")), cur: decs(dec("a", "A"), dec("b", "B")), refuse: true},
+		{name: "task text changed", prevIntent: "goal", intent: "other goal", prev: decs(dec("a", "A")), cur: decs(dec("a", "A")), intentOwed: true},
+		{name: "task text unchanged", prevIntent: "goal", intent: "goal", prev: decs(dec("a", "A")), cur: decs(dec("a", "A"))},
+		{name: "task text changed with the decisions", prevIntent: "goal", intent: "other goal", prev: decs(dec("a", "A")), cur: decs(dec("a", "A"), dec("b", "B")), added: "b", changedSincePrev: true, intentOwed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResumeFixture(t)
@@ -79,14 +81,11 @@ func TestEvaluateResume_Decisions(t *testing.T) {
 				setDecisions(t, f.database, f.run.ID, tc.cur)
 			}
 			resume, reason := f.evaluate(t)
-			if tc.refuse {
-				if resume != nil || reason != "intent changed" {
-					t.Fatalf("resume = %+v, reason %q; want a refusal with \"intent changed\"", resume, reason)
-				}
-				return
-			}
 			if resume == nil {
 				t.Fatalf("refused: %s", reason)
+			}
+			if resume.OwesIntentCheck() != tc.intentOwed || resume.IntentChanged != tc.intentOwed {
+				t.Fatalf("intent owed/changed = %v/%v, want %v", resume.OwesIntentCheck(), resume.IntentChanged, tc.intentOwed)
 			}
 			d := resume.DecisionsDiff
 			got := [3]string{keyString(d.Added), keyString(d.Changed), keyString(d.Withdrawn)}
