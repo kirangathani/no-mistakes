@@ -272,3 +272,32 @@ func TestReviewStep_MergeFixReviewsOnlyTheResolution(t *testing.T) {
 		t.Fatal("a fix without a merge got the merge clause")
 	}
 }
+
+// A run continuing from a head whose review passed reviews only the commits
+// after it; a changed task text adds a whole-branch check against the new
+// goal instead of a full review (captain, 2026-12-28).
+func TestReviewStep_ContinuedRunReviewsNewCommitsAndChecksTheNewGoal(t *testing.T) {
+	t.Parallel()
+	certified := func(owed bool) *pipeline.ResumeContext {
+		r := resumeFrom("", map[types.StepName]types.StepStatus{types.StepReview: types.StepStatusCompleted})
+		r.Certified, r.IntentOwed = true, owed
+		return r
+	}
+	prompt, outcome := reviewPrompt(t, certified(true))
+	for _, want := range []string{"This run continues from run prev-run, whose review passed at", "the code up to it already passed review", "commit(s) added since the reviewed head", "Task text check", "against the User intent above and nothing else"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("continued review prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(prompt, "after the coding agent's fix") {
+		t.Fatal("a continued run's review was framed as the coding agent's fix")
+	}
+	if !slices.Equal(outcome.ReviewablePaths, []string{"b.go"}) || outcome.NeedsApproval {
+		t.Fatalf("reviewable %v, parked %v; want only the new commit's b.go, and a pass", outcome.ReviewablePaths, outcome.NeedsApproval)
+	}
+
+	prompt, _ = reviewPrompt(t, certified(false))
+	if strings.Contains(prompt, "Task text check") {
+		t.Fatal("the task-text check appeared with an unchanged task text")
+	}
+}

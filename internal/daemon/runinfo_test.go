@@ -174,3 +174,34 @@ func TestStepToInfoNoFixSummariesWithoutFixRounds(t *testing.T) {
 		t.Errorf("fix summaries = %v, want none", info.FixSummaries)
 	}
 }
+
+// axi status reads what a run continued from, or why not, from its resume
+// facts.
+func TestRunToInfoCarriesTheResumeNote(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	repo, err := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := d.InsertRun(repo.ID, "feature", "head", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info := runToInfo(d, run, nil); info.Resume != "" {
+		t.Fatalf("resume = %q before any facts", info.Resume)
+	}
+	if err := d.RecordRunResumeFacts(run.ID, "trusted", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	const note = "continued from run r1, whose review passed at abc; reviewing the commits abc..def"
+	if err := d.SetRunResumeNote(run.ID, note); err != nil {
+		t.Fatal(err)
+	}
+	if info := runToInfo(d, run, nil); info.Resume != note {
+		t.Fatalf("resume = %q, want %q", info.Resume, note)
+	}
+}

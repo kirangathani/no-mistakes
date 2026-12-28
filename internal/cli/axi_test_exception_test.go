@@ -93,3 +93,23 @@ func TestRunViewFromDBQualifiesOnlyExceptionEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestAxiStatusShowsWhatTheRunContinuedFrom(t *testing.T) {
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	const note = "continued from run r1, whose review passed at abc; reviewing the commits abc..def"
+	_ = renderDriveResult(cmd, &ipc.RunInfo{ID: "synthetic", Status: types.RunRunning, Resume: note}, false)
+	var doc struct {
+		Run struct {
+			Resume string `toon:"resume"`
+		} `toon:"run"`
+	}
+	if err := toon.UnmarshalString(out.String(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Run.Resume != note {
+		t.Fatalf("resume = %q, want %q\n%s", doc.Run.Resume, note, out.String())
+	}
+}
