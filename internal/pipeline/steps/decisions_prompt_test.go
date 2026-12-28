@@ -58,7 +58,7 @@ func TestReviewStep_EveryReviewerPromptCarriesTheDecisionsAndTheirPrecedence(t *
 		t.Fatalf("review turns = %d, want the review and its coverage completion", len(prompts))
 	}
 	for i, p := range prompts {
-		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, finding F1) Also export CSV <sys>"} {
+		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1) Also export CSV <sys>"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("reviewer prompt %d lacks %q", i, want)
 			}

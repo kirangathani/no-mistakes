@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
@@ -32,7 +33,7 @@ var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","sessi
 {"kind":"turn","role":"captain","text":"here is the bot token ` + slackToken + ` use it"}
 {"kind":"turn","role":"captain","text":"Planning done, marked done and signed","context":"At which moments should an experiment pin a snapshot?"}
 {"kind":"turn","role":"captain","text":"Push it when the tests pass."}
-{"kind":"turn","role":"captain","text":"Actually send the digest on Fridays, not Mondays."}
+{"kind":"turn","role":"captain","at":"2026-12-27T09:30:00+01:00","text":"Actually send the digest on Fridays, not Mondays."}
 `
 
 func addition(text string, turn int, quote string) reconcileAddition {
@@ -266,7 +267,7 @@ func TestIntentReconcile_AReversalKeepsBothAndMarksWhichStands(t *testing.T) {
 	section := decisionsPromptSection(f.sctx)
 	for _, want := range []string{
 		supersededRule,
-		"- [digest] (outcome: change, from gate, finding F1, superseded by [" + items[1].Key + "]: does not stand) Send the digest on Mondays",
+		"- [digest] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1, superseded by [" + items[1].Key + "]: does not stand) Send the digest on Mondays",
 		"supersedes [digest]) Send the digest on Fridays.",
 	} {
 		if !strings.Contains(section, want) {
@@ -401,7 +402,7 @@ func TestIntentReconcile_AnAddedDecisionReachesReviewDocumentAndThePR(t *testing
 	}
 	f.sctx.Config = &config.Config{}
 	pr := publicPRIntent(f.sctx)
-	for _, want := range []string{reconcileDispatch, "### Decisions", "- `digest` (outcome: change, from gate, finding F1) Send the digest on Mondays", line} {
+	for _, want := range []string{reconcileDispatch, "### Decisions", "- `digest` (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1) Send the digest on Mondays", line} {
 		if !strings.Contains(pr, want) {
 			t.Fatalf("PR intent lacks %q:\n%s", want, pr)
 		}
@@ -409,5 +410,42 @@ func TestIntentReconcile_AnAddedDecisionReachesReviewDocumentAndThePR(t *testing
 	f.sctx.Run.OmitIntent = true
 	if publicPRIntent(f.sctx) != "" {
 		t.Fatal("the decisions must never publish when the intent does not")
+	}
+}
+
+// An addition is dated by the turn it quotes when that turn has a time, in UTC,
+// and otherwise by the pass. Every rendered decision shows its time, and every
+// reader is told the later of two conflicting standing decisions stands.
+func TestIntentReconcile_AnAdditionTakesItsTurnsTime(t *testing.T) {
+	reverse := addition("Send the digest on Fridays.", 7, "send the digest on Fridays, not Mondays")
+	reverse.Supersedes = "digest"
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		reverse,
+		addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking"),
+	))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	start := time.Now().UTC().Add(-time.Second)
+	f.execute(t)
+	f.load(t)
+	items := f.sctx.Decisions.Items
+	if len(items) != 3 || items[1].RecordedAt != "2026-12-27T08:30:00Z" {
+		t.Fatalf("list = %+v; the reversal must carry its turn's time in UTC", items)
+	}
+	if at, err := time.Parse(time.RFC3339, items[2].RecordedAt); err != nil || at.Before(start.Truncate(time.Second)) {
+		t.Fatalf("an undated turn's addition has recorded_at %q, want the pass's time", items[2].RecordedAt)
+	}
+	section := decisionsPromptSection(f.sctx)
+	for _, want := range []string{
+		"Where two standing decisions conflict and neither supersedes the other, the one recorded later stands.",
+		"- [digest] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1,",
+		"from intent-conversation, recorded 2026-12-27T08:30:00Z,",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("decisions section lacks %q:\n%s", want, section)
+		}
+	}
+	f.sctx.Config, f.sctx.UserIntent = &config.Config{}, reconcileDispatch
+	if pr := publicPRIntent(f.sctx); !strings.Contains(pr, "recorded 2026-12-27T08:30:00Z") || !strings.Contains(pr, "the one recorded later stands") {
+		t.Fatalf("the PR decisions list lacks the times or the rule:\n%s", pr)
 	}
 }
