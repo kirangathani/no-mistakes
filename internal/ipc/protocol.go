@@ -27,6 +27,7 @@ const (
 	MethodSubscribe               = "subscribe"
 	MethodRespond                 = "respond"
 	MethodAnswerReview            = "answer_review_question"
+	MethodChangeDecisions         = "change_decisions"
 	MethodCancelRun               = "cancel_run"
 	MethodGateContext             = "gate_context"
 	MethodAdmitPush               = "admit_push"
@@ -368,6 +369,54 @@ type AnswerReviewQuestionResult struct {
 	OpenIDs []string `json:"open_ids,omitempty"`
 	Resumed bool     `json:"resumed"`
 	Note    string   `json:"note,omitempty"`
+}
+
+// ChangeDecisionsParams hands a run the caller's whole current decisions list
+// (`axi change-decisions`), as JSON Lines in the --decisions shape. The run is
+// the branch's active run, else its most recent one. CallerHeadSHA is the
+// caller's HEAD, which a finished run is reopened for only when the run's head
+// already contains it.
+type ChangeDecisionsParams struct {
+	RepoID        string `json:"repo_id"`
+	Branch        string `json:"branch"`
+	CallerHeadSHA string `json:"caller_head_sha"`
+	Decisions     string `json:"decisions"`
+}
+
+// DecisionChangeVersion is one stored version.
+type DecisionChangeVersion struct {
+	Key     string `json:"key"`
+	Version int    `json:"version"`
+	Kind    string `json:"kind"`
+}
+
+// Change-decisions outcomes.
+const (
+	ChangeDecisionsUnchanged = "unchanged" // nothing differed; nothing stored
+	ChangeDecisionsStored    = "stored"    // stored on an active run, which judges them itself
+	ChangeDecisionsReopened  = "reopened"  // stored on a completed run, reopened at Review
+	ChangeDecisionsRefused   = "refused"   // nothing stored; Refusal says why
+)
+
+// Refusal codes.
+const (
+	RefusalNoRun        = "no-run"
+	RefusalRunEnded     = "run-not-completed"
+	RefusalNewCommits   = "new-commits"
+	RefusalPRMerged     = "pr-merged"
+	RefusalPRClosed     = "pr-closed"
+	RefusalPRUnreadable = "pr-state-unreadable"
+	RefusalNoReview     = "review-not-completed"
+)
+
+// ChangeDecisionsResult reports what the change did.
+type ChangeDecisionsResult struct {
+	RunID     string                  `json:"run_id,omitempty"`
+	RunStatus string                  `json:"run_status,omitempty"`
+	Outcome   string                  `json:"outcome"`
+	Stored    []DecisionChangeVersion `json:"stored,omitempty"`
+	Refusal   string                  `json:"refusal,omitempty"`
+	Note      string                  `json:"note,omitempty"`
 }
 
 // CancelRunResult confirms the run cancellation request was accepted.

@@ -48,6 +48,7 @@ func newAxiCmd() *cobra.Command {
 	cmd.AddCommand(newAxiSyncCmd())
 	cmd.AddCommand(newAxiLogsCmd())
 	cmd.AddCommand(newAxiDecisionsCmd())
+	cmd.AddCommand(newAxiChangeDecisionsCmd())
 	cmd.AddCommand(newAxiAbortCmd())
 	return cmd
 }

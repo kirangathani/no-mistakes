@@ -158,6 +158,10 @@ func (e *Executor) runEvidenceDir(runID string) string {
 	return e.paths.RunEvidenceDir(configured, runID)
 }
 
+// EvidenceDir is the run's evidence directory, where its decision changes
+// file is written (decision_changes.go).
+func (e *Executor) EvidenceDir(runID string) string { return e.runEvidenceDir(runID) }
+
 // SetGateReconcileTimings overrides the interval between approval-gate
 // reconciliation checks and the deadline for each check. It is primarily used
 // by deterministic tests and specialized embeddings; non-positive values keep

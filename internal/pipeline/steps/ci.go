@@ -679,3 +679,29 @@ func notifyPRMerged(sctx *pipeline.StepContext) {
 	}
 	sctx.OnPRMerged(sctx.Ctx, sctx.Run.ID)
 }
+
+// LivePRState reads the run's PR state from the forge, for the decision-change
+// reopen path: a finished run is reopened at Review only while its PR is open.
+// A run with no PR reports "". Any failure is returned, so the caller refuses
+// rather than reopening on a state it could not read.
+func LivePRState(sctx *pipeline.StepContext) (scm.PRState, error) {
+	prURL := ""
+	if sctx.Run.PRURL != nil {
+		prURL = strings.TrimSpace(*sctx.Run.PRURL)
+	}
+	if prURL == "" {
+		return "", nil
+	}
+	host, skipReason := buildHost(sctx, resolvedProvider(sctx))
+	if host == nil {
+		return "", fmt.Errorf("cannot check PR state: %s", skipReason)
+	}
+	if err := host.Available(sctx.Ctx); err != nil {
+		return "", err
+	}
+	prNumber, err := scm.ExtractPRNumber(prURL)
+	if err != nil {
+		return "", fmt.Errorf("extract PR number: %w", err)
+	}
+	return host.GetPRState(sctx.Ctx, &scm.PR{Number: prNumber, URL: prURL})
+}
