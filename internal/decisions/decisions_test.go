@@ -119,3 +119,49 @@ func TestParse_AcceptsUTCTimes(t *testing.T) {
 		}
 	}
 }
+
+// The optional fields read back and encode only when set, so a line without
+// them encodes exactly as before; a bad role or a self-supersede is refused.
+func TestParse_OptionalFields(t *testing.T) {
+	plain := dline("a", "A")
+	r, err := Parse([]byte(plain))
+	if err != nil || string(r.Encode()) != plain+"\n" || !r.Supplied {
+		t.Fatalf("a plain line did not round-trip byte for byte: %q, %v", r.Encode(), err)
+	}
+	full := strings.TrimSuffix(dline("b", "B"), "}") + `,"supersedes":"a","quote":"do B","role":"dispatcher"}`
+	r, err = Parse([]byte(plain + "\n" + full))
+	if err != nil || r.Items[1].Supersedes != "a" || r.Items[1].Quote != "do B" || r.Items[1].Role != "dispatcher" {
+		t.Fatalf("optional fields lost: %+v, %v", r, err)
+	}
+	if got := string(r.Encode()); got != plain+"\n"+full+"\n" {
+		t.Fatalf("encode = %q", got)
+	}
+	if by := r.SupersededBy(); by["a"] != "b" || len(by) != 1 {
+		t.Fatalf("SupersededBy = %v", by)
+	}
+	for name, body := range map[string]string{
+		"bad role":        strings.Replace(full, `"dispatcher"`, `"coding-agent"`, 1),
+		"self supersedes": strings.Replace(full, `"supersedes":"a"`, `"supersedes":"b"`, 1),
+	} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Merge puts the record first, then the additions, leaving out an addition
+// whose key the record holds; nothing to add keeps the record as it is.
+func TestMerge(t *testing.T) {
+	rec, _ := Parse([]byte(dline("a", "A") + "\n" + dline("c", "C")))
+	add := []Decision{{Key: "c", Text: "C again"}, {Key: "d", Text: "D"}}
+	m := Merge(rec, add)
+	if len(m.Items) != 3 || m.Items[2].Key != "d" || m.Items[1].Text != "C" || !m.Supplied {
+		t.Fatalf("merge = %+v", m)
+	}
+	if Merge(rec, nil) != rec || Merge(nil, nil) != nil {
+		t.Fatal("nothing to add must leave the record alone")
+	}
+	if only := Merge(nil, add); only.Supplied || len(only.Items) != 2 {
+		t.Fatalf("additions alone = %+v", only)
+	}
+}

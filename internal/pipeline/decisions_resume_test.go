@@ -288,3 +288,51 @@ func TestExecutor_StepsAndTheEvidenceCopyReadTheStoredDecisions(t *testing.T) {
 		}
 	}
 }
+
+// A resumed run keeps the additions earlier runs of the branch found, and a
+// decision its own intent step adds after the fence was taken is owed by the
+// resumed review's decisions check, without turning the fix-commit review into
+// a full one.
+func TestConfirmResume_ADecisionAddedThisRunIsOwedAndKeepsTheFixCommitReview(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newResumeFixture(t) // the previous run's review parked: it checked its list
+	setDecisions(t, f.database, f.prev.ID, decs(dec("a", "A")))
+	if _, err := AppendDecisionAdditions(f.database, f.prev, []decisions.Decision{convAddition("conv-1", "B")}); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{db: f.database, config: &config.Config{ResumeAfterFix: true, TrustedConfigSHA: f.run.HeadSHA}}
+	if err := f.database.RecordRunResumeFacts(f.prev.ID, trustedConfigIdentity(ctx, f.dir, f.run.HeadSHA), f.skips); err != nil {
+		t.Fatal(err)
+	}
+	setDecisions(t, f.database, f.run.ID, decs(dec("a", "A")))
+	if err := carryDecisionAdditions(f.database, f.run); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := loadRunDecisions(f.database, f.run.ID); err != nil || keyString(list.Items) != "a,conv-1" {
+		t.Fatalf("the resumed run's list = %+v, %v; want the earlier run's addition carried", list, err)
+	}
+	e.prepareResume(ctx, f.run, f.dir)
+	if e.resume == nil || e.resume.OwesDecisionsCheck() {
+		t.Fatalf("resume = %+v; nothing is owed before this run adds a decision", e.resume)
+	}
+
+	// This run's intent step adds a decision, then its base check passes.
+	if _, err := AppendDecisionAdditions(f.database, f.run, []decisions.Decision{convAddition("conv-2", "C")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.SetRunBaseTip(f.run.ID, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	e.confirmResume(ctx, f.run, f.dir)
+	r := e.confirmedResume()
+	if r == nil {
+		t.Fatal("an added decision dropped the resume")
+	}
+	if keyString(r.DecisionsDiff.Added) != "conv-2" || !r.DecisionsChanged {
+		t.Fatalf("owed = %+v (changed %v); want only the decision added this run", r.DecisionsDiff, r.DecisionsChanged)
+	}
+	if !r.StepRan(types.StepReview) || r.InterruptedStep != "" {
+		t.Fatal("the resumed review must stay a fix-commit review")
+	}
+}

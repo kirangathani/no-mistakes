@@ -2,7 +2,12 @@
 // supplied with `axi run --decisions <file>` apart from the task text in
 // --intent. The file is JSON Lines, one decision per line:
 //
-//	{"key":"...","text":"...","source":"gate|reviewer-question|firstmate-conversation|captain-in-window","outcome":"change|no-change","finding":"...","recorded_at":"RFC 3339, UTC"}
+//	{"key":"...","text":"...","source":"gate|reviewer-question|firstmate-conversation|captain-in-window|intent-conversation","outcome":"change|no-change","finding":"...","recorded_at":"RFC 3339, UTC"}
+//
+// Three fields are optional: "supersedes" names the key of an earlier decision
+// this one reverses (both stay; the later one stands), and "quote" with "role"
+// (captain or dispatcher) carry the conversation turn an intent-conversation
+// decision was found in. A line without them encodes exactly as before.
 //
 // An empty file means "decisions supplied, none yet"; no flag means the caller
 // does not use this channel. The CLI snapshots the file before the push, so a
@@ -38,9 +43,14 @@ const (
 )
 
 var (
-	sources  = map[string]bool{"gate": true, "reviewer-question": true, "firstmate-conversation": true, "captain-in-window": true}
+	sources  = map[string]bool{"gate": true, "reviewer-question": true, "firstmate-conversation": true, "captain-in-window": true, SourceIntentConversation: true}
 	outcomes = map[string]bool{"change": true, "no-change": true}
+	roles    = map[string]bool{"captain": true, "dispatcher": true}
 )
+
+// SourceIntentConversation marks a decision the intent step found in the
+// captured conversation and added to the run's list (pipeline additions).
+const SourceIntentConversation = "intent-conversation"
 
 // Decision is one recorded decision. Text and Finding are credential-redacted
 // when the file is read.
@@ -51,12 +61,18 @@ type Decision struct {
 	Outcome    string `json:"outcome"`
 	Finding    string `json:"finding"`
 	RecordedAt string `json:"recorded_at"`
+	Supersedes string `json:"supersedes,omitempty"`
+	Quote      string `json:"quote,omitempty"`
+	Role       string `json:"role,omitempty"`
 }
 
-// Record is a run's decisions. A nil *Record means none were supplied; an
-// empty one means supplied, none yet.
+// Record is a run's decisions. A nil *Record means none were supplied and none
+// were found; an empty one means supplied, none yet.
 type Record struct {
 	Items []Decision
+	// Supplied is set when the caller supplied the record (--decisions), as
+	// opposed to a list holding only decisions the intent step found.
+	Supplied bool
 }
 
 type line struct {
@@ -66,6 +82,9 @@ type line struct {
 	Outcome    *string `json:"outcome"`
 	Finding    *string `json:"finding"`
 	RecordedAt *string `json:"recorded_at"`
+	Supersedes string  `json:"supersedes"`
+	Quote      string  `json:"quote"`
+	Role       string  `json:"role"`
 }
 
 // Parse validates a decisions file and redacts credentials in it. Every field
@@ -78,7 +97,7 @@ func Parse(data []byte) (*Record, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("decisions file must be UTF-8 text")
 	}
-	r := &Record{Items: []Decision{}}
+	r := &Record{Items: []Decision{}, Supplied: true}
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), MaxFileBytes)
@@ -101,7 +120,8 @@ func Parse(data []byte) (*Record, error) {
 				return nil, fmt.Errorf("decisions line %d: missing string field %q", n, name)
 			}
 		}
-		d := Decision{Key: strings.TrimSpace(*l.Key), Text: *l.Text, Source: *l.Source, Outcome: *l.Outcome, Finding: *l.Finding, RecordedAt: *l.RecordedAt}
+		d := Decision{Key: strings.TrimSpace(*l.Key), Text: *l.Text, Source: *l.Source, Outcome: *l.Outcome, Finding: *l.Finding, RecordedAt: *l.RecordedAt,
+			Supersedes: strings.TrimSpace(l.Supersedes), Quote: l.Quote, Role: l.Role}
 		switch {
 		case d.Key == "":
 			return nil, fmt.Errorf("decisions line %d: empty key", n)
@@ -113,6 +133,10 @@ func Parse(data []byte) (*Record, error) {
 			return nil, fmt.Errorf("decisions line %d: outcome %q is not change or no-change", n, d.Outcome)
 		case seen[d.Key]:
 			return nil, fmt.Errorf("decisions line %d: key %q repeats", n, d.Key)
+		case d.Role != "" && !roles[d.Role]:
+			return nil, fmt.Errorf("decisions line %d: role %q is not captain or dispatcher", n, d.Role)
+		case d.Supersedes == d.Key:
+			return nil, fmt.Errorf("decisions line %d: key %q supersedes itself", n, d.Key)
 		}
 		at, err := time.Parse(time.RFC3339, d.RecordedAt)
 		if err != nil {
@@ -127,7 +151,7 @@ func Parse(data []byte) (*Record, error) {
 			return nil, fmt.Errorf("decisions file has more than %d decisions", maxDecisions)
 		}
 		seen[d.Key] = true
-		d.Text, d.Finding = intent.RedactSecrets(d.Text), intent.RedactSecrets(d.Finding)
+		d.Text, d.Finding, d.Quote = intent.RedactSecrets(d.Text), intent.RedactSecrets(d.Finding), intent.RedactSecrets(d.Quote)
 		r.Items = append(r.Items, d)
 	}
 	if err := sc.Err(); err != nil {
@@ -145,6 +169,46 @@ func (r *Record) Encode() []byte {
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
+}
+
+// SupersededBy maps each key a later decision reverses to that decision's
+// key. A key absent from the map stands.
+func (r *Record) SupersededBy() map[string]string {
+	out := map[string]string{}
+	if r == nil {
+		return out
+	}
+	for _, d := range r.Items {
+		if d.Supersedes != "" {
+			out[d.Supersedes] = d.Key
+		}
+	}
+	return out
+}
+
+// Merge is the one list every step reads: the caller's record followed by the
+// intent step's additions, an addition whose key the record already holds
+// being left out (the caller handed it back). Nil when both are empty.
+func Merge(recorded *Record, additions []Decision) *Record {
+	if len(additions) == 0 {
+		return recorded
+	}
+	out := &Record{Items: []Decision{}}
+	have := map[string]bool{}
+	if recorded != nil {
+		out.Items = append(out.Items, recorded.Items...)
+		out.Supplied = recorded.Supplied
+		for _, d := range recorded.Items {
+			have[d.Key] = true
+		}
+	}
+	for _, d := range additions {
+		if !have[d.Key] {
+			have[d.Key] = true
+			out.Items = append(out.Items, d)
+		}
+	}
+	return out
 }
 
 // Diff is what changed from a base record to the current one, keyed by key.

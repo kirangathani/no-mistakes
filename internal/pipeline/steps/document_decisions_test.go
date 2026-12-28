@@ -2,7 +2,6 @@ package steps
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,44 +9,27 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
-	"github.com/kunchenguid/no-mistakes/internal/db"
-	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 )
 
-// recordRulings stores a reconciliation for the run whose changes cite the
-// given turns, turn 1 being the captain's and turn 2 the dispatcher's.
-func recordRulings(t *testing.T, sctx *pipeline.StepContext, changes ...reconcileChange) {
-	t.Helper()
-	rec, err := json.Marshal(reconciliationRecord{Changes: changes, TurnRoles: map[int]string{1: "captain", 2: "dispatcher"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sctx.DB.RecordIntentReconciliation(db.IntentReconciliation{
-		RunID: sctx.Run.ID, RepoID: sctx.Run.RepoID, Branch: sctx.Run.Branch, DispatchDigest: "d", ConversationID: "c",
-		ConversationSHA256: "s", TurnDigestsJSON: "[]", ReconciledIntent: "reconciled goal", RecordJSON: string(rec),
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// The Document prompt carries both sources of settled decisions: the
-// --decisions record and the captain's conversation rulings, with the record
-// winning a conflict. A ruling only the dispatcher made is not the captain's.
-func TestDocumentPrompt_CarriesTheDecisionsAndTheConversationRulings(t *testing.T) {
+// The Document prompt carries the run's one decisions list: the record and the
+// decisions the intent step found in the conversation, which say so, with a
+// superseded decision marked as not standing.
+func TestDocumentPrompt_CarriesTheOneDecisionsList(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := documentGuardRepo(t)
 	sctx := newTestContextWithDBRecords(t, recordingAgent(new([]string)), dir, baseSHA, headSHA, config.Commands{})
-	sctx.Decisions = decisionRecord(t, decisionLine("codes", "Keep the error codes"))
-	recordRulings(t, sctx,
-		reconcileChange{Kind: "reverse", Summary: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 1, Text: "We still need the CLI command"}}},
-		reconcileChange{Kind: "add", Summary: "dispatcher-only scope", Quotes: []reconcileQuote{{Turn: 2, Text: "Also do the sync"}}},
-	)
+	recorded := decisionRecord(t, decisionLine("codes", "Keep the error codes"))
+	sctx.Decisions = decisions.Merge(recorded, []decisions.Decision{{
+		Key: "conv-1", Text: "Error codes become strings", Source: decisions.SourceIntentConversation, Outcome: "change",
+		RecordedAt: "2026-12-28T10:00:00Z", Supersedes: "codes", Quote: "make the codes strings", Role: "captain",
+	}})
 	p := (&DocumentStep{}).buildPrompt(sctx, baseSHA, "none")
 	for _, want := range []string{
-		"- [codes]",
-		"-----BEGIN CONVERSATION RULINGS-----\n- (reverse) marking also from the CLI. Source: captain, turn 1: \"We still need the CLI command\"",
+		"- [codes] (outcome: change, from gate, finding F1, superseded by [conv-1]: does not stand) Keep the error codes",
+		`- [conv-1] (outcome: change, from intent-conversation, found in the conversation: captain said "make the codes strings", supersedes [codes]) Error codes become strings`,
 		"4. Record settled decisions",
-		"Where a Decision and a conversation ruling conflict, the Decision wins",
+		"A decision marked superseded does not stand and is not recorded",
 		"When the owner is AGENTS.md or CLAUDE.md, do not edit it: report the missing or contradicted decision as a finding instead.",
 		"5. Report only what remains",
 	} {
@@ -55,18 +37,18 @@ func TestDocumentPrompt_CarriesTheDecisionsAndTheConversationRulings(t *testing.
 			t.Fatalf("the document prompt lacks %q:\n%s", want, p)
 		}
 	}
-	if strings.Contains(p, "dispatcher-only scope") {
-		t.Fatal("a ruling no captain turn made reached the document prompt")
+	if strings.Contains(p, "CONVERSATION RULINGS") {
+		t.Fatal("the separate conversation-rulings section is back")
 	}
 }
 
-// A run with no decisions and no reconciliation gets the prompt it always had.
+// A run with no decisions gets the prompt it always had.
 func TestDocumentPrompt_NoDecisionsLeavesThePromptUnchanged(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := documentGuardRepo(t)
 	sctx := newTestContextWithDBRecords(t, recordingAgent(new([]string)), dir, baseSHA, headSHA, config.Commands{})
 	p := (&DocumentStep{}).buildPrompt(sctx, baseSHA, "none")
-	for _, gone := range []string{"Record settled decisions", "CONVERSATION RULINGS", "5. Report only what remains"} {
+	for _, gone := range []string{"Record settled decisions", "5. Report only what remains"} {
 		if strings.Contains(p, gone) {
 			t.Fatalf("a run with no decisions has %q in its document prompt", gone)
 		}

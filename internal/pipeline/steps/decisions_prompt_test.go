@@ -241,21 +241,21 @@ func TestDocumentPromptCarriesTheDecisions(t *testing.T) {
 	}
 }
 
-// Reconciliation reads the decisions record, never a "Gate decisions"
-// heading in the intent, and is asked for no repository-document gap at all.
-func TestReconcilePrompt_ReadsTheDecisionsRecord(t *testing.T) {
+// Reconciliation reads the decisions list, never a "Gate decisions" heading in
+// the intent, and is asked for no rewritten intent and no document gap.
+func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 	t.Parallel()
 	conv := &conversation.Conversation{Turns: []conversation.Turn{{Role: conversation.RoleCaptain, Text: "Keep the error codes."}}}
 	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv)
-	if !strings.Contains(p, "-----BEGIN RECORDED DECISIONS-----\n- [codes]") {
-		t.Fatal("the reconciler did not see the recorded decisions")
+	if !strings.Contains(p, "-----BEGIN DECISIONS LIST-----\n- [codes]") {
+		t.Fatal("the reconciler did not see the decisions list")
 	}
-	for _, gone := range []string{"Gate decisions", "dispatch-brief", "decision_record_gaps"} {
+	for _, gone := range []string{"Gate decisions", "dispatch-brief", "decision_record_gaps", "reconciled_intent"} {
 		if strings.Contains(p, gone) {
 			t.Fatalf("the reconcile prompt still mentions %q", gone)
 		}
 	}
-	if strings.Contains(reconcilePrompt("Ship the parser.", nil, conv), "BEGIN RECORDED DECISIONS") {
-		t.Fatal("an omitted --decisions rendered a recorded-decisions block")
+	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
+		t.Fatal("an absent list did not read as empty")
 	}
 }

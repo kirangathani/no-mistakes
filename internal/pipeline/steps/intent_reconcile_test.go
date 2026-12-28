@@ -11,6 +11,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/conversation"
+	"github.com/kunchenguid/no-mistakes/internal/decisions"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
@@ -21,29 +22,29 @@ var slackToken = "xoxb-" + "9876543210-zyxwvutsrqpo"
 const reconcileDispatch = "# Task\nAdd a weekly email digest.\nMark entries from the web ELN only."
 
 // reconcileConversation: turn 1 dispatcher, turn 2 captain reverses the
-// marking door, turn 3 captain defers a feature, turn 4 captain pastes a token.
+// marking door, turn 3 captain defers a feature, turn 4 captain pastes a token,
+// turn 5 captain answers the coding agent's question, turn 6 a process
+// instruction, turn 7 a reversal of the recorded digest day.
 var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","session":"00000000-0000-0000-0000-000000000000"}
 {"kind":"turn","role":"dispatcher","text":"Implement the brief."}
 {"kind":"turn","role":"captain","text":"We still definitely need the CLI command for marking.","basis":"origin=human; unverified: no send ledger"}
 {"kind":"turn","role":"captain","text":"Attachments as objects is a follow-up PR, not now."}
 {"kind":"turn","role":"captain","text":"here is the bot token ` + slackToken + ` use it"}
 {"kind":"turn","role":"captain","text":"Planning done, marked done and signed","context":"At which moments should an experiment pin a snapshot?"}
+{"kind":"turn","role":"captain","text":"Push it when the tests pass."}
+{"kind":"turn","role":"captain","text":"Actually send the digest on Fridays, not Mondays."}
 `
 
-const reconcileReconciled = "# Task\nAdd a weekly email digest.\nMark entries from the web ELN or the CLI.\n\n## Out of scope (deferred)\n- Attachments as objects (follow-up PR)."
+func addition(text string, turn int, quote string) reconcileAddition {
+	return reconcileAddition{Text: text, Outcome: "change", About: "this-change", Quote: reconcileQuote{Turn: turn, Text: quote}}
+}
 
-func reconcileAnswer(t *testing.T) json.RawMessage {
-	t.Helper()
-	out := reconcileOutput{
-		ReconciledIntent: reconcileReconciled,
-		Changes: []reconcileChange{
-			{Kind: "reverse", Summary: "marking also from the CLI", Quotes: []reconcileQuote{{Turn: 2, Text: "We still definitely need the CLI command"}}},
-			{Kind: "defer", Summary: "attachments as objects deferred", Quotes: []reconcileQuote{{Turn: 3, Text: "a follow-up PR, not now"}}},
-		},
-		Ambiguities: []string{},
+func reconcileAnswer(t *testing.T, adds ...reconcileAddition) json.RawMessage {
+	if adds == nil {
+		adds = []reconcileAddition{}
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
+	b, err := json.Marshal(reconcileOutput{Additions: adds, Ambiguities: []string{"whether the CLI marks drafts"}})
+	if err != nil && t != nil {
 		t.Fatal(err)
 	}
 	return b
@@ -57,8 +58,7 @@ type reconcileFixture struct {
 }
 
 // newReconcileFixture builds a run with an explicit dispatch intent and a
-// conversation captured for its exact submission, in a real git worktree that
-// holds a plan document.
+// conversation captured for its exact submission, in a real git worktree.
 func newReconcileFixture(t *testing.T, conv string, answers ...json.RawMessage) *reconcileFixture {
 	t.Helper()
 	dir, baseSHA, _ := setupGitRepo(t)
@@ -106,177 +106,260 @@ func (f *reconcileFixture) capture(t *testing.T, head string) {
 
 func (f *reconcileFixture) log() string { return strings.Join(*f.logs, "\n") }
 
-// The plan document still says "web ELN only" after the captain reversed it.
-// Intent records the reconciliation and goes on: it no longer reads or judges
-// repository documents, so the missing line never parks it (the Document step
-// writes it).
-func TestIntentReconcile_RecordsTheCitedReconciliationAndNeverParks(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
+// record stores the run's --decisions record and loads the list the executor
+// would hand the step.
+func (f *reconcileFixture) record(t *testing.T, lines ...string) string {
+	t.Helper()
+	body := string(decisionRecord(t, lines...).Encode())
+	if err := f.sctx.DB.RecordRunDecisions(f.sctx.Run.ID, body); err != nil {
+		t.Fatal(err)
+	}
+	f.load(t)
+	return body
+}
+
+func (f *reconcileFixture) load(t *testing.T) {
+	t.Helper()
+	list, err := pipeline.LoadRunDecisions(f.sctx.DB, f.sctx.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sctx.Decisions = list
+}
+
+// nextRun starts another run on the branch, carrying the branch's additions as
+// the executor does.
+func (f *reconcileFixture) nextRun(t *testing.T) {
+	t.Helper()
+	next, err := f.sctx.DB.InsertRun(f.sctx.Run.RepoID, f.sctx.Run.Branch, f.sctx.Run.HeadSHA, f.sctx.Run.BaseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Intent = f.sctx.Run.Intent
+	f.sctx.Run = next
+	if err := pipeline.CarryDecisionAdditions(f.sctx.DB, next); err != nil {
+		t.Fatal(err)
+	}
+	f.load(t)
+}
+
+func (f *reconcileFixture) execute(t *testing.T) {
+	t.Helper()
 	outcome, err := (&IntentStep{}).Execute(f.sctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.agent.calls) != 1 {
-		t.Fatalf("agent calls = %d, want 1", len(f.agent.calls))
+	if outcome.NeedsApproval || outcome.Findings != "" || outcome.Skipped {
+		t.Fatalf("the intent step must never park or report work: %+v", outcome)
 	}
+}
+
+func listKeys(r *decisions.Record) []string {
+	if r == nil {
+		return nil
+	}
+	keys := make([]string, len(r.Items))
+	for i, d := range r.Items {
+		keys[i] = d.Key
+	}
+	return keys
+}
+
+// An unrecorded captain decision is appended to the list, quoted and marked as
+// the captain's; the task text and every existing entry are untouched; the
+// intent step does not park, and it reads no repository document.
+func TestIntentReconcile_AddsAnUnrecordedCaptainDecisionAndChangesNothingElse(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking"),
+	))
+	before := f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	f.execute(t)
+
 	prompt := f.agent.calls[0].Prompt
 	if strings.Contains(prompt, "xoxb-") || !strings.Contains(prompt, "[REDACTED]") {
 		t.Fatal("the reconcile agent saw an unredacted credential")
 	}
-	if !strings.Contains(prompt, "[turn 2] captain (attribution unverified):") {
-		t.Fatal("an unverified attribution must reach the reconciler so it can flag it")
+	if !strings.Contains(prompt, "[turn 2] captain (attribution unverified):") || !strings.Contains(prompt, "-----BEGIN DECISIONS LIST-----\n- [digest]") {
+		t.Fatal("the reconcile prompt lacks the conversation or the decisions list")
+	}
+	if strings.Contains(prompt, "reconciled_intent") || strings.Contains(prompt, "decision_record_gaps") {
+		t.Fatal("the reconcile prompt still asks for a rewritten intent or a document check")
 	}
 	if f.agent.calls[0].Session != nil {
 		t.Fatal("reconciliation must run session-free, never in the coding agent's session")
 	}
-	rec, err := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID)
-	if err != nil || rec == nil || rec.ReconciledIntent != reconcileReconciled {
-		t.Fatalf("record = %+v, %v", rec, err)
-	}
 	if *f.sctx.Run.Intent != reconcileDispatch {
-		t.Fatal("runs.intent must keep the dispatch text")
+		t.Fatal("the task text changed")
 	}
-	if outcome.NeedsApproval || outcome.Findings != "" {
-		t.Fatalf("a captain decision the plan document omits must not park the intent step: %+v", outcome)
+	if stored, _, _ := f.sctx.DB.GetRunDecisions(f.sctx.Run.ID); stored != before {
+		t.Fatal("the run's decisions record changed")
 	}
-	for _, gone := range []string{"decision_record_gaps", "decision record", "docs/plan.md"} {
-		if strings.Contains(prompt, gone) {
-			t.Fatalf("the reconcile prompt still asks about repository decision records (%q)", gone)
-		}
+	f.load(t)
+	list := f.sctx.Decisions
+	if len(list.Items) != 2 || list.Items[0].Key != "digest" {
+		t.Fatalf("list = %+v", list.Items)
+	}
+	if !strings.HasPrefix(string(list.Encode()), before) {
+		t.Fatal("an existing entry is not byte-identical after the addition")
+	}
+	added := list.Items[1]
+	if added.Source != decisions.SourceIntentConversation || added.Role != "captain" || added.Quote != "need the CLI command for marking" || !strings.HasPrefix(added.Key, additionKeyPrefix) {
+		t.Fatalf("added = %+v", added)
+	}
+	if !strings.Contains(f.log(), "ambiguous, not added: whether the CLI marks drafts") {
+		t.Fatalf("an ambiguity was not logged:\n%s", f.log())
+	}
+}
+
+// Every proposal that fails a check is dropped and logged, and only the one
+// that passes is added.
+func TestIntentReconcile_DropsWhatFailsACheck(t *testing.T) {
+	process := addition("Push when the tests pass.", 6, "Push it when the tests pass.")
+	process.About = "process"
+	badSupersede := addition("Marking from the CLI only.", 2, "need the CLI command")
+	badSupersede.Supersedes = "no-such-key"
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		addition("Attachments as objects are out of scope.", 3, ""),
+		addition("Attachments as objects are out of scope.", 3, "the captain never said this"),
+		addition("Snapshots are pinned at planning done.", 5, "At which moments should an experiment pin a snapshot?"),
+		process,
+		addition("send the digest on   MONDAYS", 7, "send the digest on Fridays"),
+		badSupersede,
+		addition("Attachments as objects are a follow-up PR.", 3, "a follow-up PR, not now"),
+		addition("Attachments as objects are deferred.", 3, "a follow-up PR, not now"),
+	))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	f.execute(t)
+	f.load(t)
+	if len(f.sctx.Decisions.Items) != 2 || f.sctx.Decisions.Items[1].Quote != "a follow-up PR, not now" {
+		t.Fatalf("list = %+v", f.sctx.Decisions.Items)
 	}
 	log := f.log()
-	for _, want := range []string{"- Mark entries from the web ELN only.", "+ Mark entries from the web ELN or the CLI.", `captain, turn 3: "a follow-up PR, not now"`} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("step log lacks %q:\n%s", want, log)
+	for _, want := range []string{
+		`addition 1 ("Attachments as objects are out of scope.") quotes 0 characters`,
+		`addition 2 ("Attachments as objects are out of scope.") quote "the captain never said this" is not verbatim text of turn 3`,
+		`addition 3 ("Snapshots are pinned at planning done.") quote "At which moments should an experiment pin a snapshot?" is not verbatim text of turn 5`,
+		`addition 4 ("Push when the tests pass.") is about the process, not this change`,
+		`addition 5 ("send the digest on MONDAYS") is already in the decisions list`,
+		`addition 6 ("Marking from the CLI only.") supersedes "no-such-key", which is not in the decisions list`,
+		`addition 8 ("Attachments as objects are deferred.") quotes the same words as a decision already in the list`,
+	} {
+		if !strings.Contains(log, "dropped: "+want) {
+			t.Fatalf("log lacks the drop %q:\n%s", want, log)
 		}
 	}
 }
 
-func TestIntentReconcile_UncitedOrMisquotedChangesFallBackToTheDispatchIntent(t *testing.T) {
-	misquoted := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{
-		{Kind: "add", Summary: "invented", Quotes: []reconcileQuote{{Turn: 2, Text: "the captain never said this"}}},
-	}, Ambiguities: []string{}}
-	uncited := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{}, Ambiguities: []string{}}
-	a, _ := json.Marshal(misquoted)
-	b, _ := json.Marshal(uncited)
-	f := newReconcileFixture(t, reconcileConversation, a, b)
-	outcome, err := (&IntentStep{}).Execute(f.sctx)
-	if err != nil {
-		t.Fatal(err)
+// A reversal is a new decision naming the key it supersedes; both stay, and
+// every reader is told which one stands.
+func TestIntentReconcile_AReversalKeepsBothAndMarksWhichStands(t *testing.T) {
+	reverse := addition("Send the digest on Fridays.", 7, "send the digest on Fridays, not Mondays")
+	reverse.Supersedes = "digest"
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, reverse))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	f.execute(t)
+	f.load(t)
+	items := f.sctx.Decisions.Items
+	if len(items) != 2 || items[0].Text != "Send the digest on Mondays" || items[1].Supersedes != "digest" {
+		t.Fatalf("list = %+v", items)
 	}
-	if len(f.agent.calls) != 2 {
-		t.Fatalf("want one corrective retry, got %d calls", len(f.agent.calls))
-	}
-	if !strings.Contains(f.agent.calls[1].Prompt, "is not verbatim text of turn 2") {
-		t.Fatal("the retry must name the rejected quote")
-	}
-	if rec, _ := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID); rec != nil {
-		t.Fatalf("an unverified reconciliation was recorded: %+v", rec)
-	}
-	if outcome.NeedsApproval || outcome.Findings != "" {
-		t.Fatalf("outcome = %+v", outcome)
-	}
-	if !strings.Contains(f.log(), "scoring against the dispatch intent") {
-		t.Fatalf("the fallback must be visible:\n%s", f.log())
+	section := decisionsPromptSection(f.sctx)
+	for _, want := range []string{
+		supersededRule,
+		"- [digest] (outcome: change, from gate, finding F1, superseded by [" + items[1].Key + "]: does not stand) Send the digest on Mondays",
+		"supersedes [digest]) Send the digest on Fridays.",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("decisions section lacks %q:\n%s", want, section)
+		}
 	}
 }
 
-func TestIntentReconcile_TheQuestionAnAnswerRespondsToIsNotQuotable(t *testing.T) {
-	quotesQuestion := reconcileOutput{ReconciledIntent: reconcileReconciled + "\nSnapshots at planning done.", Changes: []reconcileChange{
-		{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "At which moments should an experiment pin a snapshot?"}}},
-	}, Ambiguities: []string{}}
-	quotesAnswer := quotesQuestion
-	quotesAnswer.Changes = []reconcileChange{{Kind: "add", Summary: "snapshot moments", Quotes: []reconcileQuote{{Turn: 5, Text: "Planning done, marked done and signed"}}}}
-	a, _ := json.Marshal(quotesQuestion)
-	b, _ := json.Marshal(quotesAnswer)
-	f := newReconcileFixture(t, reconcileConversation, a, b)
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(f.agent.calls[0].Prompt, "(answering the coding agent's question, which is context and not the captain's words: At which moments") {
-		t.Fatal("the question an answer responds to must reach the reconciler as context")
-	}
-	if !strings.Contains(f.agent.calls[1].Prompt, "is not verbatim text of turn 5") {
-		t.Fatal("a quote of the coding agent's question was accepted as the captain's words")
-	}
-	if rec, _ := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID); rec == nil {
-		t.Fatal("a change citing the captain's own answer must be recorded")
-	}
-}
+// A skipped pass adds nothing and spends no agent call, and the additions
+// earlier runs of the branch found still apply. A new captain turn reads again.
+func TestIntentReconcile_AdditionsSurviveASkippedPass(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking"),
+	))
+	f.record(t)
+	f.execute(t)
+	f.load(t)
+	first := listKeys(f.sctx.Decisions)
 
-func TestIntentReconcile_CitingAMissingTurnIsRejected(t *testing.T) {
-	bad := reconcileOutput{ReconciledIntent: reconcileReconciled, Changes: []reconcileChange{
-		{Kind: "add", Summary: "x", Quotes: []reconcileQuote{{Turn: 9, Text: "anything"}}},
-	}, Ambiguities: []string{}}
-	a, _ := json.Marshal(bad)
-	f := newReconcileFixture(t, reconcileConversation, a, reconcileAnswer(t))
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
+	f.nextRun(t)
+	if err := f.sctx.DB.RecordRunDecisions(f.sctx.Run.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	retry := f.agent.calls[1].Prompt
-	if !strings.Contains(retry, "cites turn 9, which does not exist") {
-		t.Fatalf("retry feedback incomplete:\n%s", retry[strings.Index(retry, "rejected"):])
-	}
-	if rec, _ := f.sctx.DB.GetIntentReconciliation(f.sctx.Run.ID); rec == nil || rec.ReconciledIntent != reconcileReconciled {
-		t.Fatal("a corrected second answer must be recorded")
-	}
-}
-
-func TestIntentReconcile_SkipsWhenNoTurnIsNewerThanTheLastReconciliation(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
-		t.Fatal(err)
-	}
-	first := f.sctx.Run.ID
-
-	// A second run on the same branch and dispatch intent, same turns.
-	second, err := f.sctx.DB.InsertRun(f.sctx.Run.RepoID, f.sctx.Run.Branch, f.sctx.Run.HeadSHA, f.sctx.Run.BaseSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second.Intent = f.sctx.Run.Intent
-	f.sctx.Run = second
-	outcome, err := (&IntentStep{}).Execute(f.sctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.load(t)
+	f.execute(t)
 	if len(f.agent.calls) != 1 {
 		t.Fatalf("the skip rule spent an agent call: %d", len(f.agent.calls))
 	}
-	rec, _ := f.sctx.DB.GetIntentReconciliation(second.ID)
-	if rec == nil || rec.ReusedFromRunID != first || rec.ReconciledIntent != reconcileReconciled {
-		t.Fatalf("reused record = %+v", rec)
-	}
-	if outcome.NeedsApproval || outcome.Findings != "" {
-		t.Fatal("a reused reconciliation must not park")
+	f.load(t)
+	if got := listKeys(f.sctx.Decisions); strings.Join(got, ",") != strings.Join(first, ",") {
+		t.Fatalf("after a skipped pass the list is %v, want %v", got, first)
 	}
 
-	// A new captain turn reconciles again.
-	third, _ := f.sctx.DB.InsertRun(f.sctx.Run.RepoID, f.sctx.Run.Branch, f.sctx.Run.HeadSHA, f.sctx.Run.BaseSHA)
-	third.Intent = f.sctx.Run.Intent
-	f.sctx.Run = third
+	// A new captain turn reads again, with the earlier addition in the list.
+	f.nextRun(t)
 	f.convIn += `{"kind":"turn","role":"captain","text":"Also the daily sync."}` + "\n"
-	f.capture(t, third.HeadSHA)
-	calls := 0
-	f.agent.runFn = func(context.Context, agent.RunOpts) (*agent.Result, error) {
-		calls++
+	f.capture(t, f.sctx.Run.HeadSHA)
+	var prompt string
+	f.agent.runFn = func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		prompt = opts.Prompt
 		return &agent.Result{Output: reconcileAnswer(t)}, nil
 	}
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 {
-		t.Fatalf("a newer captain turn must reconcile again, agent calls = %d", calls)
+	f.execute(t)
+	if !strings.Contains(prompt, "- ["+first[0]+"]") {
+		t.Fatal("a newer captain turn must read again, with the earlier addition in the list")
 	}
 }
 
+// A change to the recorded decisions is a change to what was read, so the next
+// run reads again.
+func TestIntentReconcile_AChangedRecordReadsAgain(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t), reconcileAnswer(t))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	f.execute(t)
+	f.nextRun(t)
+	f.record(t, decisionLine("digest", "Send the digest on Fridays"))
+	f.execute(t)
+	if len(f.agent.calls) != 2 {
+		t.Fatalf("a changed record reused the last pass: %d agent calls", len(f.agent.calls))
+	}
+}
+
+// No decision outcome parks the intent step: a failed agent, an unreadable
+// answer, and an answer whose every addition is dropped all go on.
+func TestIntentReconcile_NoOutcomeParks(t *testing.T) {
+	for name, answer := range map[string]func(context.Context, agent.RunOpts) (*agent.Result, error){
+		"agent fails":       func(context.Context, agent.RunOpts) (*agent.Result, error) { return nil, os.ErrDeadlineExceeded },
+		"unreadable answer": func(context.Context, agent.RunOpts) (*agent.Result, error) { return &agent.Result{Output: []byte("nope")}, nil },
+		"all dropped": func(context.Context, agent.RunOpts) (*agent.Result, error) {
+			return &agent.Result{Output: reconcileAnswer(nil, addition("x", 9, "anything"))}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReconcileFixture(t, reconcileConversation)
+			f.agent.runFn = answer
+			f.execute(t)
+			if list, _ := pipeline.LoadRunDecisions(f.sctx.DB, f.sctx.Run.ID); list != nil {
+				t.Fatalf("a run without --decisions gained a list: %+v", list)
+			}
+		})
+	}
+}
+
+// No --decisions and no conversation: no agent call and no list, as before.
 func TestIntentReconcile_NoConversationForThisSubmissionChangesNothing(t *testing.T) {
 	f := newReconcileFixture(t, reconcileConversation)
-	other := "0000000000000000000000000000000000000001"
-	f.sctx.Run.HeadSHA = other
-	outcome, err := (&IntentStep{}).Execute(f.sctx)
-	if err != nil || outcome.NeedsApproval || len(f.agent.calls) != 0 {
-		t.Fatalf("outcome %+v, err %v, calls %d", outcome, err, len(f.agent.calls))
+	f.sctx.Run.HeadSHA = "0000000000000000000000000000000000000001"
+	f.execute(t)
+	if len(f.agent.calls) != 0 {
+		t.Fatalf("agent calls = %d", len(f.agent.calls))
+	}
+	if list, _ := pipeline.LoadRunDecisions(f.sctx.DB, f.sctx.Run.ID); list != nil || decisionsPromptSection(f.sctx) != "" {
+		t.Fatal("a run with neither decisions nor a conversation has a decisions list")
 	}
 }
 
@@ -291,64 +374,38 @@ func TestIntentReconcile_AnAgentThatEditsTheWorktreeFailsTheStep(t *testing.T) {
 	}
 }
 
-func TestIntentReconcile_PRSectionShowsTheChangesWithTheirCitations(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t))
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
+// The added decision reaches Review, Document and the PR body through the one
+// list, and the task text reaches them as given.
+func TestIntentReconcile_AnAddedDecisionReachesReviewDocumentAndThePR(t *testing.T) {
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking"),
+	))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	f.execute(t)
+	f.load(t)
+	f.sctx.UserIntent = reconcileDispatch
+	line := `found in the conversation: captain said "need the CLI command for marking") Entries can also be marked from the CLI.`
+
+	prompts := []string{}
+	f.sctx.Agent = recordingAgent(&prompts, "docs/plan.md")
+	if _, err := (&ReviewStep{}).Execute(f.sctx); err != nil {
 		t.Fatal(err)
 	}
+	if len(prompts) == 0 || !strings.Contains(prompts[0], line) || !strings.Contains(prompts[0], "Add a weekly email digest.\nMark entries from the web ELN only.") {
+		t.Fatal("the review prompt lacks the added decision or the task text as given")
+	}
+	if doc := (&DocumentStep{}).buildPrompt(f.sctx, "base", "none"); !strings.Contains(doc, line) || !strings.Contains(doc, "4. Record settled decisions") {
+		t.Fatal("the document prompt lacks the added decision")
+	}
 	f.sctx.Config = &config.Config{}
-	f.sctx.UserIntent = reconcileReconciled
-	got := publicPRIntent(f.sctx)
-	for _, want := range []string{
-		reconcileReconciled,
-		"Reconciled with the captain's conversation: 2 change(s)</summary>",
-		"> captain, turn 2: We still definitely need the CLI command",
-		"```diff\n- Mark entries from the web ELN only.",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("PR intent lacks %q:\n%s", want, got)
+	pr := publicPRIntent(f.sctx)
+	for _, want := range []string{reconcileDispatch, "### Decisions", "- `digest` (outcome: change, from gate, finding F1) Send the digest on Mondays", line} {
+		if !strings.Contains(pr, want) {
+			t.Fatalf("PR intent lacks %q:\n%s", want, pr)
 		}
 	}
 	f.sctx.Run.OmitIntent = true
 	if publicPRIntent(f.sctx) != "" {
-		t.Fatal("the reconciliation must never publish when the intent does not")
-	}
-}
-
-func TestRenderLineDiffShowsOnlyChangedSentences(t *testing.T) {
-	if got := renderLineDiff("a\nb\nc", "a\nB\nc\nd"); got != "- b\n+ B\n+ d" {
-		t.Fatalf("line diff = %q", got)
-	}
-	// A whitespace-collapsed one-line intent still diffs by sentence.
-	got := renderLineDiff("# Task Build X. Mark from the web only. Ship it.", "# Task Build X. Mark from the web or the CLI. Ship it.")
-	if got != "- Mark from the web only.\n+ Mark from the web or the CLI." {
-		t.Fatalf("sentence diff = %q", got)
-	}
-}
-
-// Reconciliation reads the run's decisions record, and a change to it is a
-// change to what was reconciled: the next run reconciles again instead of
-// reusing the last answer.
-func TestIntentReconcile_ReadsTheDecisionsRecord(t *testing.T) {
-	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t), reconcileAnswer(t))
-	f.sctx.Decisions = decisionRecord(t, decisionLine("digest", "Send the digest on Mondays"))
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(f.agent.calls[0].Prompt, "-----BEGIN RECORDED DECISIONS-----\n- [digest]") {
-		t.Fatal("the reconciler did not see the decisions record")
-	}
-	second, err := f.sctx.DB.InsertRun(f.sctx.Run.RepoID, f.sctx.Run.Branch, f.sctx.Run.HeadSHA, f.sctx.Run.BaseSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second.Intent = f.sctx.Run.Intent
-	f.sctx.Run = second
-	f.sctx.Decisions = decisionRecord(t, decisionLine("digest", "Send the digest on Fridays"))
-	if _, err := (&IntentStep{}).Execute(f.sctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.agent.calls) != 2 {
-		t.Fatalf("changed decisions reused the last reconciliation: %d agent calls", len(f.agent.calls))
+		t.Fatal("the decisions must never publish when the intent does not")
 	}
 }

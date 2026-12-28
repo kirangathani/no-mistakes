@@ -275,6 +275,9 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		stepRecords[step.Name()] = sr
 	}
 
+	if err := carryDecisionAdditions(e.db, run); err != nil {
+		return e.failRun(run, repo, fmt.Errorf("carry the branch's decision additions: %w", err))
+	}
 	e.prepareResume(ctx, run, workDir)
 	if rec, err := loadRunDecisions(e.db, run.ID); err != nil {
 		return e.failRun(run, repo, err)
@@ -310,6 +313,15 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		skipRemaining, err := e.executeStep(ctx, step, sr, run, repo, workDir, logDir, state)
 		if err != nil {
 			return e.failRun(run, repo, err, ctx)
+		}
+		if step.Name() == types.StepIntent {
+			// The intent step may have added decisions: the audit copy shows
+			// the list every later step reads.
+			if rec, err := loadRunDecisions(e.db, run.ID); err != nil {
+				return e.failRun(run, repo, err, ctx)
+			} else {
+				WriteDecisionsEvidence(e.runEvidenceDir(run.ID), rec)
+			}
 		}
 		if step.Name() == types.StepRebase {
 			e.confirmResume(ctx, run, workDir)
@@ -792,16 +804,6 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		// bug that let an authoritative intent be demoted to an ignorable hint.
 		if run.IntentSource != nil {
 			userIntentSource = *run.IntentSource
-		}
-		// The intent step's reconciliation with the captured conversation
-		// supersedes the dispatch text for every later step. runs.intent keeps
-		// the dispatch text, so a rerun inherits that and reconciles again.
-		if userIntent != "" {
-			if rec, err := e.db.GetIntentReconciliation(run.ID); err != nil {
-				slog.Warn("failed to read intent reconciliation", "run_id", run.ID, "error", err)
-			} else if rec != nil && strings.TrimSpace(rec.ReconciledIntent) != "" {
-				userIntent = rec.ReconciledIntent
-			}
 		}
 	}
 	runDecisions, err := loadRunDecisions(e.db, run.ID)
@@ -2074,11 +2076,37 @@ func (e *Executor) confirmResume(ctx context.Context, run *db.Run, workDir strin
 		e.resume = nil
 		return
 	}
+	// The intent step ran after prepareResume took the decisions facts, and
+	// may have added decisions: what is owed is taken again from the list the
+	// later steps read.
+	if reason := e.refreshResumeDecisions(run); reason != "" {
+		slog.Info("not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID, "reason", reason)
+		e.resume = nil
+		return
+	}
 	e.resume.PrevEvidenceDir = e.runEvidenceDir(e.resume.FromRunID)
 	if err := e.db.SetRunResumedFrom(run.ID, e.resume.FromRunID, e.resume.decisionsCheckedRunID); err != nil {
 		slog.Warn("failed to record resumed-from run", "run_id", run.ID, "error", err)
 	}
 	e.resumeConfirmed = true
+}
+
+// refreshResumeDecisions re-takes the resume's decisions facts from the list as
+// it stands now. reason is non-empty when they cannot be read, and the run
+// then validates everything.
+func (e *Executor) refreshResumeDecisions(run *db.Run) string {
+	prev, err := e.db.GetRun(e.resume.FromRunID)
+	if err != nil || prev == nil {
+		return fmt.Sprintf("previous run %s unreadable: %v", e.resume.FromRunID, err)
+	}
+	facts, err := e.db.GetRunResumeFacts(prev.ID)
+	if err != nil || facts == nil {
+		return fmt.Sprintf("previous run %s recorded no resume facts", prev.ID)
+	}
+	if err := resumeDecisions(e.db, e.resume, prev, run, facts); err != nil {
+		return fmt.Sprintf("decisions unreadable: %v", err)
+	}
+	return ""
 }
 
 // confirmedResume is what a step sees: the resume only once this run's base
