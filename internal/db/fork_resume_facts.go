@@ -37,6 +37,16 @@ func migrateForkResumeFacts(sqlDB *sql.DB) error {
 	if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN decisions_checked_run_id TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
 		return err
 	}
+	// certified_head_sha: the head this run's own Review passed cleanly,
+	// moved to the head after the run's Document commit once Document
+	// completes, so a later run on any branch continues from it
+	// (pipeline.evaluateCertifiedResume). resume_note: what this run
+	// continued from and reviews, or why it did not, for axi status.
+	for _, col := range []string{"certified_head_sha", "resume_note"} {
+		if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -55,6 +65,11 @@ type RunResumeFacts struct {
 	// DecisionsCheckedRunID is set with ResumedFromRunID, or "" when no
 	// review had checked any decision.
 	DecisionsCheckedRunID string
+	// CertifiedHead is the head the run's Review passed cleanly, or the head
+	// after its Document commit; "" when its Review did not pass.
+	CertifiedHead string
+	// ResumeNote says what the run continued from and reviews, or why not.
+	ResumeNote string
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
@@ -84,6 +99,59 @@ func (d *DB) SetRunResumedFrom(runID, fromRunID, decisionsCheckedRunID string) e
 		return fmt.Errorf("record resumed-from run: %w", err)
 	}
 	return nil
+}
+
+// SetRunCertifiedHead records the head the run's Review passed cleanly.
+func (d *DB) SetRunCertifiedHead(runID, head string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET certified_head_sha = ? WHERE run_id = ?`, head, runID); err != nil {
+		return fmt.Errorf("record certified head: %w", err)
+	}
+	return nil
+}
+
+// AdvanceRunCertifiedHead moves a certified run's head to the one after its
+// Document commit. A run whose Review did not pass stays uncertified.
+func (d *DB) AdvanceRunCertifiedHead(runID, head string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET certified_head_sha = ? WHERE run_id = ? AND certified_head_sha != ''`, head, runID); err != nil {
+		return fmt.Errorf("advance certified head: %w", err)
+	}
+	return nil
+}
+
+// SetRunResumeNote records what the run continued from, or why it did not.
+func (d *DB) SetRunResumeNote(runID, note string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resume_note = ? WHERE run_id = ?`, note, runID); err != nil {
+		return fmt.Errorf("record resume note: %w", err)
+	}
+	return nil
+}
+
+// CertifiedRun is a run whose Review passed, and the head it certified.
+type CertifiedRun struct {
+	RunID string
+	Head  string
+}
+
+// CertifiedRuns lists the repository's certified runs other than excludeRunID,
+// newest first, at most limit.
+func (d *DB) CertifiedRuns(repoID, excludeRunID string, limit int) ([]CertifiedRun, error) {
+	rows, err := d.sql.Query(`
+SELECT f.run_id, f.certified_head_sha FROM run_resume_facts f JOIN runs r ON r.id = f.run_id
+ WHERE r.repo_id = ? AND r.id != ? AND f.certified_head_sha != ''
+ ORDER BY r.id DESC LIMIT ?`, repoID, excludeRunID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list certified runs: %w", err)
+	}
+	defer rows.Close()
+	var out []CertifiedRun
+	for rows.Next() {
+		var c CertifiedRun
+		if err := rows.Scan(&c.RunID, &c.Head); err != nil {
+			return nil, fmt.Errorf("list certified runs: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // SetRunInterruptedStep records the step a network drop or a daemon restart
@@ -119,8 +187,8 @@ UPDATE run_resume_facts SET interrupted_step = (
 func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
-		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, decisions_checked_run_id FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.DecisionsCheckedRunID)
+		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, decisions_checked_run_id, certified_head_sha, resume_note FROM run_resume_facts WHERE run_id = ?`, runID,
+	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.DecisionsCheckedRunID, &f.CertifiedHead, &f.ResumeNote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

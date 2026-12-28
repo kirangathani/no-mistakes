@@ -51,11 +51,21 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// review covers the whole change again, keeping the interrupted
 	// attempt's journal (agent_progress.go). Scoping it to the empty fix
 	// would approve a head nobody reviewed.
+	//
+	// A run continuing from a head whose review passed (Resume.Certified)
+	// reviews only the commits after it the same way.
 	fixCommitReview := sctx.Resume.StepRan(types.StepReview) && sctx.Resume.InterruptedStep == ""
 	branchBaseSHA := baseSHA
+	if sctx.ResumeNote != "" {
+		sctx.Log(sctx.ResumeNote)
+	}
 	if fixCommitReview {
 		baseSHA = sctx.Resume.PrevHead
-		sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		if sctx.Resume.Certified {
+			sctx.Log(fmt.Sprintf("continuing from run %s: reviewing only the commit(s) after %s, the head its review passed", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		} else {
+			sctx.Log(fmt.Sprintf("resuming run %s: reviewing only the fix commit(s) after %s", sctx.Resume.FromRunID, shortSHA(baseSHA)))
+		}
 	}
 	branch := sctx.Run.Branch
 	ignorePatterns := "none"
@@ -66,6 +76,9 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	reviewScope := fmt.Sprintf("branch changes between %s and %s", baseSHA, sctx.Run.HeadSHA)
 	if fixCommitReview {
 		reviewScope = fmt.Sprintf("the coding agent's fix commit(s) between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		if sctx.Resume.Certified {
+			reviewScope = fmt.Sprintf("the commit(s) added since the reviewed head, between %s and %s", baseSHA, sctx.Run.HeadSHA)
+		}
 		if len(sctx.Resume.MergeCommits) > 0 {
 			reviewScope += "; for each merge of the base, only its conflict resolution"
 		}
@@ -119,7 +132,8 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// Changed decisions are checked against the whole branch, so a fix with
 	// nothing reviewable of its own still needs the turn.
 	decisionsOwed := fixCommitReview && sctx.Resume.OwesDecisionsCheck()
-	if len(reviewable) == 0 && !decisionsOwed {
+	intentOwed := fixCommitReview && sctx.Resume.OwesIntentCheck()
+	if len(reviewable) == 0 && !decisionsOwed && !intentOwed {
 		sctx.Log("no changes to review")
 		noChangeFindings := Findings{
 			RiskLevel:     "low",
@@ -159,6 +173,9 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if len(judged) > 0 && sctx.Resume.OwesDecisionsCheck() {
 		decisionsOwed = true
 	}
+	if len(judged) > 0 && sctx.Resume.OwesIntentCheck() {
+		intentOwed = true
+	}
 
 	// The review turn (initial and every post-fix rereview) carries the intent
 	// conformance obligation: when the intent is authoritative acceptance
@@ -181,7 +198,7 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed)
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + fixCommitReviewClause(sctx, fixCommitReview) + userIntentPromptSection(sctx) + decisionsPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction + browserCoverageReviewClause(sctx) + reviewJournalSection(journal, judged, reviewable) + decisionsReviewClause(sctx, branchBaseSHA, decisionsOwed) + intentReviewClause(sctx, branchBaseSHA, intentOwed)
 
 	// Path-scoped repository review guidance, taken from the trusted
 	// default-branch config copy (regardless of allow_repo_commands) so a pushed
@@ -476,8 +493,8 @@ Risk assessment (after listing all findings):
 			return nil, err
 		}
 		findings = completed
-		if decisionsOwed {
-			// The decisions check reads files outside this review's scope;
+		if decisionsOwed || intentOwed {
+			// The decisions and task-text checks read files outside this review's scope;
 			// one listed here is expected, and must not fail the coverage gate.
 			findings.ReviewedPaths = inScopeReviewedPaths(findings.ReviewedPaths, reviewable)
 		}
@@ -913,14 +930,18 @@ func fixCommitReviewClause(sctx *pipeline.StepContext, fixCommitReview bool) str
 	if !fixCommitReview {
 		return ""
 	}
-	return fmt.Sprintf(`
+	lead := fmt.Sprintf("- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.", sctx.Resume.FromRunID, sctx.Resume.PrevHead)
+	if sctx.Resume.Certified {
+		lead = fmt.Sprintf("- This run continues from run %s, whose review passed at %s. Review ONLY the commit(s) after %s; the code up to it already passed review.", sctx.Resume.FromRunID, sctx.Resume.PrevHead, sctx.Resume.PrevHead)
+	}
+	return `
 
 Fix-commit review:
-- This run resumes run %s after the coding agent's fix. Review ONLY the commit(s) after %s; the rest of the change was reviewed in that run.
+` + lead + `
 - Report only problems these commits introduce or cause, including breakage in code that calls, or is called by, what they changed.
 - Never report pre-existing issues elsewhere in the change or the codebase.
 - The previous review's findings are history (the superseded review rounds above): re-raise one only if these commits fail to fix it or reintroduce it.
-`, sctx.Resume.FromRunID, sctx.Resume.PrevHead) + mergeCommitReviewClause(sctx)
+` + mergeCommitReviewClause(sctx)
 }
 
 // mergeCommitReviewClause scopes the review of a fix that merged the base

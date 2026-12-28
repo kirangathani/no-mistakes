@@ -133,6 +133,8 @@ type runView struct {
 	// genuinely green run in agent-facing output.
 	CIOverrideReason   string
 	TestOverrideReason string
+	// Resume is what the run continued from and reviews, or why it did not.
+	Resume string
 }
 
 func runViewFromIPC(r *ipc.RunInfo) runView {
@@ -146,6 +148,7 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 		AwaitingAgentSince: r.AwaitingAgentSince,
 		CIOverrideReason:   r.CIOverrideReason,
 		TestOverrideReason: r.TestOverrideReason,
+		Resume:             r.Resume,
 		PiProfile:          r.PiProfile,
 		VerificationPlan:   r.VerificationPlan,
 	}
@@ -481,6 +484,9 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 	fields = append(fields, toon.Field{Key: "head_sha", Value: rv.HeadSHA})
 	if rv.TestOverrideReason != "" {
 		fields = append(fields, toon.Field{Key: "test_override_reason", Value: rv.TestOverrideReason})
+	}
+	if rv.Resume != "" {
+		fields = append(fields, toon.Field{Key: "resume", Value: rv.Resume})
 	}
 	if p := rv.VerificationPlan; p != nil {
 		fields = append(fields, toon.Field{Key: "verification_plan", Value: toon.NewObject(

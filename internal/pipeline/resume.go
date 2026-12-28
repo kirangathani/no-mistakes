@@ -59,6 +59,26 @@ type ResumeContext struct {
 	DecisionsDiff decisions.Diff
 	// decisionsCheckedRunID is that run, or "" when no review checked any.
 	decisionsCheckedRunID string
+	// Certified is set when FromRunID is the run whose Review passed cleanly
+	// at PrevHead (evaluateCertifiedResume), on this branch or another, and
+	// whatever that run did after: published, went green, failed later, or
+	// was cancelled. Its base check's tip is then no identity fact: the base
+	// moves while a PR is open or once it merges, and nothing carried from a
+	// passed review depends on it (confirmResumeScope).
+	Certified bool
+	// IntentChanged is set when the run's task text (--intent) differs from
+	// the previous run's: a step that reads it is then never carried over.
+	IntentChanged bool
+	// IntentOwed is set when the task text differs from the one a review last
+	// checked: the review checks the whole branch against it, as it does
+	// changed decisions.
+	IntentOwed bool
+}
+
+// OwesIntentCheck reports whether the review must check the whole branch
+// against a task text no review has checked it against.
+func (r *ResumeContext) OwesIntentCheck() bool {
+	return r != nil && r.IntentOwed
 }
 
 // OwesDecisionsCheck reports whether the review must check the whole branch
@@ -129,20 +149,14 @@ func trustedConfigIdentity(ctx context.Context, workDir, trustedSHA string) stri
 }
 
 // evaluateResume applies the fence. It returns a ResumeContext only when every
-// condition holds; otherwise the reason names the first that failed, and the
-// run validates everything:
-//   - resume_after_fix is on;
-//   - the previous run on the branch ended without publishing anything;
-//   - this run's head strictly descends from the head the previous run
-//     validated, so every added commit is the coding agent's - or equals it,
-//     when a network drop or daemon restart interrupted that run (NM-I3);
-//   - the trusted config (its content, trustedConfigIdentity), intent
-//     (exactly), PR base, and skips are unchanged - the decisions may differ;
-//   - the fix's first-parent history starts at that head, and every merge on
-//     it has exactly two parents;
-//   - the previous run passed its base check (its base tip is recorded) and
-//     got past it; the executor separately requires this run's base check to
-//     see the same base tip, or one the fix merged (confirmResumeScope).
+// condition holds for one of two sources; otherwise the reason names the first
+// that failed for each, and the run validates everything.
+//
+// The previous run on the branch is resumed as the coding agent's fix
+// (evaluateFixResume) when it failed or was cancelled without publishing and
+// its Review did not pass cleanly, or when it was cut short on this same head
+// (NM-I3). Otherwise the run continues from the nearest head a Review passed in
+// this repository (evaluateCertifiedResume).
 func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, trustedConfig, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
 	if !cfgResume {
 		return nil, "resume_after_fix is off"
@@ -151,15 +165,62 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 	if err != nil {
 		return nil, fmt.Sprintf("previous run unreadable: %v", err)
 	}
-	if prev == nil {
-		return nil, "no previous run on this branch"
+	fixReason := ""
+	if prev != nil && fixSourceApplies(database, prev, run) {
+		resume, reason := evaluateFixResume(ctx, database, trustedConfig, skipsJSON, prev, run, workDir)
+		if resume != nil {
+			return resume, ""
+		}
+		fixReason = reason
 	}
+	resume, reason := evaluateCertifiedResume(ctx, database, trustedConfig, skipsJSON, run, workDir)
+	if resume != nil {
+		return resume, ""
+	}
+	if fixReason != "" {
+		return nil, fixReason + "; " + reason
+	}
+	return nil, reason
+}
+
+// fixSourceApplies reports whether the previous run is resumed as the coding
+// agent's fix. Both conditions #11 put on it stay here, where they protect
+// something:
+//   - unpublished: a run cut short on the same head carries every step it
+//     finished, so a published run's Push and PR would be carried without
+//     this run publishing anything (carryInterruptedRunStep);
+//   - failed or cancelled: a pending or running run's steps are still moving.
+//
+// A previous run whose Review passed cleanly is left to the certified source
+// unless it was interrupted on this same head.
+func fixSourceApplies(database *db.DB, prev, run *db.Run) bool {
 	if prev.Status != types.RunFailed && prev.Status != types.RunCancelled {
-		return nil, fmt.Sprintf("previous run %s is %s", prev.ID, prev.Status)
+		return false
 	}
 	if prev.LastPushedSHA != nil && *prev.LastPushedSHA != "" {
-		return nil, fmt.Sprintf("previous run %s published", prev.ID)
+		return false
 	}
+	if prev.HeadSHA == run.HeadSHA {
+		return true
+	}
+	facts, err := database.GetRunResumeFacts(prev.ID)
+	return err != nil || facts == nil || facts.CertifiedHead == ""
+}
+
+// evaluateFixResume is the fence for the coding agent's fix of the previous
+// run:
+//   - this run's head strictly descends from the head the previous run
+//     validated, so every added commit is the coding agent's - or equals it,
+//     when a network drop or daemon restart interrupted that run (NM-I3);
+//   - the trusted config (its content, trustedConfigIdentity), PR base, and
+//     skips are unchanged - the task text and decisions may differ, and the
+//     review then checks the whole branch against what changed;
+//   - the fix's first-parent history starts at that head, and every merge on
+//     it has exactly two parents;
+//   - the previous run passed its base check (its base tip is recorded) and
+//     got past it; the executor separately requires this run's base check to
+//     see the same base tip, or one the fix merged (confirmResumeScope).
+func evaluateFixResume(ctx context.Context, database *db.DB, trustedConfig, skipsJSON string, prev, run *db.Run, workDir string) (*ResumeContext, string) {
 	if prev.HeadSHA == "" {
 		return nil, "no new commit since the previous run"
 	}
@@ -185,30 +246,17 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 			return nil, reason
 		}
 	}
-	if trustedConfig == "" || facts.TrustedConfig != trustedConfig {
-		return nil, "trusted config changed"
-	}
-	if facts.SkipsJSON != skipsJSON {
-		return nil, "skips changed"
-	}
-	if stringValue(prev.Intent) != stringValue(run.Intent) {
-		return nil, "intent changed"
-	}
-	if stringValue(prev.PRBaseBranch) != stringValue(run.PRBaseBranch) {
-		return nil, "PR base changed"
+	if reason := sameInputs(trustedConfig, skipsJSON, facts, prev, run); reason != "" {
+		return nil, reason
 	}
 	if facts.BaseTipSHA == "" {
 		return nil, fmt.Sprintf("previous run %s never passed its base check", prev.ID)
 	}
-	steps, err := database.GetStepsByRun(prev.ID)
+	resume, err := newResume(database, prev, prev.HeadSHA, facts, merges)
 	if err != nil {
-		return nil, fmt.Sprintf("previous run steps unreadable: %v", err)
+		return nil, err.Error()
 	}
-	byName := make(map[types.StepName]*db.StepResult, len(steps))
-	for _, step := range steps {
-		byName[step.StepName] = step
-	}
-	resume := &ResumeContext{FromRunID: prev.ID, PrevHead: prev.HeadSHA, BaseTip: facts.BaseTipSHA, Steps: byName, MergeCommits: merges, InterruptedStep: interrupted}
+	resume.InterruptedStep = interrupted
 	if !resume.StepPassed(types.StepRebase) {
 		return nil, fmt.Sprintf("previous run %s did not pass its base check", prev.ID)
 	}
@@ -216,6 +264,142 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 		return nil, fmt.Sprintf("decisions unreadable: %v", err)
 	}
 	return resume, ""
+}
+
+// maxCertifiedCandidates bounds the certified heads one run considers.
+// ponytail: newest 500 by run ID; an older reviewed head is reviewed again.
+const maxCertifiedCandidates = 500
+
+// evaluateCertifiedResume continues from the nearest head a Review passed
+// cleanly in this repository, on any branch, whatever its run did after. The
+// head is found by commit (an ancestor of this run's head that the daemon
+// recorded as certified), never by a branch name or a claim. Its fence:
+//   - this run's head strictly descends from it, its first-parent history
+//     starts there, and every merge on it has exactly two parents, so a
+//     rewritten history or code copied without its commits is reviewed in
+//     full;
+//   - the trusted config's content, PR base, and skips are unchanged; the
+//     task text and decisions may differ, and the review then checks the
+//     whole branch against what changed;
+//   - that run passed its base check; the executor separately requires every
+//     merge to bring in nothing but the base (confirmResumeScope).
+func evaluateCertifiedResume(ctx context.Context, database *db.DB, trustedConfig, skipsJSON string, run *db.Run, workDir string) (*ResumeContext, string) {
+	candidates, err := database.CertifiedRuns(run.RepoID, run.ID, maxCertifiedCandidates)
+	if err != nil {
+		return nil, fmt.Sprintf("reviewed heads unreadable: %v", err)
+	}
+	var best *db.CertifiedRun
+	bestDistance := -1
+	seen := map[string]bool{}
+	for i := range candidates {
+		c := &candidates[i]
+		if seen[c.Head] || c.Head == run.HeadSHA {
+			continue
+		}
+		seen[c.Head] = true
+		if !isAncestorOf(ctx, workDir, c.Head, run.HeadSHA) {
+			continue
+		}
+		out, err := git.Run(ctx, workDir, "rev-list", "--count", c.Head+".."+run.HeadSHA)
+		if err != nil {
+			continue
+		}
+		var distance int
+		if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d", &distance); err != nil {
+			continue
+		}
+		// Candidates are newest first, so a tie keeps the newest run.
+		if bestDistance < 0 || distance < bestDistance {
+			best, bestDistance = c, distance
+		}
+	}
+	if best == nil {
+		return nil, "no head a review passed in this repository is an ancestor of this head"
+	}
+	prev, err := database.GetRun(best.RunID)
+	if err != nil || prev == nil {
+		return nil, fmt.Sprintf("run %s unreadable: %v", best.RunID, err)
+	}
+	facts, err := database.GetRunResumeFacts(prev.ID)
+	if err != nil || facts == nil {
+		return nil, fmt.Sprintf("run %s recorded no resume facts", prev.ID)
+	}
+	merges, reason := fixMergeCommits(ctx, workDir, best.Head, run.HeadSHA)
+	if reason != "" {
+		return nil, fmt.Sprintf("continuing from run %s at %s: %s", prev.ID, shortHead(best.Head), reason)
+	}
+	if reason := sameInputs(trustedConfig, skipsJSON, facts, prev, run); reason != "" {
+		return nil, fmt.Sprintf("continuing from run %s at %s: %s", prev.ID, shortHead(best.Head), reason)
+	}
+	if facts.BaseTipSHA == "" {
+		return nil, fmt.Sprintf("run %s never passed its base check", prev.ID)
+	}
+	resume, err := newResume(database, prev, best.Head, facts, merges)
+	if err != nil {
+		return nil, err.Error()
+	}
+	resume.Certified = true
+	if err := resumeDecisions(database, resume, prev, run, facts); err != nil {
+		return nil, fmt.Sprintf("decisions unreadable: %v", err)
+	}
+	return resume, ""
+}
+
+// sameInputs checks the inputs both sources require unchanged.
+func sameInputs(trustedConfig, skipsJSON string, facts *db.RunResumeFacts, prev, run *db.Run) string {
+	if trustedConfig == "" || facts.TrustedConfig != trustedConfig {
+		return "trusted config changed"
+	}
+	if facts.SkipsJSON != skipsJSON {
+		return "skips changed"
+	}
+	if stringValue(prev.PRBaseBranch) != stringValue(run.PRBaseBranch) {
+		return "PR base changed"
+	}
+	return ""
+}
+
+func newResume(database *db.DB, prev *db.Run, head string, facts *db.RunResumeFacts, merges []string) (*ResumeContext, error) {
+	steps, err := database.GetStepsByRun(prev.ID)
+	if err != nil {
+		return nil, fmt.Errorf("previous run steps unreadable: %v", err)
+	}
+	byName := make(map[types.StepName]*db.StepResult, len(steps))
+	for _, step := range steps {
+		byName[step.StepName] = step
+	}
+	return &ResumeContext{FromRunID: prev.ID, PrevHead: head, BaseTip: facts.BaseTipSHA, Steps: byName, MergeCommits: merges}, nil
+}
+
+func shortHead(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// Note says what a confirmed resume continues from and what its review
+// covers, for the run log and axi status.
+func (r *ResumeContext) Note(head string) string {
+	var b strings.Builder
+	switch {
+	case r.InterruptedStep != "":
+		fmt.Fprintf(&b, "continued from run %s, interrupted at %s on this same head %s", r.FromRunID, r.InterruptedStep, shortHead(head))
+	case r.Certified:
+		fmt.Fprintf(&b, "continued from run %s, whose review passed at %s; reviewing the commits %s..%s", r.FromRunID, shortHead(r.PrevHead), shortHead(r.PrevHead), shortHead(head))
+	default:
+		fmt.Fprintf(&b, "continued from run %s at %s (the coding agent's fix); reviewing the commits %s..%s", r.FromRunID, shortHead(r.PrevHead), shortHead(r.PrevHead), shortHead(head))
+	}
+	if len(r.MergeCommits) > 0 {
+		fmt.Fprintf(&b, "; %d merge(s) of the base reviewed by their conflict resolution only", len(r.MergeCommits))
+	}
+	if r.OwesDecisionsCheck() {
+		b.WriteString("; the whole branch is checked against the changed decisions")
+	}
+	if r.OwesIntentCheck() {
+		b.WriteString("; the whole branch is checked against the new task text")
+	}
+	return b.String()
 }
 
 func stringValue(p *string) string {
@@ -254,16 +438,18 @@ func fixMergeCommits(ctx context.Context, workDir, prevHead, head string) (merge
 }
 
 // confirmResumeScope is the second half of the fence, run once this run's
-// base check has fetched the base and recorded its tip. A base tip other than
-// the one the previous run verified is accepted only when the fix merged it:
-// the head contains it and the fix has a merge (NM-F3). Every merge's second
+// base check has fetched the base and recorded its tip. For the coding agent's
+// fix, a base tip other than the one the previous run verified is accepted
+// only when the fix merged it: the head contains it and the fix has a merge
+// (NM-F3). A certified source takes any base tip: its review passed, and the
+// base moving under an open or merged PR changes nothing it covered. Every merge's second
 // parent must be in the base, so a merge can bring in nothing but the base.
 // On success it sets ScopeFiles; reason names the first failure otherwise.
 func confirmResumeScope(ctx context.Context, workDir string, r *ResumeContext, baseTip, head string) string {
 	if baseTip == "" {
 		return "this run's base check recorded no base tip"
 	}
-	if baseTip != r.BaseTip {
+	if baseTip != r.BaseTip && !r.Certified {
 		if len(r.MergeCommits) == 0 {
 			return "base moved and the fix did not merge it"
 		}
