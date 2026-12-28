@@ -144,6 +144,10 @@ func newDaemonNotifyPushCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			overridesID, err := parseMainTestOverridesPushOptions(pushOptions)
+			if err != nil {
+				return err
+			}
 			reconciledPreviousHead, err := parseReconciledPreviousHeadPushOptions(pushOptions)
 			if err != nil {
 				return err
@@ -181,6 +185,7 @@ func newDaemonNotifyPushCmd() *cobra.Command {
 				PiProfile:              piProfile,
 				VerificationPlanID:     verificationPlanID,
 				DecisionsID:            decisionsID,
+				MainTestOverridesID:    overridesID,
 				ReconciledPreviousHead: reconciledPreviousHead,
 			}, &result)
 		},

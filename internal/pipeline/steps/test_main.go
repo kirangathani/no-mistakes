@@ -38,10 +38,6 @@ import (
 // testReportEnv names the file commands.test_main writes its report to.
 const testReportEnv = "NO_MISTAKES_TEST_REPORT"
 
-// maxMainTestFindings bounds the old tests the findings payload carries; the
-// whole record is in the run's main-test record.
-const maxMainTestFindings = 200
-
 type oldFile struct {
 	path, branchPath     string
 	mainBlob, branchBlob string
@@ -618,10 +614,8 @@ func addMainTestFindings(r *testRun, rec *maintests.Record) {
 	counts := map[string]int{}
 	for _, t := range rec.Tests {
 		counts[t.Status]++
-		if t.Status != maintests.StatusPass && len(r.findings.MainTests) < maxMainTestFindings {
-			r.findings.MainTests = append(r.findings.MainTests, t)
-		}
 	}
+	r.findings.MainTests = maintests.Notable(rec)
 	summary := "Main's old tests: " + rec.Note
 	if rec.Note == "" {
 		var parts []string

@@ -80,8 +80,11 @@ type PushReceivedParams struct {
 	VerificationPlanID string `json:"verification_plan_id,omitempty"`
 	// DecisionsID names the `axi run --decisions` capture this push starts
 	// its run with (internal/decisions); empty when the flag was not given.
-	DecisionsID string              `json:"decisions_id,omitempty"`
-	PiProfile   *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	DecisionsID string `json:"decisions_id,omitempty"`
+	// MainTestOverridesID names the `axi run --main-test-overrides` capture
+	// (internal/maintests); empty when the flag was not given.
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 	// Gate is the absolute path to the gate bare repo.
 	Gate                 string           `json:"gate"`
 	Ref                  string           `json:"ref"`
@@ -107,9 +110,10 @@ type PushReceivedParams struct {
 // branch head. The daemon checks the gate while holding the branch lock, so a
 // caller never receives a proof for a drifting creation context.
 type StartFreshRunParams struct {
-	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
-	DecisionsID        string              `json:"decisions_id,omitempty"`
-	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	VerificationPlanID  string              `json:"verification_plan_id,omitempty"`
+	DecisionsID         string              `json:"decisions_id,omitempty"`
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	RepoID               string           `json:"repo_id"`
 	Branch               string           `json:"branch"`
@@ -217,8 +221,11 @@ type GetActiveRunParams struct {
 // the daemon inherits authoritative intent from the selected prior run or
 // leaves the new run to perform fresh inference.
 type RerunParams struct {
-	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
-	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	VerificationPlanID string `json:"verification_plan_id,omitempty"`
+	// MainTestOverridesID names this rerun's `--main-test-overrides` capture;
+	// empty inherits the selected run's overrides.
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	RepoID        string           `json:"repo_id"`
 	Branch        string           `json:"branch"`

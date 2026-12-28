@@ -262,3 +262,19 @@ func SortTests(tests []types.MainTest) {
 		return strings.Compare(a.Name, b.Name)
 	})
 }
+
+// MaxNotable bounds the old tests a findings payload carries; the whole
+// record is in the run's main-test record.
+const MaxNotable = 200
+
+// Notable are the record's tests that did not plainly pass, bounded, for the
+// Test step's findings.
+func Notable(rec *Record) []types.MainTest {
+	var out []types.MainTest
+	for _, t := range rec.Tests {
+		if t.Status != StatusPass && len(out) < MaxNotable {
+			out = append(out, t)
+		}
+	}
+	return out
+}
