@@ -163,8 +163,10 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		if err := applyMainTestOverrides(sctx, rec); err != nil {
 			return nil, err
 		}
+		// Best effort: a run with no stored record gets no direct route and
+		// `axi main-tests` reports none, so both fail toward running tests.
 		if err := saveMainTestRecord(sctx, rec); err != nil {
-			return nil, fmt.Errorf("record main's old tests: %w", err)
+			sctx.Log(fmt.Sprintf("warning: could not record main's old tests: %v", err))
 		}
 		addMainTestFindings(r, rec)
 		if len(rec.Uncovered()) > 0 {
