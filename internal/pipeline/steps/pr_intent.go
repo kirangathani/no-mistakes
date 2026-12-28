@@ -62,7 +62,7 @@ func prDecisionsSection(sctx *pipeline.StepContext) string {
 	}
 	supersededBy := sctx.Decisions.SupersededBy()
 	var b strings.Builder
-	b.WriteString("### Decisions\n\n")
+	b.WriteString("### Decisions\n\n" + strings.TrimSpace(laterStandsRule) + "\n\n")
 	for _, d := range sctx.Decisions.Items {
 		fmt.Fprintf(&b, "- `%s` (%s) %s\n", strings.ReplaceAll(oneLine(cleanIntentText(d.Key)), "`", "'"), decisionMeta(d, supersededBy), oneLine(cleanIntentText(d.Text)))
 	}

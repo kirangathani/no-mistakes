@@ -336,3 +336,42 @@ func TestConfirmResume_ADecisionAddedThisRunIsOwedAndKeepsTheFixCommitReview(t *
 		t.Fatal("the resumed review must stay a fix-commit review")
 	}
 }
+
+// An addition the caller handed back through --decisions and then withdrew
+// stays out: the branch's carried additions do not bring it back, while the
+// runs before the withdrawal keep the list they had.
+func TestLoadRunDecisions_AWithdrawnHandedBackAdditionStaysOut(t *testing.T) {
+	t.Parallel()
+	database, _, run1, repo := setupTest(t)
+	setDecisions(t, database, run1.ID, decs(dec("a", "A")))
+	if _, err := AppendDecisionAdditions(database, run1, []decisions.Decision{convAddition("conv-1", "B")}); err != nil {
+		t.Fatal(err)
+	}
+	next := func(body string) *db.Run {
+		t.Helper()
+		r, err := database.InsertRun(repo.ID, run1.Branch, "head", "base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setDecisions(t, database, r.ID, body)
+		if err := carryDecisionAdditions(database, r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	handedBack := (&decisions.Record{Items: []decisions.Decision{convAddition("conv-1", "B")}}).Encode()
+	run2 := next(decs(dec("a", "A")) + "\n" + string(handedBack)) // the caller took it into its record
+	run3 := next(decs(dec("a", "A")))                             // and then withdrew it
+	for _, tc := range []struct {
+		run  *db.Run
+		want string
+	}{{run1, "a,conv-1"}, {run2, "a,conv-1"}, {run3, "a"}} {
+		list, err := loadRunDecisions(database, tc.run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := keyString(list.Items); got != tc.want {
+			t.Fatalf("run %s list = %q, want %q", tc.run.ID, got, tc.want)
+		}
+	}
+}

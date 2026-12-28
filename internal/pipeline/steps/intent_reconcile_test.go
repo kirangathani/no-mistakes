@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
@@ -32,7 +33,7 @@ var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","sessi
 {"kind":"turn","role":"captain","text":"here is the bot token ` + slackToken + ` use it"}
 {"kind":"turn","role":"captain","text":"Planning done, marked done and signed","context":"At which moments should an experiment pin a snapshot?"}
 {"kind":"turn","role":"captain","text":"Push it when the tests pass."}
-{"kind":"turn","role":"captain","text":"Actually send the digest on Fridays, not Mondays."}
+{"kind":"turn","role":"captain","at":"2026-12-27T09:30:00+01:00","text":"Actually send the digest on Fridays, not Mondays."}
 `
 
 func addition(text string, turn int, quote string) reconcileAddition {
@@ -266,7 +267,7 @@ func TestIntentReconcile_AReversalKeepsBothAndMarksWhichStands(t *testing.T) {
 	section := decisionsPromptSection(f.sctx)
 	for _, want := range []string{
 		supersededRule,
-		"- [digest] (outcome: change, from gate, finding F1, superseded by [" + items[1].Key + "]: does not stand) Send the digest on Mondays",
+		"- [digest] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1, superseded by [" + items[1].Key + "]: does not stand) Send the digest on Mondays",
 		"supersedes [digest]) Send the digest on Fridays.",
 	} {
 		if !strings.Contains(section, want) {
@@ -333,8 +334,10 @@ func TestIntentReconcile_AChangedRecordReadsAgain(t *testing.T) {
 // answer, and an answer whose every addition is dropped all go on.
 func TestIntentReconcile_NoOutcomeParks(t *testing.T) {
 	for name, answer := range map[string]func(context.Context, agent.RunOpts) (*agent.Result, error){
-		"agent fails":       func(context.Context, agent.RunOpts) (*agent.Result, error) { return nil, os.ErrDeadlineExceeded },
-		"unreadable answer": func(context.Context, agent.RunOpts) (*agent.Result, error) { return &agent.Result{Output: []byte("nope")}, nil },
+		"agent fails": func(context.Context, agent.RunOpts) (*agent.Result, error) { return nil, os.ErrDeadlineExceeded },
+		"unreadable answer": func(context.Context, agent.RunOpts) (*agent.Result, error) {
+			return &agent.Result{Output: []byte("nope")}, nil
+		},
 		"all dropped": func(context.Context, agent.RunOpts) (*agent.Result, error) {
 			return &agent.Result{Output: reconcileAnswer(nil, addition("x", 9, "anything"))}, nil
 		},
@@ -399,7 +402,7 @@ func TestIntentReconcile_AnAddedDecisionReachesReviewDocumentAndThePR(t *testing
 	}
 	f.sctx.Config = &config.Config{}
 	pr := publicPRIntent(f.sctx)
-	for _, want := range []string{reconcileDispatch, "### Decisions", "- `digest` (outcome: change, from gate, finding F1) Send the digest on Mondays", line} {
+	for _, want := range []string{reconcileDispatch, "### Decisions", "- `digest` (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1) Send the digest on Mondays", line} {
 		if !strings.Contains(pr, want) {
 			t.Fatalf("PR intent lacks %q:\n%s", want, pr)
 		}
@@ -407,5 +410,78 @@ func TestIntentReconcile_AnAddedDecisionReachesReviewDocumentAndThePR(t *testing
 	f.sctx.Run.OmitIntent = true
 	if publicPRIntent(f.sctx) != "" {
 		t.Fatal("the decisions must never publish when the intent does not")
+	}
+}
+
+// An addition is dated by the turn it quotes when that turn has a time, in UTC,
+// and otherwise by the pass. Every rendered decision shows its time, and every
+// reader is told the later of two conflicting standing decisions stands.
+func TestIntentReconcile_AnAdditionTakesItsTurnsTime(t *testing.T) {
+	reverse := addition("Send the digest on Fridays.", 7, "send the digest on Fridays, not Mondays")
+	reverse.Supersedes = "digest"
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t,
+		reverse,
+		addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking"),
+	))
+	f.record(t, decisionLine("digest", "Send the digest on Mondays"))
+	start := time.Now().UTC().Add(-time.Second)
+	f.execute(t)
+	f.load(t)
+	items := f.sctx.Decisions.Items
+	if len(items) != 3 || items[1].RecordedAt != "2026-12-27T08:30:00Z" {
+		t.Fatalf("list = %+v; the reversal must carry its turn's time in UTC", items)
+	}
+	if at, err := time.Parse(time.RFC3339, items[2].RecordedAt); err != nil || at.Before(start.Truncate(time.Second)) {
+		t.Fatalf("an undated turn's addition has recorded_at %q, want the pass's time", items[2].RecordedAt)
+	}
+	section := decisionsPromptSection(f.sctx)
+	for _, want := range []string{
+		"Where two standing decisions conflict and neither supersedes the other, the one recorded later stands.",
+		"- [digest] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1,",
+		"from intent-conversation, recorded 2026-12-27T08:30:00Z,",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("decisions section lacks %q:\n%s", want, section)
+		}
+	}
+	f.sctx.Config, f.sctx.UserIntent = &config.Config{}, reconcileDispatch
+	if pr := publicPRIntent(f.sctx); !strings.Contains(pr, "recorded 2026-12-27T08:30:00Z") || !strings.Contains(pr, "the one recorded later stands") {
+		t.Fatalf("the PR decisions list lacks the times or the rule:\n%s", pr)
+	}
+}
+
+// A decision the caller withdrew from its record is not added again, whether
+// the agent proposes it with the same quote or the same words.
+func TestIntentReconcile_AWithdrawnDecisionIsNotAddedAgain(t *testing.T) {
+	cli := addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking")
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, cli))
+	f.record(t)
+	f.execute(t)
+	f.load(t)
+	handedBack := string(f.sctx.Decisions.Encode())
+
+	f.nextRun(t)
+	f.record(t, strings.Split(strings.TrimSpace(handedBack), "\n")...) // the caller takes it
+	f.nextRun(t)
+	f.record(t) // and withdraws it
+	f.convIn += `{"kind":"turn","role":"captain","text":"Also the daily sync."}` + "\n"
+	f.capture(t, f.sctx.Run.HeadSHA)
+	reworded := addition("Marking also works from the CLI.", 2, "the CLI command for marking")
+	reworded.Text = "Entries can also be marked from the CLI."
+	f.agent.runFn = func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		if !strings.Contains(opts.Prompt, "-----BEGIN WITHDRAWN DECISIONS-----") {
+			t.Error("the reconciler was not told what the caller withdrew")
+		}
+		return &agent.Result{Output: reconcileAnswer(t, cli, reworded)}, nil
+	}
+	f.execute(t)
+	f.load(t)
+	if len(f.sctx.Decisions.Items) != 0 {
+		t.Fatalf("a withdrawn decision came back: %+v", f.sctx.Decisions.Items)
+	}
+	for _, want := range []string{`addition 1 ("Entries can also be marked from the CLI.") was withdrawn from the decisions record`, `addition 2 ("Entries can also be marked from the CLI.") was withdrawn from the decisions record`} {
+		if !strings.Contains(f.log(), "dropped: "+want) {
+			t.Fatalf("log lacks %q:\n%s", want, f.log())
+		}
 	}
 }

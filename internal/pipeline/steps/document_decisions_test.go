@@ -26,8 +26,8 @@ func TestDocumentPrompt_CarriesTheOneDecisionsList(t *testing.T) {
 	}})
 	p := (&DocumentStep{}).buildPrompt(sctx, baseSHA, "none")
 	for _, want := range []string{
-		"- [codes] (outcome: change, from gate, finding F1, superseded by [conv-1]: does not stand) Keep the error codes",
-		`- [conv-1] (outcome: change, from intent-conversation, found in the conversation: captain said "make the codes strings", supersedes [codes]) Error codes become strings`,
+		"- [codes] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1, superseded by [conv-1]: does not stand) Keep the error codes",
+		`- [conv-1] (outcome: change, from intent-conversation, recorded 2026-12-28T10:00:00Z, found in the conversation: captain said "make the codes strings", supersedes [codes]) Error codes become strings`,
 		"4. Record settled decisions",
 		"A decision marked superseded does not stand and is not recorded",
 		"When the owner is AGENTS.md or CLAUDE.md, do not edit it: report the missing or contradicted decision as a finding instead.",

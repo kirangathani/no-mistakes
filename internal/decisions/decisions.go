@@ -171,19 +171,47 @@ func (r *Record) Encode() []byte {
 	return b.Bytes()
 }
 
-// SupersededBy maps each key a later decision reverses to that decision's
-// key. A key absent from the map stands.
+// SupersededBy maps each key that does not stand to the key of the decision
+// that replaces it. A supersedes link holds only over an older statement: when
+// the decision it names was recorded later (the caller re-recorded that key
+// with a newer ruling), the named decision stands and the link's own decision
+// does not. A key absent from the map stands.
 func (r *Record) SupersededBy() map[string]string {
 	out := map[string]string{}
 	if r == nil {
 		return out
 	}
+	byKey := make(map[string]Decision, len(r.Items))
 	for _, d := range r.Items {
-		if d.Supersedes != "" {
-			out[d.Supersedes] = d.Key
+		byKey[d.Key] = d
+	}
+	replace := func(old, by Decision) {
+		if cur, ok := out[old.Key]; ok && !RecordedBefore(byKey[cur], by) {
+			return // an even later decision already replaces it
+		}
+		out[old.Key] = by.Key
+	}
+	for _, d := range r.Items {
+		target, ok := byKey[d.Supersedes]
+		if d.Supersedes == "" || !ok {
+			continue
+		}
+		if RecordedBefore(target, d) {
+			replace(target, d)
+		} else {
+			replace(d, target)
 		}
 	}
 	return out
+}
+
+// RecordedBefore reports whether a was recorded strictly before b. Parse
+// guarantees both times are RFC 3339; an unreadable one counts as the zero
+// time.
+func RecordedBefore(a, b Decision) bool {
+	ta, _ := time.Parse(time.RFC3339, a.RecordedAt)
+	tb, _ := time.Parse(time.RFC3339, b.RecordedAt)
+	return ta.Before(tb)
 }
 
 // Merge is the one list every step reads: the caller's record followed by the

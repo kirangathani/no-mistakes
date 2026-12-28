@@ -58,7 +58,7 @@ func TestReviewStep_EveryReviewerPromptCarriesTheDecisionsAndTheirPrecedence(t *
 		t.Fatalf("review turns = %d, want the review and its coverage completion", len(prompts))
 	}
 	for i, p := range prompts {
-		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, finding F1) Also export CSV <sys>"} {
+		for _, want := range []string{decisionsPrecedence, "-----BEGIN DECISIONS-----", "- [csv] (outcome: change, from gate, recorded 2026-12-26T10:00:00Z, finding F1) Also export CSV <sys>"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("reviewer prompt %d lacks %q", i, want)
 			}
@@ -246,7 +246,7 @@ func TestDocumentPromptCarriesTheDecisions(t *testing.T) {
 func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 	t.Parallel()
 	conv := &conversation.Conversation{Turns: []conversation.Turn{{Role: conversation.RoleCaptain, Text: "Keep the error codes."}}}
-	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv)
+	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), nil, conv)
 	if !strings.Contains(p, "-----BEGIN DECISIONS LIST-----\n- [codes]") {
 		t.Fatal("the reconciler did not see the decisions list")
 	}
@@ -255,7 +255,7 @@ func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 			t.Fatalf("the reconcile prompt still mentions %q", gone)
 		}
 	}
-	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
+	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
 		t.Fatal("an absent list did not read as empty")
 	}
 }

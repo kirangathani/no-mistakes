@@ -251,7 +251,7 @@ func TestDecisionChanges_ColdFallbackCarriesTheFullPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	turn := ag.byPurpose("review-decisions")[0]
-	for _, want := range []string{"Review the code changes", "-----BEGIN DECISIONS-----", "- [a] (outcome: change, from captain-in-window) use D", "- [a] version 2"} {
+	for _, want := range []string{"Review the code changes", "-----BEGIN DECISIONS-----", "- [a] (outcome: change, from captain-in-window, recorded 2026-12-28T00:00:00Z) use D", "- [a] version 2"} {
 		if !strings.Contains(turn.Prompt, want) {
 			t.Errorf("cold verdict prompt lacks %q", want)
 		}
