@@ -123,6 +123,12 @@ func versions(stored []db.DecisionChange) []ipc.DecisionChangeVersion {
 // file's changes (unless file is nil: they are stored already), and reopens
 // the run at Review. Nothing is stored when it refuses.
 func (m *RunManager) reopenForDecisionChanges(ctx context.Context, repo *db.Repo, run *db.Run, callerHead string, file *decisions.Record) (*ipc.ChangeDecisionsResult, error) {
+	// A run is completed in the database before its goroutine removes its
+	// worktree. Reopening inside that window would rebuild the worktree while
+	// the cleanup deletes it, so wait for the finished run to let go of it.
+	if err := m.waitForRunGoroutine(ctx, run.ID); err != nil {
+		return nil, err
+	}
 	status := string(run.Status)
 	if run.ReviewApprovedHeadSHA == nil || *run.ReviewApprovedHeadSHA == "" {
 		return refused(run.ID, status, ipc.RefusalNoReview, fmt.Sprintf("run %s completed without a completed review, so there is no reviewer to judge the change; start a new run", run.ID)), nil
@@ -278,4 +284,29 @@ func (m *RunManager) launchReopenedRun(plan *recoveredRunPlan) {
 			"duration_ms": time.Since(startedAt).Milliseconds(),
 		})
 	}()
+}
+
+// reopenWaitLimit bounds the wait for a finished run's goroutine, which after
+// the pipeline still captures eval cases (evalAutoCaptureTimeout) and removes
+// the worktree.
+const reopenWaitLimit = evalAutoCaptureTimeout + time.Minute
+
+// waitForRunGoroutine returns once the run has no executor goroutine left.
+func (m *RunManager) waitForRunGoroutine(ctx context.Context, runID string) error {
+	m.mu.Lock()
+	done := m.dones[runID]
+	m.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	timer := time.NewTimer(reopenWaitLimit)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("run %s is still finishing; send the decisions again shortly", runID)
+	}
 }
