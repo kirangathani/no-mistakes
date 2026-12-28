@@ -292,7 +292,15 @@ func (m *mainTestRun) overlay(files []oldFile) (func() error, error) {
 			_ = undo()
 			return nil, err
 		}
-		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if entry, err := stepGitRun(sctx, "ls-tree", m.baseTip, "--", f.path); err == nil && strings.HasPrefix(entry, "100755 ") {
+			mode = 0o755
+		}
+		if err := os.WriteFile(target, []byte(content), mode); err != nil {
+			_ = undo()
+			return nil, err
+		}
+		if err := os.Chmod(target, mode); err != nil {
 			_ = undo()
 			return nil, err
 		}
