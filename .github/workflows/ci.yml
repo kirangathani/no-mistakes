@@ -144,9 +144,13 @@ jobs:
       # overlap. pipeline/steps is its own shard (~10 min) so it runs in
       # parallel with the remaining git-heavy packages instead of setting a
       # ~21 min serial floor.
+      # 25m, not 15m: internal/branchsync alone ran 572-900s here across the
+      # last 13 runs and timed out twice at 900s on runners ~1.25x slower
+      # across every package, while the shard's wall stayed near 20 of the
+      # job's 40 minutes. 25m keeps the Go timeout firing before the job cap.
       - name: Test on Windows (git-heavy)
         if: runner.os == 'Windows' && matrix.shard == 'git'
-        run: go test -v -timeout=15m ./internal/git ./internal/branchsync ./internal/gate ./internal/evidence ./internal/daemon ./internal/eval
+        run: go test -v -timeout=25m ./internal/git ./internal/branchsync ./internal/gate ./internal/evidence ./internal/daemon ./internal/eval
 
       - name: Test on Windows (pipeline/steps)
         if: runner.os == 'Windows' && matrix.shard == 'steps'
