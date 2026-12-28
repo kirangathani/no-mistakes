@@ -246,7 +246,7 @@ func TestDocumentPromptCarriesTheDecisions(t *testing.T) {
 func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 	t.Parallel()
 	conv := &conversation.Conversation{Turns: []conversation.Turn{{Role: conversation.RoleCaptain, Text: "Keep the error codes."}}}
-	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), conv)
+	p := reconcilePrompt("Ship the parser.", decisionRecord(t, decisionLine("codes", "Keep the error codes")), nil, conv)
 	if !strings.Contains(p, "-----BEGIN DECISIONS LIST-----\n- [codes]") {
 		t.Fatal("the reconciler did not see the decisions list")
 	}
@@ -255,7 +255,7 @@ func TestReconcilePrompt_ReadsTheDecisionsList(t *testing.T) {
 			t.Fatalf("the reconcile prompt still mentions %q", gone)
 		}
 	}
-	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
+	if !strings.Contains(reconcilePrompt("Ship the parser.", nil, nil, conv), "-----BEGIN DECISIONS LIST-----\n(none recorded yet)") {
 		t.Fatal("an absent list did not read as empty")
 	}
 }

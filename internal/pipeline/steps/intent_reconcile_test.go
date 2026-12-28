@@ -449,3 +449,39 @@ func TestIntentReconcile_AnAdditionTakesItsTurnsTime(t *testing.T) {
 		t.Fatalf("the PR decisions list lacks the times or the rule:\n%s", pr)
 	}
 }
+
+// A decision the caller withdrew from its record is not added again, whether
+// the agent proposes it with the same quote or the same words.
+func TestIntentReconcile_AWithdrawnDecisionIsNotAddedAgain(t *testing.T) {
+	cli := addition("Entries can also be marked from the CLI.", 2, "need the CLI command for marking")
+	f := newReconcileFixture(t, reconcileConversation, reconcileAnswer(t, cli))
+	f.record(t)
+	f.execute(t)
+	f.load(t)
+	handedBack := string(f.sctx.Decisions.Encode())
+
+	f.nextRun(t)
+	f.record(t, strings.Split(strings.TrimSpace(handedBack), "\n")...) // the caller takes it
+	f.nextRun(t)
+	f.record(t) // and withdraws it
+	f.convIn += `{"kind":"turn","role":"captain","text":"Also the daily sync."}` + "\n"
+	f.capture(t, f.sctx.Run.HeadSHA)
+	reworded := addition("Marking also works from the CLI.", 2, "the CLI command for marking")
+	reworded.Text = "Entries can also be marked from the CLI."
+	f.agent.runFn = func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		if !strings.Contains(opts.Prompt, "-----BEGIN WITHDRAWN DECISIONS-----") {
+			t.Error("the reconciler was not told what the caller withdrew")
+		}
+		return &agent.Result{Output: reconcileAnswer(t, cli, reworded)}, nil
+	}
+	f.execute(t)
+	f.load(t)
+	if len(f.sctx.Decisions.Items) != 0 {
+		t.Fatalf("a withdrawn decision came back: %+v", f.sctx.Decisions.Items)
+	}
+	for _, want := range []string{`addition 1 ("Entries can also be marked from the CLI.") was withdrawn from the decisions record`, `addition 2 ("Entries can also be marked from the CLI.") was withdrawn from the decisions record`} {
+		if !strings.Contains(f.log(), "dropped: "+want) {
+			t.Fatalf("log lacks %q:\n%s", want, f.log())
+		}
+	}
+}
