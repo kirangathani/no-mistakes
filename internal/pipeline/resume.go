@@ -59,6 +59,9 @@ type ResumeContext struct {
 	DecisionsDiff decisions.Diff
 	// decisionsCheckedRunID is that run, or "" when no review checked any.
 	decisionsCheckedRunID string
+	// approved are the previous run's steps a human approved over a failure
+	// or an override: their results never carry (StepPassed).
+	approved map[types.StepName]bool
 	// Certified is set when FromRunID is the run whose Review passed cleanly
 	// at PrevHead (evaluateCertifiedResume), on this branch or another, and
 	// whatever that run did after: published, went green, failed later, or
@@ -96,7 +99,7 @@ func (r *ResumeContext) StepPassed(name types.StepName) bool {
 		return false
 	}
 	step := r.Steps[name]
-	return step != nil && (step.Status == types.StepStatusCompleted || step.Status == types.StepStatusSkipped)
+	return step != nil && !r.approved[name] && (step.Status == types.StepStatusCompleted || step.Status == types.StepStatusSkipped)
 }
 
 // StepRan reports whether the previous run executed a step at all (completed,
@@ -166,12 +169,30 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 		return nil, fmt.Sprintf("previous run unreadable: %v", err)
 	}
 	fixReason := ""
-	if prev != nil && fixSourceApplies(database, prev, run) {
-		resume, reason := evaluateFixResume(ctx, database, trustedConfig, skipsJSON, prev, run, workDir)
+	// A run that stopped before Review (at intent, the base check, lint, or
+	// test) does not lose the review's place: the latest run whose Review
+	// ran is resumed first, past any number of such runs. The immediate
+	// previous run stays the fallback, for a same-head interruption.
+	sources := []*db.Run{}
+	if reviewed, err := latestRunThatReachedReview(database, prev, run); err != nil {
+		return nil, fmt.Sprintf("previous runs unreadable: %v", err)
+	} else if reviewed != nil && reviewed != prev {
+		sources = append(sources, reviewed)
+	}
+	if prev != nil {
+		sources = append(sources, prev)
+	}
+	for _, src := range sources {
+		if !fixSourceApplies(database, src, run) {
+			continue
+		}
+		resume, reason := evaluateFixResume(ctx, database, trustedConfig, skipsJSON, src, run, workDir)
 		if resume != nil {
 			return resume, ""
 		}
-		fixReason = reason
+		if fixReason == "" {
+			fixReason = reason
+		}
 	}
 	resume, reason := evaluateCertifiedResume(ctx, database, trustedConfig, skipsJSON, run, workDir)
 	if resume != nil {
@@ -181,6 +202,30 @@ func evaluateResume(ctx context.Context, database *db.DB, cfgResume bool, truste
 		return nil, fixReason + "; " + reason
 	}
 	return nil, reason
+}
+
+// latestRunThatReachedReview walks the branch back from prev past every run
+// whose Review never started and returns the first whose Review did, or nil.
+// Only a failed or cancelled, unpublished run is walked past.
+func latestRunThatReachedReview(database *db.DB, prev, run *db.Run) (*db.Run, error) {
+	for r := prev; r != nil; {
+		steps, err := database.GetStepsByRun(r.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, step := range steps {
+			if step.StepName == types.StepReview && step.Status != types.StepStatusPending {
+				return r, nil
+			}
+		}
+		if (r.Status != types.RunFailed && r.Status != types.RunCancelled) || (r.LastPushedSHA != nil && *r.LastPushedSHA != "") {
+			return nil, nil
+		}
+		if r, err = database.GetPreviousRun(run.RepoID, run.Branch, r.ID); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
 }
 
 // fixSourceApplies reports whether the previous run is resumed as the coding
@@ -365,10 +410,38 @@ func newResume(database *db.DB, prev *db.Run, head string, facts *db.RunResumeFa
 		return nil, fmt.Errorf("previous run steps unreadable: %v", err)
 	}
 	byName := make(map[types.StepName]*db.StepResult, len(steps))
+	approved := map[types.StepName]bool{}
 	for _, step := range steps {
 		byName[step.StepName] = step
+		if step.Status != types.StepStatusCompleted {
+			continue
+		}
+		wasApproved, err := stepWasApproved(database, step)
+		if err != nil {
+			return nil, fmt.Errorf("previous run steps unreadable: %v", err)
+		}
+		approved[step.StepName] = wasApproved
 	}
-	return &ResumeContext{FromRunID: prev.ID, PrevHead: head, BaseTip: facts.BaseTipSHA, Steps: byName, MergeCommits: merges}, nil
+	return &ResumeContext{FromRunID: prev.ID, PrevHead: head, BaseTip: facts.BaseTipSHA, Steps: byName, MergeCommits: merges, approved: approved}, nil
+}
+
+// stepWasApproved reports whether a completed step got there by a human
+// approving it over findings, or with an override or approval reason, rather
+// than by passing: a result only a pass may carry.
+func stepWasApproved(database *db.DB, step *db.StepResult) (bool, error) {
+	if step.OverrideReason != nil || step.ApprovalReason != nil {
+		return true, nil
+	}
+	rounds, err := database.GetRoundsByStep(step.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, round := range rounds {
+		if round.SelectionSource != nil && *round.SelectionSource == db.RoundSelectionSourceUserDeclined {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func shortHead(sha string) string {
