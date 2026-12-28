@@ -200,14 +200,17 @@ func (e *Executor) carryMainTestsRouteStep(run *db.Run, repo *db.Repo, step Step
 		if err != nil {
 			return false, err
 		}
-		rec := *r.record
-		raw, _ := json.Marshal(&rec)
+	}
+	thisEvidence := e.runEvidenceDir(run.ID)
+	e.carryStepRecords(run, name, &ResumeContext{FromRunID: r.fromRunID, PrevEvidenceDir: e.runEvidenceDir(r.fromRunID)}, thisEvidence)
+	if name == types.StepTest {
+		// After carryStepRecords, which copied the stopped run's record: this
+		// run's carries its own overrides.
+		raw, _ := json.Marshal(r.record)
 		if err := e.db.PutMainTestRecord(run.ID, string(raw)); err != nil {
 			return false, fmt.Errorf("carry main's old tests: %w", err)
 		}
 	}
-	thisEvidence := e.runEvidenceDir(run.ID)
-	e.carryStepRecords(run, name, &ResumeContext{FromRunID: r.fromRunID, PrevEvidenceDir: e.runEvidenceDir(r.fromRunID)}, thisEvidence)
 	status := types.StepStatusCompleted
 	if prev.Status == types.StepStatusSkipped {
 		status = types.StepStatusSkipped

@@ -130,6 +130,9 @@ func (e *Executor) carryStepRecords(run *db.Run, name types.StepName, r *ResumeC
 		return
 	}
 	copyRow(e.db.GetBrowserCoverage, func(raw string) error { return e.db.PutBrowserCoverage(run.ID, raw) })
+	// Main's old tests and the overrides applied to them: Review judges those
+	// overrides from this run's own record.
+	copyRow(e.db.GetMainTestRecord, func(raw string) error { return e.db.PutMainTestRecord(run.ID, raw) })
 	if r.PrevEvidenceDir != "" && thisEvidence != "" {
 		if err := copyTree(filepath.Join(r.PrevEvidenceDir, "screenshots"), filepath.Join(thisEvidence, "screenshots")); err != nil {
 			slog.Warn("failed to carry the screenshots", "run_id", run.ID, "error", err)
