@@ -1171,6 +1171,19 @@ rounds:
 			e.emitRunEvent(ipc.EventRunUpdated, run, repo)
 		}
 
+		// A stop is a result the next run answers: the findings above stay
+		// with the failed step.
+		if outcome.Stop != "" {
+			durationMS := executionMS + roundDuration
+			stop := safeurl.RedactText(outcome.Stop)
+			fmt.Fprintf(logFile, "\n%s\n", stop)
+			if dbErr := e.db.FailStep(sr.ID, stop, durationMS); dbErr != nil {
+				slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
+			}
+			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), effectiveFindings, stop, &durationMS)
+			return false, fmt.Errorf("step %s failed: %s", stepName, stop)
+		}
+
 		if !outcome.NeedsApproval && !hasAskUserFindingsJSON(effectiveFindings) && !hasBlockingFindingsJSON(effectiveFindings) && (!carryFindings || !hasSelectedFindingsJSON(effectiveFindings, selectedOutstandingIDs)) {
 			// Step completed without needing approval.
 			// Any remaining info-only or non-blocking findings

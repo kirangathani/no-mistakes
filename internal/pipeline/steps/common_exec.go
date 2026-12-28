@@ -302,13 +302,18 @@ func runStepShellCommand(sctx *pipeline.StepContext, cmdStr string) (string, int
 // command cut off by it returns *pipeline.CommandTimeoutError: the result is
 // incomplete, never a pass and never a fail (NM-G).
 func runBoundedShellCommand(sctx *pipeline.StepContext, env []string, cmdStr string) (string, int, error) {
+	return runBoundedShellCommandIn(sctx, sctx.WorkDir, env, cmdStr)
+}
+
+// runBoundedShellCommandIn is runBoundedShellCommand in another directory.
+func runBoundedShellCommandIn(sctx *pipeline.StepContext, dir string, env []string, cmdStr string) (string, int, error) {
 	timeout := config.DefaultCommandTimeout
 	if sctx.Config != nil && sctx.Config.CommandTimeout > 0 {
 		timeout = sctx.Config.CommandTimeout
 	}
 	ctx, cancel := context.WithTimeout(sctx.Ctx, timeout)
 	defer cancel()
-	output, exitCode, err := runShellCommandWithProcessEnv(ctx, sctx.WorkDir, env, cmdStr)
+	output, exitCode, err := runShellCommandWithProcessEnv(ctx, dir, env, cmdStr)
 	if ctx.Err() == context.DeadlineExceeded && sctx.Ctx.Err() == nil {
 		return output, -1, &pipeline.CommandTimeoutError{Command: cmdStr, Timeout: timeout}
 	}

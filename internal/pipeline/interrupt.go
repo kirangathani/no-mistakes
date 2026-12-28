@@ -194,7 +194,7 @@ func (e *Executor) executeInterruptible(ctx context.Context, step Step, sctx *St
 			return outcome, err
 		}
 		if err == nil {
-			if outcome == nil || !outcome.NeedsApproval || !commandStep(name) || !upAtStart {
+			if outcome == nil || !(outcome.NeedsApproval || outcome.Stop != "") || !commandStep(name) || !upAtStart {
 				return outcome, nil
 			}
 			if !wentDown && e.interrupt.probe(ctx, hosts) {
