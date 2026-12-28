@@ -278,3 +278,15 @@ func Notable(rec *Record) []types.MainTest {
 	}
 	return out
 }
+
+// Protocol is the whole procedure for the coding agent, printed with the
+// Flag outcome and nowhere else, so it needs no second lookup.
+func Protocol() []string {
+	return []string{
+		Flag + ": your branch's own tests all passed. Each test in old_main_tests is main's version of a test file your branch changed, moved or deleted, run against your branch's code: it passes on main and fails against your branch (failing), or your branch's version of the file no longer has it (missing).",
+		"Decide each one. If your code broke behaviour that should survive, fix the code (and its tests), commit, and run `no-mistakes axi run` again as usual. If the task text or a recorded decision made the test outdated, propose an override for it. Never both for one test.",
+		`An override is one JSON line per test in a file kept outside the repository, no wildcards, file, name, status and main_blob copied exactly from old_main_tests: {"file":"<file>","name":"<name>","status":"failing|missing","main_blob":"<main_blob>","reason":"<why the task or decision makes it outdated>","decision":"<decision key>"} - or "task":"<words quoted verbatim from --intent>" in place of "decision".`,
+		`Then run: no-mistakes axi run --intent "<the same intent>" --decisions <your decisions file, if any> --main-test-overrides <overrides file>`,
+		"With no code change and an override for every listed test, that run goes straight to Review: no test runs again, and the reviewer approves, rejects or sends to the captain each override. A code change runs Test again under the usual rules: pass the overrides file again then too. An override for a test this run did not list is refused.",
+	}
+}

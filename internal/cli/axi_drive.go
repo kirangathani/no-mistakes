@@ -108,6 +108,9 @@ func outcomeFor(status string) string {
 // or whose publication/verification automatically skipped. Explicit per-run
 // skips carry no automatic cause and retain their existing outcome.
 func outcomeForRun(rv runView) string {
+	if _, ok := oldMainTestsStop(rv); ok {
+		return maintests.Flag
+	}
 	word := outcomeFor(rv.Status)
 	if word == "passed" && (rv.CIOverrideReason != "" || rv.TestOverrideReason != "") {
 		return "passed-with-override"
@@ -1274,6 +1277,11 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 		return nil
 	}
 
+	if rows, ok := oldMainTestsStop(rv); ok {
+		fields = append(fields, oldMainTestsFields(rows)...)
+		emitDoc(cmd, fields...)
+		return &exitError{code: 1}
+	}
 	help := []string{preservePipelineCommitsGuidance}
 	if hasBranchSync {
 		help = append(help, branchSyncAgentGuidance)
