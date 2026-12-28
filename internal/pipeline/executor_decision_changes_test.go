@@ -11,6 +11,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/decisions"
+	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -483,5 +484,47 @@ func TestDecisionChanges_ConcurrentChangeAtTheCompletionBoundaryIsAlwaysJudged(t
 		if got := review.askedTurns(); len(got) != 1 {
 			t.Fatalf("iteration %d: verdict turns = %v", i, got)
 		}
+	}
+}
+
+// A needs-change verdict on a run that already pushed stops it at Review, and
+// the coding agent's fix continues from the head its review passed: only the
+// fix is reviewed, and the whole branch is checked against the decision
+// version the reviewer found unmet. An unaffected verdict leaves nothing owed.
+func TestDecisionChanges_ANeedsChangeFixAfterAPushContinuesFromTheReviewedHead(t *testing.T) {
+	for _, verdict := range []string{db.DecisionVerdictNeedsChange, db.DecisionVerdictUnaffected} {
+		t.Run(verdict, func(t *testing.T) {
+			c := newCertFixture(t)
+			reviewed := c.commit(t, "feature.go", "f\n")
+			green := c.passedRun(t, "feature", reviewed, types.RunCompleted, true)
+			setDecisions(t, c.database, green.ID, decs(dec("a", "A")))
+			if err := c.database.CompleteReviewStep(reviewStatus(t, c.database, green.ID).ID, green.ID, reviewed, 0, 1, ""); err != nil {
+				t.Fatal(err)
+			}
+			green, _ = c.database.GetRun(green.ID)
+			if _, _, err := StoreDecisionChanges(c.database, green, &decisions.Record{Supplied: true, Items: []decisions.Decision{{Key: "a", Text: "A2", Source: "gate", Outcome: "change", RecordedAt: "2026-12-28T10:00:00Z"}}}, ""); err != nil {
+				t.Fatal(err)
+			}
+
+			review := &judgingReviewStep{verdict: func(db.DecisionChange, bool) string { return verdict }}
+			exec := NewExecutor(c.database, paths.WithRoot(t.TempDir()), &config.Config{}, newFakeSessionAgent(), []Step{review}, nil)
+			err := exec.Reopen(context.Background(), green, c.repo, c.dir)
+			if (err != nil) != (verdict == db.DecisionVerdictNeedsChange) {
+				t.Fatalf("reopen = %v", err)
+			}
+			stopped, _ := c.database.GetRun(green.ID)
+			if verdict == db.DecisionVerdictNeedsChange && (stopped.Status != types.RunFailed || reviewStatus(t, c.database, green.ID).Status != types.StepStatusFailed) {
+				t.Fatalf("run %s, review %s: want stopped at Review", stopped.Status, reviewStatus(t, c.database, green.ID).Status)
+			}
+
+			fix := c.newRun(t, "feature", c.commit(t, "fix.go", "fixed\n"))
+			setDecisions(t, c.database, fix.ID, decs(dec("a", "A2")))
+			resume, reason := c.evaluate(t, fix)
+			mustContinue(t, resume, reason, green, reviewed)
+			owed := resume.OwesDecisionsCheck() && keyString(resume.DecisionsDiff.Changed) == "a"
+			if owed != (verdict == db.DecisionVerdictNeedsChange) {
+				t.Fatalf("decisions diff = %+v", resume.DecisionsDiff)
+			}
+		})
 	}
 }

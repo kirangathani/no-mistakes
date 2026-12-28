@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -224,6 +225,9 @@ func (e *Executor) finishRun(ctx context.Context, run *db.Run, repo *db.Repo) er
 func (e *Executor) Reopen(ctx context.Context, run *db.Run, repo *db.Repo, workDir string) error {
 	e.workDir = workDir
 	ctx = e.runContext(ctx)
+	if err := os.MkdirAll(e.paths.RunLogDir(run.ID), 0o755); err != nil {
+		return fmt.Errorf("create log dir: %w", err)
+	}
 	reopened, err := e.db.ReopenCompletedRun(run.ID)
 	if err != nil {
 		return err
