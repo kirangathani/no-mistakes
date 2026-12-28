@@ -80,4 +80,21 @@ func TestAxiDecisionsRoundTripsThroughDecisionsWithoutDuplicates(t *testing.T) {
 	if again := axiDecisionsOutput(t, next.ID); again != "" {
 		t.Fatalf("axi decisions printed a decision the record already holds:\n%s", again)
 	}
+	// The caller then withdraws it: the next run neither lists nor prints it.
+	withdrawn, err := database.InsertRun(repo.ID, "feature/x", "head3", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RecordRunDecisions(withdrawn.ID, recordedLine); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipeline.CarryDecisionAdditions(database, withdrawn); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := pipeline.LoadRunDecisions(database, withdrawn.ID); len(list.Items) != 1 {
+		t.Fatalf("a withdrawn addition came back: %+v", list.Items)
+	}
+	if again := axiDecisionsOutput(t, withdrawn.ID); again != "" {
+		t.Fatalf("axi decisions printed a decision the caller withdrew:\n%s", again)
+	}
 }

@@ -30,8 +30,9 @@ func newAxiDecisionsCmd() *cobra.Command {
 }
 
 // runAxiDecisions is a read-only query: it emits no telemetry and changes
-// nothing. It prints only additions whose key the run's own record lacks, so
-// appending its output to the record never repeats a key.
+// nothing. It prints only additions whose key the run's own record lacks and
+// the caller has not withdrawn, so appending its output to the record never
+// repeats a key and never brings back one the caller removed.
 func runAxiDecisions(cmd *cobra.Command, runID string) error {
 	env, err := openAxiQueryEnv(runID)
 	if err != nil {
@@ -53,7 +54,10 @@ func runAxiDecisions(cmd *cobra.Command, runID string) error {
 		}
 		return emitError(cmd, 1, "no run found for this branch to read decisions from", startRunHelp())
 	}
-	added, err := pipeline.RunDecisionAdditions(env.d, run.ID)
+	// The run's list is its record then the additions the caller neither
+	// holds nor has withdrawn (pipeline.LoadRunDecisions): what follows the
+	// record is exactly what is left to hand back.
+	list, err := pipeline.LoadRunDecisions(env.d, run.ID)
 	if err != nil {
 		return emitError(cmd, 1, err.Error())
 	}
@@ -70,9 +74,11 @@ func runAxiDecisions(cmd *cobra.Command, runID string) error {
 		}
 	}
 	var out decisions.Record
-	for _, d := range added {
-		if !recorded[d.Key] {
-			out.Items = append(out.Items, d)
+	if list != nil {
+		for _, d := range list.Items {
+			if !recorded[d.Key] {
+				out.Items = append(out.Items, d)
+			}
 		}
 	}
 	_, err = cmd.OutOrStdout().Write(out.Encode())

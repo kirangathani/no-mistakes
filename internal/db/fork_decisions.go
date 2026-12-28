@@ -108,3 +108,24 @@ func (d *DB) LatestBranchDecisionAdditions(repoID, branch, runID string) (string
 	}
 	return body, nil
 }
+
+// BranchRunDecisionBodies returns the decisions records of the runs on
+// (repoID, branch) created before runID, oldest first.
+func (d *DB) BranchRunDecisionBodies(repoID, branch, runID string) ([]string, error) {
+	rows, err := d.sql.Query(`SELECT d.body FROM run_decisions d JOIN runs r ON r.id = d.run_id
+ WHERE r.repo_id = ? AND r.branch = ? AND r.id < ?
+ ORDER BY r.id`, repoID, branch, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list branch decisions: %w", err)
+	}
+	defer rows.Close()
+	var bodies []string
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, fmt.Errorf("list branch decisions: %w", err)
+		}
+		bodies = append(bodies, body)
+	}
+	return bodies, rows.Err()
+}

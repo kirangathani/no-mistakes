@@ -19,23 +19,98 @@ const DecisionsEvidenceDirName = "decisions"
 
 // loadRunDecisions reads the one decisions list every step of a run reads: the
 // record it was started with (--decisions) followed by the decisions the intent
-// step found in the conversation (decisions.Merge). Nil when there is neither.
+// step found in the conversation (decisions.Merge), less any the caller has
+// withdrawn (withdrawnDecisions). Nil when there is neither.
 func loadRunDecisions(database *db.DB, runID string) (*decisions.Record, error) {
-	body, supplied, err := database.GetRunDecisions(runID)
+	rec, err := loadRecordedDecisions(database, runID)
 	if err != nil {
 		return nil, err
-	}
-	var rec *decisions.Record
-	if supplied {
-		if rec, err = decisions.Parse([]byte(body)); err != nil {
-			return nil, fmt.Errorf("read run %s decisions: %w", runID, err)
-		}
 	}
 	added, err := loadDecisionAdditions(database, runID)
+	if err != nil || len(added) == 0 {
+		return decisions.Merge(rec, nil), err
+	}
+	run, err := database.GetRun(runID)
+	if err != nil || run == nil {
+		return nil, fmt.Errorf("read run %s: %v", runID, err)
+	}
+	withdrawn, err := withdrawnDecisions(database, run, rec)
 	if err != nil {
 		return nil, err
 	}
-	return decisions.Merge(rec, added), nil
+	gone := make(map[string]bool, len(withdrawn))
+	for _, d := range withdrawn {
+		gone[d.Key] = true
+	}
+	kept := added[:0:0]
+	for _, d := range added {
+		if !gone[d.Key] {
+			kept = append(kept, d)
+		}
+	}
+	return decisions.Merge(rec, kept), nil
+}
+
+func loadRecordedDecisions(database *db.DB, runID string) (*decisions.Record, error) {
+	body, supplied, err := database.GetRunDecisions(runID)
+	if err != nil || !supplied {
+		return nil, err
+	}
+	rec, err := decisions.Parse([]byte(body))
+	if err != nil {
+		return nil, fmt.Errorf("read run %s decisions: %w", runID, err)
+	}
+	return rec, nil
+}
+
+// withdrawnDecisions are the decisions an earlier run's record on the branch
+// held and this run's record (rec) no longer does: the caller withdrew them,
+// so an addition with such a key, handed back and then withdrawn, stays out
+// instead of returning from the branch's carried additions, and the intent
+// step does not add it again. A run without a record withdrew nothing. Each
+// is returned as the latest record stated it.
+func withdrawnDecisions(database *db.DB, run *db.Run, rec *decisions.Record) ([]decisions.Decision, error) {
+	if rec == nil {
+		return nil, nil
+	}
+	bodies, err := database.BranchRunDecisionBodies(run.RepoID, run.Branch, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	have := make(map[string]bool, len(rec.Items))
+	for _, d := range rec.Items {
+		have[d.Key] = true
+	}
+	latest := map[string]decisions.Decision{}
+	var order []string
+	for _, body := range bodies {
+		earlier, err := decisions.Parse([]byte(body))
+		if err != nil {
+			return nil, fmt.Errorf("read an earlier run's decisions on the branch: %w", err)
+		}
+		for _, d := range earlier.Items {
+			if _, seen := latest[d.Key]; !seen {
+				order = append(order, d.Key)
+			}
+			latest[d.Key] = d
+		}
+	}
+	var out []decisions.Decision
+	for _, k := range order {
+		if !have[k] {
+			out = append(out, latest[k])
+		}
+	}
+	return out, nil
+}
+
+// WithdrawnDecisions is withdrawnDecisions for the intent step.
+func WithdrawnDecisions(database *db.DB, run *db.Run) ([]decisions.Decision, error) {
+	rec, err := loadRecordedDecisions(database, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	return withdrawnDecisions(database, run, rec)
 }
 
 // LoadRunDecisions is loadRunDecisions for the CLI and the steps package.
