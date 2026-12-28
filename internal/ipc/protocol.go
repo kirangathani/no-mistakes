@@ -465,6 +465,10 @@ type RunInfo struct {
 	// DecisionsSupplied reports that the run was started with --decisions,
 	// so the CLI can refuse a daemon that dropped them.
 	DecisionsSupplied bool `json:"decisions_supplied,omitempty"`
+	// MainTestOverridesSupplied reports that the run was started with
+	// --main-test-overrides, so a caller can refuse an older daemon that
+	// dropped them.
+	MainTestOverridesSupplied bool `json:"main_test_overrides_supplied,omitempty"`
 	// Resume says which run and commit this run continued from and what its
 	// review covers, or the first reason it could not (run_resume_facts).
 	Resume    string              `json:"resume,omitempty"`

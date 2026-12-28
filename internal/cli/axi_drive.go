@@ -464,8 +464,8 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		} else {
 			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, runCaptures{decisionsID, overridesID}, profile)
 		}
-		if err == nil && decisionsID != "" {
-			err = requireRunRecordedDecisions(env.client, runID)
+		if err == nil && (decisionsID != "" || overridesID != "") {
+			err = requireRunRecordedInputs(env.client, runID, runCaptures{decisionsID, overridesID})
 		}
 		if err == nil && planID != "" && runID != planID {
 			err = fmt.Errorf("launched run does not own the captured verification plan")
@@ -700,6 +700,12 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 // --decisions but holds none: a daemon older than the flag ignores the push
 // option, and decisions must never be dropped silently.
 func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
+	return requireRunRecordedInputs(client, runID, runCaptures{decisionsID: "given"})
+}
+
+// requireRunRecordedInputs refuses to drive a run that dropped a capture it
+// was given: the running daemon predates the flag.
+func requireRunRecordedInputs(client *ipc.Client, runID string, captures runCaptures) error {
 	// get_run replies with the ipc.GetRunResult envelope ({"run": {...}}).
 	// Decoding it as a bare RunInfo reads every field as zero and refused
 	// every fresh launch.
@@ -710,8 +716,11 @@ func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
 	if result.Run == nil {
 		return fmt.Errorf("confirm the run recorded its decisions: daemon returned no run for %s", runID)
 	}
-	if !result.Run.DecisionsSupplied {
+	if captures.decisionsID != "" && !result.Run.DecisionsSupplied {
 		return fmt.Errorf("run %s did not record its --decisions: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
+	}
+	if captures.overridesID != "" && !result.Run.MainTestOverridesSupplied {
+		return fmt.Errorf("run %s did not record its --main-test-overrides: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
 	}
 	return nil
 }

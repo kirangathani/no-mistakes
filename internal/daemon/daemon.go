@@ -1538,6 +1538,7 @@ func runToInfo(d *db.DB, r *db.Run, steps []*db.StepResult) *ipc.RunInfo {
 	}
 	if d != nil {
 		_, info.DecisionsSupplied, _ = d.GetRunDecisions(r.ID)
+		_, info.MainTestOverridesSupplied, _ = d.GetRunMainTestOverrides(r.ID)
 		if facts, err := d.GetRunResumeFacts(r.ID); err == nil && facts != nil {
 			info.Resume = facts.ResumeNote
 		}
