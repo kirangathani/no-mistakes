@@ -1180,14 +1180,14 @@ func assertNonEmptyDiffAfterRebaseRun(t *testing.T, h *Harness) {
 	if run.Status != types.RunCompleted {
 		t.Fatalf("non-empty-after-rebase run did not complete: status=%s error=%v", run.Status, deref(run.Error))
 	}
-	// The base check integrates nothing: the moved base merges cleanly, so the
-	// submitted head is validated and published as it is.
-	if run.HeadSHA != branchHead {
-		t.Fatalf("base check rewrote the head to %s, want the submitted %s", run.HeadSHA, branchHead)
-	}
+	// The Merge step merges the moved base in by code: the run validates and
+	// publishes a merge commit whose first parent is the submitted head.
 	assertPushedHead(t, run.HeadSHA, h.UpstreamBranchSHA("non-empty-after-rebase"))
-	if _, err := h.runGit(context.Background(), h.UpstreamDir, "merge-base", "--is-ancestor", "refs/heads/main", "refs/heads/non-empty-after-rebase"); err == nil {
-		t.Fatal("the moved base was integrated into non-empty-after-rebase")
+	if parents := parentsOf(t, h, h.UpstreamDir, run.HeadSHA); len(parents) != 2 || parents[0] != branchHead {
+		t.Fatalf("published head %s parents = %v, want the submitted %s merged with main", run.HeadSHA, parents, branchHead)
+	}
+	if _, err := h.runGit(context.Background(), h.UpstreamDir, "merge-base", "--is-ancestor", "refs/heads/main", "refs/heads/non-empty-after-rebase"); err != nil {
+		t.Fatal("the moved base was not merged into non-empty-after-rebase")
 	}
 	for _, stepName := range []types.StepName{types.StepRebase, types.StepReview, types.StepDocument, types.StepPush} {
 		step, ok := findStep(run.Steps, stepName)
@@ -1246,8 +1246,8 @@ func assertRebaseConflictRun(t *testing.T, h *Harness) {
 		t.Fatalf("checkout rebase-conflict before gate push: %v\n%s", err, out)
 	}
 	h.PushToGate("rebase-conflict")
-	// The base check's dry merge conflicts with origin/main: the run fails
-	// naming the file, merges nothing, and asks no agent to resolve it.
+	// The merge conflicts with origin/main: the run stops with
+	// BASE_MERGE_CONFLICT naming the file, and no agent resolves it.
 	run := h.WaitForRun("rebase-conflict", 60*time.Second)
 	if run.Status != types.RunFailed {
 		t.Fatalf("rebase-conflict run status = %s, want failed", run.Status)
@@ -1256,7 +1256,7 @@ func assertRebaseConflictRun(t *testing.T, h *Harness) {
 	if !ok || rebaseStep.Status != types.StepStatusFailed {
 		t.Fatalf("expected the base check to fail the rebase-conflict run, got %+v", rebaseStep)
 	}
-	for _, want := range []string{"merge conflict with origin/main", "rebase-conflict.txt"} {
+	for _, want := range []string{"BASE_MERGE_CONFLICT", "rebase-conflict.txt"} {
 		if !strings.Contains(deref(rebaseStep.Error), want) {
 			t.Fatalf("base check error = %q, want it to contain %q", deref(rebaseStep.Error), want)
 		}

@@ -13,8 +13,8 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// These journeys drive the base check (the rebase step, which integrates
-// nothing) through the real binary: a real gate, a real daemon, a real base
+// These journeys drive the Merge step (stored as the rebase step) through the
+// real binary: a real gate, a real daemon, a real base
 // branch that moved, and a real remote. The unit tests in
 // internal/pipeline/steps/base_check_test.go drive the step in isolation; what
 // only a journey can show is the head the pipeline actually PUBLISHES, and that
@@ -67,12 +67,6 @@ func gitIn(t *testing.T, h *Harness, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func isAncestorIn(t *testing.T, h *Harness, dir, ancestor, descendant string) bool {
-	t.Helper()
-	_, err := h.runGit(context.Background(), dir, "merge-base", "--is-ancestor", ancestor, descendant)
-	return err == nil
-}
-
 // parentsOf returns a commit's parent SHAs in order.
 func parentsOf(t *testing.T, h *Harness, dir, rev string) []string {
 	t.Helper()
@@ -84,10 +78,10 @@ func parentsOf(t *testing.T, h *Harness, dir, rev string) []string {
 }
 
 // TestBaseCheckPublishesTheSubmittedHeadOverAMovedBaseJourney is the clean
-// path. The base moved under the branch without conflicting, so the base check
-// passes and the head the pipeline publishes is exactly the head the operator
-// submitted: nothing is rebased or merged in. The remote refuses any
-// non-fast-forward update to the branch, so a rewrite could not have landed.
+// path. The base moved under the branch without conflicting, so the Merge step
+// merges it in by code: the published head is a two-parent merge commit whose
+// first parent is the submitted head. The remote refuses any non-fast-forward
+// update to the branch, so a rewrite could not have landed.
 func TestBaseCheckPublishesTheSubmittedHeadOverAMovedBaseJourney(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude"})
 	initFromOwnWorktree(t, h, "init-moved-base")
@@ -112,27 +106,27 @@ func TestBaseCheckPublishesTheSubmittedHeadOverAMovedBaseJourney(t *testing.T) {
 		t.Fatalf("moved-base run did not complete: status=%s error=%v", run.Status, deref(run.Error))
 	}
 	published := h.UpstreamBranchSHA(branch)
-	if published != submitted || run.HeadSHA != submitted {
-		t.Fatalf("base check changed the head: published %s, run head %s, want submitted %s", published, run.HeadSHA, submitted)
+	if published != run.HeadSHA {
+		t.Fatalf("published %s, want the run head %s", published, run.HeadSHA)
 	}
-	if isAncestorIn(t, h, h.UpstreamDir, mainSHA, published) {
-		t.Fatalf("the moved base %s was integrated into the published head %s", mainSHA, published)
+	if parents := parentsOf(t, h, h.UpstreamDir, published); len(parents) != 2 || parents[0] != submitted || parents[1] != mainSHA {
+		t.Fatalf("published head parents = %v, want [%s %s]", parents, submitted, mainSHA)
 	}
 	logPath := filepath.Join(h.NMHome, "logs", run.ID, "rebase.log")
 	logData, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("read base check log: %v", err)
 	}
-	if !strings.Contains(string(logData), "merges cleanly with origin/main") {
-		t.Fatalf("base check log does not record the dry merge:\n%s", logData)
+	if !strings.Contains(string(logData), "merged origin/main") {
+		t.Fatalf("the Merge step log does not record the merge:\n%s", logData)
 	}
 }
 
 // TestBaseCheckConflictFailsTheRunJourney is the conflict path. The pipeline
-// runs no conflict resolver and merges nothing: the base check fails the run
-// naming the conflicting file, nothing is published, and no agent is asked.
-// The coding agent then merges the moved base itself and re-submits, and the
-// new run publishes exactly the agent's two-parent commit.
+// runs no conflict resolver: the Merge step stops the run with
+// BASE_MERGE_CONFLICT naming the conflicting file, nothing is published, and
+// no agent is asked. The coding agent then merges the moved base itself and
+// re-submits, and the new run publishes exactly the agent's two-parent commit.
 func TestBaseCheckConflictFailsTheRunJourney(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude"})
 	initFromOwnWorktree(t, h, "init-base-conflict")
@@ -152,7 +146,7 @@ func TestBaseCheckConflictFailsTheRunJourney(t *testing.T) {
 	if !ok || step.Status != types.StepStatusFailed {
 		t.Fatalf("base check step = %+v, want failed", step)
 	}
-	for _, want := range []string{"merge conflict with origin/main", "shared.txt"} {
+	for _, want := range []string{"BASE_MERGE_CONFLICT", "shared.txt"} {
 		if step.Error == nil || !strings.Contains(*step.Error, want) {
 			t.Fatalf("base check error = %q, want it to contain %q", deref(step.Error), want)
 		}
@@ -197,8 +191,8 @@ func TestBaseCheckConflictFailsTheRunJourney(t *testing.T) {
 
 // TestRetiredRebaseStrategyIsATombstoneJourney: rebase.strategy is retired and
 // parse-only. A machine-wide merge default and a trusted value that used to
-// fail the config closed ("merges") both still load, and the run integrates
-// nothing under either.
+// fail the config closed ("merges") both still load, and the Merge step merges
+// the base the same way under either.
 func TestRetiredRebaseStrategyIsATombstoneJourney(t *testing.T) {
 	h := NewHarness(t, SetupOpts{Agent: "claude", GlobalConfigExtra: "rebase:\n  strategy: merge"})
 	commitTrustedRepoConfig(t, h, "rebase:\n  strategy: merges\n")
@@ -214,7 +208,7 @@ func TestRetiredRebaseStrategyIsATombstoneJourney(t *testing.T) {
 	if run.Status != types.RunCompleted {
 		t.Fatalf("run under a retired rebase.strategy did not complete: status=%s error=%v", run.Status, deref(run.Error))
 	}
-	if published := h.UpstreamBranchSHA(branch); published != submitted {
-		t.Fatalf("published head %s, want the submitted head %s unchanged", published, submitted)
+	if published := h.UpstreamBranchSHA(branch); parentsOf(t, h, h.UpstreamDir, published)[0] != submitted {
+		t.Fatalf("published head %s, want a merge on top of the submitted head %s", published, submitted)
 	}
 }

@@ -214,7 +214,7 @@ func TestMergeStep_BaseMovingMidRunIsOnlyDryMergedAtPush(t *testing.T) {
 	moveMain := func(content string) {
 		t.Helper()
 		other := t.TempDir()
-		gitCmd(t, other, "clone", upstream, ".")
+		gitCmd(t, other, "clone", "-b", "main", upstream, ".")
 		gitCmd(t, other, "config", "user.name", "test")
 		gitCmd(t, other, "config", "user.email", "test@test.com")
 		if err := os.WriteFile(filepath.Join(other, "feature.txt"), []byte(content), 0o644); err != nil {
