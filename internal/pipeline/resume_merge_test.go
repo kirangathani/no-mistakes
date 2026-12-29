@@ -132,3 +132,52 @@ func gitCmdIn(dir string, args ...string) *exec.Cmd {
 	cmd.Dir = dir
 	return cmd
 }
+
+// The Merge step merged the moved base after the fence was evaluated (so the
+// resume holds no merge yet): confirmation takes that merge in, keeps the
+// resume, and Review covers nothing of it - a clean merge has no resolution.
+// Tests still cover the files both sides changed.
+func TestConfirmResumeScope_TheMergeStepsOwnMergeKeepsTheResume(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	execGit(t, dir, "branch", "-M", "main")
+	writeTestFile(t, dir, "both.go", "1\n2\n3\n4\n5\n6\n7\n")
+	execGit(t, dir, "add", ".")
+	execGit(t, dir, "commit", "-m", "base")
+	execGit(t, dir, "checkout", "-b", "feature")
+	writeTestFile(t, dir, "both.go", "1-branch\n2\n3\n4\n5\n6\n7\n")
+	execGit(t, dir, "commit", "-qam", "feature")
+	prevHead := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	writeTestFile(t, dir, "fix.go", "fix\n")
+	execGit(t, dir, "add", ".")
+	execGit(t, dir, "commit", "-m", "the coding agent's fix")
+	fix := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	execGit(t, dir, "checkout", "-q", "main")
+	writeTestFile(t, dir, "both.go", "1\n2\n3\n4\n5\n6\n7-main\n")
+	writeTestFile(t, dir, "main_only.go", "m\n")
+	execGit(t, dir, "add", ".")
+	execGit(t, dir, "commit", "-m", "main moves")
+	baseTip := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	execGit(t, dir, "checkout", "-q", "feature")
+	execGit(t, dir, "merge", "--no-ff", "--no-edit", "main")
+	head := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	if head == fix {
+		t.Fatal("fixture: no merge commit")
+	}
+
+	r := &ResumeContext{PrevHead: prevHead, BaseTip: "the tip the previous run saw"}
+	if reason := confirmResumeScope(ctx, dir, r, baseTip, head); reason != "" {
+		t.Fatalf("the Merge step's own merge dropped the resume: %s", reason)
+	}
+	if !slices.Equal(r.MergeCommits, []string{head}) {
+		t.Fatalf("merges = %v, want the Merge step's %s", r.MergeCommits, head)
+	}
+	if want := []string{"fix.go"}; !slices.Equal(r.ReviewFiles, want) {
+		t.Fatalf("review files = %v, want only the fix %v", r.ReviewFiles, want)
+	}
+	if want := []string{"both.go", "fix.go"}; !slices.Equal(r.ScopeFiles, want) {
+		t.Fatalf("scope = %v, want %v", r.ScopeFiles, want)
+	}
+}

@@ -147,8 +147,8 @@ func TestRebaseStep_UsesConfiguredPRBaseBranch(t *testing.T) {
 
 	// The fixture is not vacuous: against the forge default the same head conflicts.
 	sctx.Config.PR.BaseBranch = ""
-	if _, err := (&RebaseStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "merge conflict with origin/main") {
-		t.Fatalf("err = %v, want the forge default main to conflict", err)
+	if outcome, err := (&RebaseStep{}).Execute(sctx); err != nil || outcome == nil || !strings.Contains(outcome.Stop, "merging origin/main") {
+		t.Fatalf("outcome = %+v, err = %v, want the forge default main to conflict", outcome, err)
 	}
 }
 
@@ -325,8 +325,10 @@ func TestRebaseStep_MovedBaseLeavesTheUncertifiedRangeBindable(t *testing.T) {
 	if _, err := (&RebaseStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
-	if newHead := gitCmd(t, dir, "rev-parse", "HEAD"); newHead != toSHA {
-		t.Fatalf("base check rewrote the uncertified head %s -> %s", toSHA, newHead)
+	// The base is merged on top: the uncertified head stays the first parent,
+	// never rewritten.
+	if parent := gitCmd(t, dir, "rev-parse", "HEAD^1"); parent != toSHA {
+		t.Fatalf("the merge's first parent = %s, want the uncertified head %s", parent, toSHA)
 	}
 
 	got, err := sctx.DB.GetUncertifiedPipelineRange(sctx.Repo.ID, sctx.Run.Branch)
@@ -469,14 +471,16 @@ func TestRebaseStep_BaseUnreachableAfterFastForwardStillCompletesTheStep(t *test
 	if _, err := (&RebaseStep{}).Execute(sctx); err != nil {
 		t.Fatalf("base check failed after HEAD was fast-forwarded and persisted: %v", err)
 	}
-	if got := gitCmd(t, dir, "rev-parse", "HEAD"); got != tipSHA {
-		t.Fatalf("HEAD = %s, want the fast-forwarded tip %s", got, tipSHA)
+	// Fast-forwarded to the tip, then the moved base merged on top of it.
+	if got := gitCmd(t, dir, "rev-parse", "HEAD^1"); got != tipSHA {
+		t.Fatalf("HEAD^1 = %s, want the fast-forwarded tip %s", got, tipSHA)
 	}
+	head := gitCmd(t, dir, "rev-parse", "HEAD")
 	run, err := sctx.DB.GetRun(sctx.Run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.HeadSHA != tipSHA {
-		t.Fatalf("persisted head = %s, want fast-forwarded head %s", run.HeadSHA, tipSHA)
+	if run.HeadSHA != head {
+		t.Fatalf("persisted head = %s, want the merged head %s", run.HeadSHA, head)
 	}
 }
