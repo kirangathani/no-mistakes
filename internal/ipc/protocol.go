@@ -549,12 +549,23 @@ type StepResultInfo struct {
 	LastActivityAt   *int64   `json:"last_activity_at,omitempty"`
 	LastActivity     *string  `json:"last_activity,omitempty"`
 	AgentPID         *int     `json:"agent_pid,omitempty"`
+	// Agent is the step's step_agents row: who runs it, recorded before its
+	// first agent turn starts. Nil when the step launched no agent.
+	Agent *StepAgentInfo `json:"agent,omitempty"`
 	// OverrideReason is non-empty when a human answered ActionApprove on this
 	// step's gate despite an unresolved external condition (currently: the CI
 	// step's live checks were still failing). See
 	// pipeline.ApprovalOverrideVerifier and db.StepResult.OverrideReason.
 	OverrideReason string `json:"override_reason,omitempty"`
 	SkipReason     string `json:"skip_reason,omitempty"`
+}
+
+// StepAgentInfo is one step's step_agents row (db.StepAgent).
+type StepAgentInfo struct {
+	Mode      string `json:"mode"`
+	Reviewers *int   `json:"reviewers,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
 }
 
 // --- Events (for subscribe stream) ---

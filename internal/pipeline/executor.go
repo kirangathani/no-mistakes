@@ -965,6 +965,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		}
 		stepAgent = &gateStepBoundaryAgent{inner: stepAgent, phase: stepName}
 		stepAgent = &lifecycleAgent{inner: stepAgent, onLifecycle: onAgentLifecycle, inflight: &e.agentTurns}
+		stepAgent = &stepAgentRecorder{Agent: stepAgent, db: e.db, runID: run.ID, stepName: stepName}
 		stepAgent = &perfRecordingAgent{
 			inner:    stepAgent,
 			db:       e.db,

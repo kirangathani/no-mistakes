@@ -11,6 +11,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/reviewqa"
@@ -159,6 +160,13 @@ func (s *ReviewStep) execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			singleOpts.Prompt = singlePrompt
 			singleOpts.JSONSchema = withMainTestVerdicts(singleOpts.JSONSchema)
 		}
+	}
+	if !deepDone {
+		// Before the single reviewer starts, including after a deep review
+		// fell back, so the step_agents row never names a council that is
+		// not running.
+		one := 1
+		pipeline.RecordStepAgentMode(sctx, types.StepReview, db.StepAgentSingle, &one)
 	}
 	for attempt := 1; !deepDone; attempt++ {
 		mainRole := sessionRole

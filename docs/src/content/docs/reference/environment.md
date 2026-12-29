@@ -278,6 +278,16 @@ A recorded `0` means the adapter reported zero; it is distinct from unknown.
 - Context: `workload_files`/`workload_lines` (bounded change size), `finding_count` (findings in the structured output), and `fallback_reason` (why a failed resume forced a fresh session, one of transient/parse/exit/spawn/unsupported/other).
 
 The count and timing definitions live in one authoritative place (`internal/agent/invocationmetrics.go`).
+
+An `agent_invocations` row is written only when a turn finishes, so the same database also records who is running a step while it runs: one `step_agents` row per run and step (primary key `run_id`, `step_name`), written before the step's first agent turn starts.
+Only a step that launches an agent (Intent, Review, Screenshots, Document, PR) gets a row; a skipped or carried step, a step with no agent work, and a run recorded before the table existed have none.
+
+- `mode`: `single`, or `council` for the [deep first review](/no-mistakes/reference/pipeline-steps/#review). `council` is written when the deep review is chosen, before its planner starts; if it falls back to the single reviewer, the row becomes `single` before that reviewer starts.
+- `reviewers`: behavior reviewers planned. `1` for `single`; NULL for a council until its plan is accepted.
+- `model`, `effort`: what the latest turn was launched with, after `agent_config`, `review_agents` overrides, a per-run Pi pin, and any fallback agent. A knob an `agent_args_override` flag pins natively records that flag's value (`--model x` or `--model=x`, the last occurrence winning). NULL when not known: a council's row before its planner launches, a knob the harness keeps as its default, or a raw pin whose value cannot be read.
+- `updated_at`: Unix seconds of the last write.
+
+The record is best-effort: a failed write is logged and never fails the run. `no-mistakes axi status` shows it for the active step as `agent`.
 Inspect the evidence with `no-mistakes stats --agents` (per-purpose aggregates, including a `METRICS` coverage count so a real zero is distinguishable from missing instrumentation) or `no-mistakes stats --run <id>` (one run's invocations, the per-round-vs-cumulative token split, and parked time).
 
 ## `NO_MISTAKES_TELEMETRY`

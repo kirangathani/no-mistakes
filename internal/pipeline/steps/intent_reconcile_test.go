@@ -37,7 +37,7 @@ var reconcileConversation = `{"kind":"provenance","task":"synthetic-task","sessi
 `
 
 func addition(text string, turn int, quote string) reconcileAddition {
-	return reconcileAddition{Text: text, Outcome: "change", About: "this-change", Quote: reconcileQuote{Turn: turn, Text: quote}}
+	return reconcileAddition{Text: text, Outcome: "change", About: "this-change", Kind: "captain", Quote: reconcileQuote{Turn: turn, Text: quote}}
 }
 
 func reconcileAnswer(t *testing.T, adds ...reconcileAddition) json.RawMessage {
@@ -483,5 +483,101 @@ func TestIntentReconcile_AWithdrawnDecisionIsNotAddedAgain(t *testing.T) {
 		if !strings.Contains(f.log(), "dropped: "+want) {
 			t.Fatalf("log lacks %q:\n%s", want, f.log())
 		}
+	}
+}
+
+// dispatcherConversation is a dispatcher-heavy window in the shape of a real
+// one: turn 1 relays a captain's answer and then gives instructions, turn 2
+// tells the agent to fix a reported finding, turn 3 says where to write a rule
+// and to re-run a flaky test, turn 4 repeats a recorded ruling, turn 5 says a
+// ruling is recorded elsewhere when the list lacks it, turn 6 is the captain.
+var dispatcherConversation = `{"kind":"turn","role":"dispatcher","text":"Captain's answer on export-format: (b), exports are written as CSV with a header row. Record it, commit, then start a fresh run."}
+{"kind":"turn","role":"dispatcher","text":"Your run came back with one finding, stale-cache-key, yours to fix: the cache key must include the locale. Fix it with a test, then start one new run."}
+{"kind":"turn","role":"dispatcher","text":"Write the export rule into NOTES.md in the same commit. If EXP-004 passes when re-run, treat its timeout as load and change nothing for it."}
+{"kind":"turn","role":"dispatcher","text":"digest-day is Mondays, as the captain ruled; it is in the list already."}
+{"kind":"turn","role":"dispatcher","text":"Captain's answer on retry-limit: keep three retries. Already recorded in decisions.md; do not record it again."}
+{"kind":"turn","role":"captain","text":"Put the export button in the toolbar."}
+`
+
+// A dispatcher quote is added only when the agent classes it as a ruling, and
+// a repeat is dropped only when the list holds the key it names; captain
+// quotes are not classed at all.
+func TestIntentReconcile_DispatcherWorkingInstructionsAreNotDecisions(t *testing.T) {
+	kinded := func(text string, turn int, quote, kind, repeats string) reconcileAddition {
+		a := addition(text, turn, quote)
+		a.Kind, a.Repeats = kind, repeats
+		return a
+	}
+	f := newReconcileFixture(t, dispatcherConversation, reconcileAnswer(t,
+		kinded("Exports are CSV with a header row.", 1, "exports are written as CSV with a header row", "ruling", ""),
+		kinded("The cache key includes the locale.", 2, "the cache key must include the locale", "finding", ""),
+		kinded("The export rule is written into NOTES.md in the same commit.", 3, "Write the export rule into NOTES.md in the same commit", "work", ""),
+		kinded("EXP-004's timeout is load and nothing changes for it.", 3, "treat its timeout as load and change nothing for it", "ruling-ish", ""),
+		kinded("The digest goes out on Mondays.", 4, "digest-day is Mondays", "recorded", "digest-day"),
+		kinded("Three retries are kept.", 5, "keep three retries", "recorded", "retry-limit"),
+		kinded("The export button sits in the toolbar.", 6, "Put the export button in the toolbar", "work", ""),
+	))
+	f.record(t, decisionLine("digest-day", "Send the digest on Mondays"))
+	f.execute(t)
+	f.load(t)
+	var got []string
+	for _, d := range f.sctx.Decisions.Items[1:] {
+		got = append(got, d.Role+": "+d.Text)
+	}
+	want := []string{
+		"dispatcher: Exports are CSV with a header row.",
+		"dispatcher: Three retries are kept.",
+		"captain: The export button sits in the toolbar.",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("added:\n%s\nwant:\n%s\nlog:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"), f.log())
+	}
+	for _, drop := range []string{
+		`addition 2 ("The cache key includes the locale.") quotes a dispatcher telling the agent to fix a reported finding, not a ruling`,
+		`addition 3 ("The export rule is written into NOTES.md in the same commit.") quotes a dispatcher instruction on how to do the work, not a ruling`,
+		`addition 4 ("EXP-004's timeout is load and nothing changes for it.") quotes a dispatcher turn with kind "ruling-ish"; only a ruling is added from one`,
+		`addition 5 ("The digest goes out on Mondays.") quotes a dispatcher repeating [digest-day], which the list holds`,
+	} {
+		if !strings.Contains(f.log(), "dropped: "+drop) {
+			t.Fatalf("log lacks the drop %q:\n%s", drop, f.log())
+		}
+	}
+}
+
+// The prompt tells the agent what a dispatcher turn may contribute and asks
+// for the class and the repeated key the code checks.
+func TestReconcilePrompt_ClassesDispatcherQuotes(t *testing.T) {
+	conv, err := conversation.Parse([]byte(dispatcherConversation))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := reconcilePrompt("Ship the export.", nil, nil, conv)
+	for _, want := range []string{
+		"A DISPATCHER turn is mostly instructions to the coding agent about how to do the work.",
+		`telling the agent to fix a finding the pipeline already reported`,
+		`"in the same commit"`,
+		"which tests to add, run or re-run",
+		"Judge this against the list only",
+		`- kind: "captain" when the quote is from a captain turn.`,
+		`- repeats: for kind "recorded"`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("prompt lacks %q", want)
+		}
+	}
+	var schema struct {
+		Properties struct {
+			Additions struct {
+				Items struct {
+					Required []string `json:"required"`
+				} `json:"items"`
+			} `json:"additions"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(reconcileSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if req := strings.Join(schema.Properties.Additions.Items.Required, ","); !strings.Contains(req, "kind") || !strings.Contains(req, "repeats") {
+		t.Fatalf("schema requires %s", req)
 	}
 }

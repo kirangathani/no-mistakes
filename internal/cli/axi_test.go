@@ -220,6 +220,7 @@ func TestRunObjectRendersActiveStepDiagnostics(t *testing.T) {
 				LastActivityAt:   &last,
 				LastActivity:     "codex started pid=4242",
 				AgentPID:         &pid,
+				Agent:            "council of 4, model opus, effort high",
 				FixRoundCount:    0,
 				PendingFixSource: db.RoundSelectionSourceAutoFix,
 				QuietWarning:     10 * time.Minute,
@@ -229,10 +230,10 @@ func TestRunObjectRendersActiveStepDiagnostics(t *testing.T) {
 	out := axiDoc(runObjectField(rv))
 
 	for _, want := range []string{
-		"active_steps[1]{step,status,active_for,round_active_for,last_activity,agent_pid,round}:\n",
+		"active_steps[1]{step,status,active_for,round_active_for,last_activity,agent_pid,agent,round}:\n",
 		"review,fixing,20m0s,30s",
 		"quiet 11m0s ago: codex started pid=4242",
-		`,"4242",auto-fix 1`,
+		`,"4242","council of 4, model opus, effort high",auto-fix 1`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("active diagnostics missing %q in:\n%s", want, out)
@@ -259,7 +260,7 @@ func TestRunObjectRendersLegacyActiveStepWithoutRoundClock(t *testing.T) {
 	}
 
 	out := axiDoc(runObjectField(rv))
-	if !strings.Contains(out, `review,running,2m0s,"",unknown,"",starting`) {
+	if !strings.Contains(out, `review,running,2m0s,"",unknown,"","",starting`) {
 		t.Fatalf("legacy active step should retain its step clock and leave the unavailable round clock blank:\n%s", out)
 	}
 }
