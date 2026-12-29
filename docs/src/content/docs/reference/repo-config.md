@@ -198,7 +198,7 @@ Select the branch that newly created pull requests target.
 | Trust | Trusted default branch, unless `allow_repo_commands: true` is explicitly enabled there |
 
 Use this when the repository's integration branch differs from its forge default branch, for example `develop` instead of `main`.
-The configured branch is used for PR creation, and as the base the [base check](/no-mistakes/reference/pipeline-steps/#rebase) and Push dry-merge the branch against.
+The configured branch is used for PR creation, and as the base the [Merge step](/no-mistakes/reference/pipeline-steps/#merge) merges into the branch and Push dry-merges the branch against.
 When unset, no-mistakes preserves the existing behavior and targets `Repo.DefaultBranch`.
 
 PR lookup matches an existing PR by branch alone, never filtered by base, so a `pr.base_branch` change after a PR was opened updates that PR instead of opening a duplicate against the new base.
@@ -805,14 +805,14 @@ The key still parses so an existing `.no-mistakes.yaml` keeps loading. A file th
 
 ### rebase.strategy
 
-Retired. The [Rebase step](/no-mistakes/reference/pipeline-steps/#rebase) is a base check that never rebases or merges anything into the change, so there is no integration shape to choose.
+Retired. The [Merge step](/no-mistakes/reference/pipeline-steps/#merge) always merges the base into the branch with an ordinary merge commit and never rebases, so there is no integration shape to choose.
 
 | | |
 |---|---|
 | Type | `string` (parsed and ignored) |
 | Status | Retired tombstone; no effect |
 
-The key still parses, with any value, so an existing `.no-mistakes.yaml` keeps loading. A file that sets it logs `rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect` when it is loaded. Remove the block.
+The key still parses, with any value, so an existing `.no-mistakes.yaml` keeps loading. A file that sets it logs `rebase.strategy is retired: the Merge step always merges the base with an ordinary merge commit and never rebases, and this setting has no effect` when it is loaded. Remove the block.
 
 ### commit.fix_message
 

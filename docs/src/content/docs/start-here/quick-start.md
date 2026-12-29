@@ -122,7 +122,7 @@ See [Driving no-mistakes as an agent](/no-mistakes/guides/agents/#driving-no-mis
 The pipeline runs these steps in order:
 
 1. **Intent** - use agent-supplied intent when present, otherwise infer author intent from recent local agent transcripts
-2. **Rebase** - the base check: the branch must merge cleanly with the latest base; nothing is merged in
+2. **Merge** - the latest base is merged into the branch with an ordinary merge commit; a conflict goes back to the coding agent
 3. **Lint** - your configured lint commands (skipped when none is configured)
 4. **Test** - your configured test commands, with no agent (skipped when none is configured)
 5. **Review** - AI code review of your diff

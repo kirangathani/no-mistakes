@@ -11,7 +11,7 @@ intent → rebase → lint → test → review → screenshots → document → 
 
 ```mermaid
 flowchart LR
-  intent["Intent"] --> rebase["Rebase (base check)"] --> lint["Lint"] --> test["Test"] --> review["Review"] --> screenshots["Screenshots"] --> document["Document"] --> push["Push"] --> pr["PR"] --> ci["CI"]
+  intent["Intent"] --> rebase["Merge"] --> lint["Lint"] --> test["Test"] --> review["Review"] --> screenshots["Screenshots"] --> document["Document"] --> push["Push"] --> pr["PR"] --> ci["CI"]
   lint -. findings .-> action["Coding agent fixes, commits, re-attaches / approve / skip / abort"]
   test -. findings .-> action
   review -. findings .-> action
@@ -27,7 +27,7 @@ A repository can add to this sequence but never subtract from it: [`gates`](/no-
 
 The pipeline is opinionated so that "passed the gate" has a stable meaning:
 
-- the branch was checked first: it contains the pushed branch's remote tip and merges cleanly with the freshly fetched base, which no-mistakes never merges into it
+- the branch was merged first: it contains the pushed branch's remote tip and the freshly fetched base, merged in by code when the merge was clean and by the coding agent when it conflicted
 - any configured lint and test commands, review, the screenshot check when browser tests saved screenshots, and docs ran before any branch push to the configured target, and the branch still merged cleanly with a freshly fetched base immediately before that push
 - every repository-declared gate ran at its configured point before Push, unless the operator explicitly skipped it after a failure
 - the human stayed in control when a step needed judgment
@@ -39,7 +39,7 @@ The pipeline is opinionated so that "passed the gate" has a stable meaning:
 | # | Step | What it does |
 |---|---|---|
 | 1 | **Intent** | Use supplied intent or infer it from recent local agent transcripts |
-| 2 | **Rebase** (base check) | Check that the branch contains the pushed branch's remote tip and merges cleanly with the fresh base; it integrates nothing, and a conflict fails the run |
+| 2 | **Merge** (stored as `rebase`) | Check that the branch contains the pushed branch's remote tip, then merge the fresh base into it with an ordinary merge commit; a conflict stops the run for the coding agent |
 | 3 | **Lint** | Run the configured `commands.lint_program` (whole-program), then `commands.lint` (per-file); skipped when neither is configured |
 | 4 | **Test** | Run the configured `commands.test` (`commands.test_related` under `test.mode: weak`), then `commands.test_browser`; no agent; skipped when none is configured |
 | 5 | **Review** | AI code review of your diff |
@@ -52,8 +52,8 @@ The pipeline is opinionated so that "passed the gate" has a stable meaning:
 ## Why these steps, in this order
 
 - **Intent first** so downstream agent prompts and generated PR descriptions can include author intent supplied by the agent or inferred from transcripts.
-- **Base check next** so nothing runs on a branch that cannot merge with the latest base or that lacks commits already on its pushed branch.
-  No Mistakes never merges or rebases anything into the change: the coding agent owns the branch's history and resolves any conflict itself.
+- **Merge next** so every later step tests and reviews the branch merged with the latest base, and nothing runs on a branch that lacks commits already on its pushed branch.
+  A clean merge is made by code; nothing is ever rebased, and a conflict is resolved by the coding agent, never by an agent inside No Mistakes.
   The check also stops when the branch would silently bundle commits from a local default branch that were never pushed to `origin/<default_branch>`, and the pipeline skips the rest when the branch has no diff against the base.
 - **Lint and Test before Review** so the reviewer reads a change that already passes the deterministic checks.
 - **Review before Document** so it reads the change as submitted, before the Document step edits anything.

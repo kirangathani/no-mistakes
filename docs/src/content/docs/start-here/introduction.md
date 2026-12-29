@@ -22,7 +22,7 @@ ready.
 `no-mistakes` sits in that gap. It gives you a deliberate local gate before the
 branch reaches the configured push target:
 
-- **Before** the code is public, it checks that the branch merges cleanly with the latest base (it never merges or rebases anything in), runs lint, runs your configured tests, runs a structured AI code review, has an agent judge the screenshots your browser tests saved, checks that docs are in sync, and only then pushes to the configured target and opens the PR.
+- **Before** the code is public, it merges the latest base into the branch (a merge commit, never a rebase; a conflict goes back to the coding agent), runs lint, runs your configured tests, runs a structured AI code review, has an agent judge the screenshots your browser tests saved, checks that docs are in sync, and only then pushes to the configured target and opens the PR.
 - **After** the push, it watches CI. On GitHub, GitLab, Forgejo, and Azure DevOps it also watches PR mergeability. A failing check or a merge conflict parks the run with a finding.
 - **Throughout**, every step can pause for your approval. You see the findings and decide when to ship. No Mistakes never fixes your code: you or your coding agent fix the findings, commit, and push again, which starts a new run on the new head.
 

@@ -15,7 +15,7 @@ CI and mergeability.
 
 Without any provider setup, `no-mistakes` still gives you the local gate:
 
-- the base check (rebase)
+- the Merge step (stored as `rebase`)
 - lint
 - test
 - review

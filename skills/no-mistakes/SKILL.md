@@ -7,7 +7,7 @@ user-invocable: true
 # no-mistakes
 
 `no-mistakes` is a local gate that validates your code changes through a pipeline
-(intent, rebase (the base check), lint, test, review, screenshots, document, push, PR, CI) before they reach
+(intent, merge (stored as `rebase`), lint, test, review, screenshots, document, push, PR, CI) before they reach
 the configured push target. You drive it through the `no-mistakes axi` command family, which prints
 machine-readable [TOON](https://toonformat.dev) to stdout and progress to stderr.
 
@@ -231,11 +231,15 @@ Run the pipeline and decide on its findings as they come up:
      failing code verdict. Explicit per-run skips retain their existing behavior.
    - `failed` or `cancelled` - they did not; read the output and address it.
      Follow the custody guidance below before fixing whatever the output
-     points at (a failing test, a lint error, a finding you skipped). No Mistakes
-     never merges or rebases anything into your branch: when the base check or
-     Push reports a merge conflict with the base, merge the base into your branch
-     and resolve it yourself; when it reports pushed-branch commits your head
-     does not contain, run `no-mistakes axi sync` first. Commit the
+     points at (a failing test, a lint error, a finding you skipped). The Merge
+     step merges the base into your branch itself when the merge is clean, and
+     `axi run` fast-forwards your branch to that merge commit (`merge_commit`
+     says whether it could; when it says `not_taken`, clean the worktree and run
+     `no-mistakes axi sync` before committing). `BASE_MERGE_CONFLICT` means the
+     merge conflicts: follow its `help` protocol - merge the base yourself (never
+     rebase), resolve additively, commit, run again. When Push reports a conflict,
+     merge the base and resolve it yourself; when the output reports pushed-branch
+     commits your head does not contain, run `no-mistakes axi sync` first. Commit the
      fix on the same feature branch, then submit it with
      `no-mistakes axi run --intent "..."`. A fresh run or `rerun` is a
      *between-runs* action, correct only after a terminal outcome like this -

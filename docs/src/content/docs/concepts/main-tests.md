@@ -11,7 +11,7 @@ Code decides every step of this. The coding agent only proposes.
 
 Only when every branch test passed (the unit tests, the related tests under [`test.mode: weak`](/no-mistakes/reference/repo-config/#testmode), and the browser tests), the Test step:
 
-1. Takes **main** to be the base tip this run's base check verified, and the branch's changes to be `git diff -M <merge-base> <head>`.
+1. Takes **main** to be the base tip this run's [Merge step](/no-mistakes/reference/pipeline-steps/#merge) verified (and merged into the head), and the branch's changes to be `git diff -M <merge-base> <head>`.
 2. For each file the branch modified, moved (renamed) or deleted that main still has at the base tip, decides what it is: a unit test file (`tests/*.test.sh` at any depth, `test_*.py`, `*_test.py`, `*.test.<js|jsx|ts|tsx|mjs|cjs|mts|cts>`, `*.spec.<same>`, `*_test.go`), or a browser case file: a file this run's own browser tests recorded in their [coverage record](/no-mistakes/reference/repo-config/#commandstest_browser), or, for a file the branch deleted, one main's browser suite lists in its plan (read in list mode in a checkout of main). A browser harness that records no coverage names no per-test result, so its case files are not run. Anything else is not a test file.
 3. **Unit test files**, one at a time: writes main's version over the branch's file in the run's worktree (removing the branch's moved copy), runs [`commands.test_main`](/no-mistakes/reference/repo-config/#commandstest_main) with `{files}` set to that file and `NO_MISTAKES_TEST_REPORT` naming where it writes its per-test report, and restores the worktree to the head exactly, failing the step if it cannot.
 4. **Browser case files**, in one invocation: the same overlay, then `commands.test_browser` with `NO_MISTAKES_BROWSER_TESTS` naming main's case files, its per-test coverage records being the report, and a throwaway screenshot directory so main's cases never reach the [Screenshots](/no-mistakes/reference/pipeline-steps/#screenshots) step.
@@ -62,10 +62,10 @@ A run whose only change is its overrides goes straight to Review. The executor t
 
 - the run has overrides, and the previous run on the branch has the same head, failed with `OLD_MAIN_TESTS_ONLY` alone (its Test findings are `old-main-test` items and nothing else, so an override never carries a failing branch test), never published, and was not interrupted;
 - the trusted config, skips and PR base are unchanged;
-- this run's base check verified the same base tip the stopped run's old tests ran against;
+- this run's Merge step verified the same base tip the stopped run's old tests ran against, and left the head as it was (it had nothing to merge);
 - this run's overrides, checked as above against the decisions as Intent left them, cover every test that run stopped on.
 
-Then Lint (when it passed there on its own) and Test are carried from the stopped run, Test with the overridden tests listed for Review, and **no test command runs**. The base check always runs, because it confirms the base tip; Intent runs as on every run, and its own skip rule makes it a no-op when nothing it reads changed. Anything that fails a condition leaves the run on its ordinary path, with the reason in the run's resume note.
+Then Lint (when it passed there on its own) and Test are carried from the stopped run, Test with the overridden tests listed for Review, and **no test command runs**. The Merge step always runs, because it confirms the base tip; Intent runs as on every run, and its own skip rule makes it a no-op when nothing it reads changed. Anything that fails a condition leaves the run on its ordinary path, with the reason in the run's resume note.
 
 Any code change is a new head, so the route is closed and [today's resume rules](/no-mistakes/reference/global-config/#resume_after_fix) apply: Test runs again, old tests included, and the overrides file must be passed again. A Test step carried on a fix that changed no product file carries its old-test record too, but only against the same base tip and only when this run's overrides still cover every counted test.
 
@@ -89,5 +89,5 @@ A turn that leaves a verdict out is asked once more for exactly those (resuming 
 
 - A test's identity is the name its runner reports. Two cases with one name in one file (pytest classes, say) are one test. A name built from a runtime value differs between the two sides, so it is `not-run`, never compared: name tests with constant strings.
 - In Go, main's file is compiled with the branch's other test files of its package. When the branch moved a helper between them, main's file may not build against the branch, and every test in it is `failing` with the build output in the step log.
-- When the head does not contain the base tip, a test can fail because main changed behavior after the branch left it. Merge main into the branch (never rebase) and run again.
+- The Merge step merges the base into the head before Test runs, so main's old tests always run against a head that contains the base tip they come from.
 - What `commands.test_main` runs is the repository's choice: an empty report, a report that names nothing, or a command that is not set, is `not-run` and left to whatever runs the tests later.

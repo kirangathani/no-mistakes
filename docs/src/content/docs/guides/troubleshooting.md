@@ -232,20 +232,21 @@ The guard compares tracked and untracked, non-ignored files before and after the
 An error that starts with `cannot record the worktree before the agent turn, so it cannot be held read-only` or `cannot verify the agent turn left the worktree unchanged` means the snapshot itself failed, for example because the work directory is not a Git repository; the guard fails closed.
 Inspect the step log, fix any finding yourself, commit, and re-attach. [Read-only agent turns](/no-mistakes/reference/pipeline-steps/#read-only-agent-turns) owns the rule.
 
-### The Rebase step fails with a merge conflict or unsynced commits
+### The Merge step stops with a conflict or unsynced commits
 
-The Rebase step is a base check and integrates nothing; Push repeats its dry merge against a freshly fetched base. Either fails the run with an error that names the fix:
+The Merge step merges the base into the branch itself when it can; Push repeats a dry merge against a freshly fetched base. They stop the run with output that names the fix:
 
-- `merge conflict with origin/<base> in <files>` means the branch does not merge cleanly with the base. Merge `origin/<base>` into your branch, resolve the conflict, commit, and re-attach.
+- `outcome: BASE_MERGE_CONFLICT` with `base_merge_conflicts` means merging the base conflicts, or your own merge left a conflict marker. Follow the printed protocol: merge `origin/<base>` into your branch (never rebase), resolve every conflict additively, commit, and run `axi run` again. The run goes on from the Merge step.
+- `merge conflict with origin/<base> in <files>` from Push means the base moved during the run and now conflicts. Merge it into your branch, resolve, commit, and re-attach.
 - `<pushed branch> has commits this head does not contain` means the pushed branch carries commits your head lacks, typically an earlier run's Document edits. Run `no-mistakes axi sync`, bring them into your branch, commit, and re-attach.
 
-[Rebase](/no-mistakes/reference/pipeline-steps/#rebase) owns the exact checks.
+[Merge](/no-mistakes/reference/pipeline-steps/#merge) owns the exact checks.
 
 ### Document fails with `docs edits may not change code`
 
 The Document agent changed something outside its remit, or a repository check failed on its edits (`the document edits broke the ...`). The step fails before publishing anything, and no earlier step re-runs. Fix any real documentation gap yourself, commit, and re-attach; [Document](/no-mistakes/reference/pipeline-steps/#document) owns what the agent may change and which checks re-run.
 
-### Rebase pauses because the branch carries unpushed default-branch commits
+### Merge pauses because the branch carries unpushed default-branch commits
 
 This means a local default branch ahead of `origin/<default_branch>` is a strict ancestor of your branch, so the branch may contain unrelated local-default work.
 `no-mistakes` pauses with an `ask-user` finding instead of silently bundling that ambiguous work into the PR. If the local default tip and your branch `HEAD` are equal, it treats the commits as the intended delivery work and continues.

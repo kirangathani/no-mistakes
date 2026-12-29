@@ -94,11 +94,12 @@ guard. The Document agent's own edits are limited and checked mechanically
 ([Document](/no-mistakes/reference/pipeline-steps/#document)).
 Configured commands for Test, Lint, and repository gates still run, and a
 failure parks for the coding agent, except a failing whole-program lint, which
-fails the run. A failing CI check parks the same way. No Mistakes never merges
-the base into the change: a conflict with the base fails the run at the
-[base check](/no-mistakes/reference/pipeline-steps/#rebase), or again just
-before Push, and the coding agent merges the base itself, commits, and
-re-attaches.
+fails the run. A failing CI check parks the same way. The
+[Merge step](/no-mistakes/reference/pipeline-steps/#merge) merges the base
+into the change by code when the merge is clean; a conflict stops the run with
+`BASE_MERGE_CONFLICT` (or fails it again just before Push), and the coding
+agent merges the base itself, resolves, commits, and re-attaches. No agent
+inside No Mistakes resolves a conflict.
 
 Once the pipeline has committed on the run (the Document step's edits), a fresh
 `axi run` refuses because the pipeline still owns the branch, and while that
