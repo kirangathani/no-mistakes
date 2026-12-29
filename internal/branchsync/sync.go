@@ -93,14 +93,18 @@ type LocalState struct {
 }
 
 type PipelineState struct {
-	RunID          string
-	Status         string
-	Phase          string
-	SubmittedHead  string
-	CurrentHead    string
-	PushedHead     string
-	PushedAt       int64
-	PushGeneration int64
+	RunID         string
+	Status        string
+	Phase         string
+	SubmittedHead string
+	CurrentHead   string
+	// OnlyMergeCommit is set when CurrentHead moved past SubmittedHead only
+	// by the run's Merge step's clean merge of the base
+	// (db.HeadIsOnlyMergeCommit): the run holds no pipeline work there.
+	OnlyMergeCommit bool
+	PushedHead      string
+	PushedAt        int64
+	PushGeneration  int64
 }
 
 type TargetState struct {
@@ -1763,6 +1767,7 @@ func (s *Service) inspect(ctx context.Context) (State, *db.Run, bool) {
 		RunID: run.ID, Status: string(run.Status), SubmittedHead: ptr(run.SubmittedHeadSHA), CurrentHead: run.HeadSHA,
 		PushedHead: ptr(run.LastPushedSHA), PushedAt: value(run.LastPushedAt), PushGeneration: value(run.PushGeneration),
 	}
+	state.Pipeline.OnlyMergeCommit = s.DB.HeadIsOnlyMergeCommit(run)
 	state.PRState = normalizePRState(run.PRState)
 	state.Target = TargetState{Kind: ptr(run.PushTargetKind), URL: displayTarget(s.Repo.PushURL()), Ref: ptr(run.PushRef)}
 	state.Target.Remote = s.remoteName(ctx)
@@ -1781,7 +1786,11 @@ func (s *Service) inspect(ctx context.Context) (State, *db.Run, bool) {
 				s.classifyCustodyReturned(ctx, &state)
 				return state, run, true
 			}
-			s.classifyPipelineOwned(ctx, &state, run, "the pipeline head has moved but has not been successfully pushed; do not make local follow-up commits yet")
+			message := "the pipeline head has moved but has not been successfully pushed; do not make local follow-up commits yet"
+			if state.Pipeline.OnlyMergeCommit {
+				message = "a validation run is active on this branch; its head is only the Merge step's merge commit of the base, which `axi run` takes into your branch, so a fix committed on top of it may be submitted"
+			}
+			s.classifyPipelineOwned(ctx, &state, run, message)
 			return state, run, false
 		}
 		// The head never left the submitted head and nothing was pushed. An
@@ -2538,11 +2547,12 @@ func releasedSubmittedHeadRun(run *db.Run) bool {
 		run.LastPushedSHA == nil && run.TerminalHeadVerifiedAt != nil && runHeadUnmoved(run)
 }
 
-// RunHeadUnmoved reports whether the classified run's pipeline head still
-// equals the submitted head, i.e. the run holds no pipeline-authored commits
-// whose loss a fresh gate push could cause.
-func RunHeadUnmoved(state State) bool {
-	return state.Pipeline.SubmittedHead != "" && state.Pipeline.CurrentHead == state.Pipeline.SubmittedHead
+// RunHoldsNoPipelineWork reports whether the classified run's pipeline head
+// still equals the submitted head, or moved only by the Merge step's merge
+// commit of the base (PipelineState.OnlyMergeCommit), i.e. the run holds no
+// pipeline-authored work whose loss a fresh gate push could cause.
+func RunHoldsNoPipelineWork(state State) bool {
+	return state.Pipeline.SubmittedHead != "" && (state.Pipeline.CurrentHead == state.Pipeline.SubmittedHead || state.Pipeline.OnlyMergeCommit)
 }
 
 // classifyCustodyReturned reports a branch whose stranded terminal run was

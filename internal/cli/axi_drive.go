@@ -689,12 +689,13 @@ func freshRunBranchOwnershipState(ctx context.Context, env *axiEnv) *branchsync.
 	switch state.State {
 	case branchsync.StatePipelineOwned:
 		// The ownership block exists to keep a fresh push from discarding
-		// pipeline commits that live only in the gate. An ACTIVE run whose
-		// head has not moved yet holds none, so the pre-existing supersede
-		// flow (push new commits over an in-flight run) stays available; a
-		// terminal unmoved run never reaches here because cancellation
-		// releases the branch as user_owned.
-		if branchsync.RunHeadUnmoved(state) {
+		// pipeline commits that live only in the gate. A run whose head has
+		// not moved, or moved only by the Merge step's merge commit of the
+		// base, holds none, so the supersede flow (push new commits over an
+		// in-flight run) stays available; a terminal unmoved run never
+		// reaches here because cancellation releases the branch as
+		// user_owned.
+		if branchsync.RunHoldsNoPipelineWork(state) {
 			return nil
 		}
 		return &state

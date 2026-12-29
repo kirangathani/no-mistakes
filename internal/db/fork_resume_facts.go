@@ -132,6 +132,22 @@ func (d *DB) SetRunMergedHead(runID, head string) error {
 	return nil
 }
 
+// HeadIsOnlyMergeCommit reports whether the run's head moved past what was
+// submitted only by its Merge step's clean merge of the base: the head is
+// exactly that merge commit, which holds no work of the pipeline's own. It is
+// the one owner of that question for gate admission
+// (daemon.refuseWhileUnpublished) and branch custody (branchsync.inspect): a
+// fix committed on top of the merge commit, or a push without it, loses
+// nothing, and the next run merges the base again. Unreadable facts answer
+// false, so ownership fails closed.
+func (d *DB) HeadIsOnlyMergeCommit(run *Run) bool {
+	if run == nil || run.HeadSHA == "" {
+		return false
+	}
+	facts, err := d.GetRunResumeFacts(run.ID)
+	return err == nil && facts != nil && facts.MergedHead != "" && facts.MergedHead == run.HeadSHA
+}
+
 // SetRunResumeNote records what the run continued from, or why it did not.
 func (d *DB) SetRunResumeNote(runID, note string) error {
 	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET resume_note = ? WHERE run_id = ?`, note, runID); err != nil {
