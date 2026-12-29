@@ -357,3 +357,16 @@ func TestProfileString(t *testing.T) {
 		t.Errorf("Profile.String() = %q", got)
 	}
 }
+
+func TestEffectiveProfileDropsAKnobTheRawArgsPin(t *testing.T) {
+	p := Profile{Model: "sonnet", Effort: EffortHigh}
+	if got := EffectiveProfile(types.AgentClaude, p, nil); got != p {
+		t.Fatalf("unpinned = %+v, want %+v", got, p)
+	}
+	if got := EffectiveProfile(types.AgentClaude, p, []string{"--model=opus"}); got != (Profile{Effort: EffortHigh}) {
+		t.Fatalf("raw --model pins the model, so it is unknown: got %+v", got)
+	}
+	if got := EffectiveProfile(types.AgentOpenCode, Profile{Model: "a/b"}, nil); got.Model != "a/b" {
+		t.Fatalf("a request-carried model reaches the harness: got %+v", got)
+	}
+}

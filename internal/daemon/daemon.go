@@ -1577,6 +1577,15 @@ func stepToInfo(d *db.DB, s *db.StepResult) ipc.StepResultInfo {
 		LastActivity:   s.LastActivity,
 		AgentPID:       s.AgentPID,
 	}
+	if row, err := stepAgentRow(d, s); err == nil && row != nil {
+		info.Agent = &ipc.StepAgentInfo{Mode: row.Mode, Reviewers: row.Reviewers}
+		if row.Model != nil {
+			info.Agent.Model = *row.Model
+		}
+		if row.Effort != nil {
+			info.Agent.Effort = *row.Effort
+		}
+	}
 	if s.StepName == types.StepDocument {
 		if combined, err := d.HasAgentInvocationPurpose(s.RunID, string(s.StepName), "housekeeping"); err == nil && combined {
 			info.WorkScope = ipc.WorkScopeDocumentLintHousekeeping
@@ -1601,4 +1610,11 @@ func stepToInfo(d *db.DB, s *db.StepResult) ipc.StepResultInfo {
 		info.PendingFixSource = rounds.PendingFixSource
 	}
 	return info
+}
+
+func stepAgentRow(d *db.DB, s *db.StepResult) (*db.StepAgent, error) {
+	if d == nil {
+		return nil, nil
+	}
+	return d.GetStepAgent(s.RunID, string(s.StepName))
 }

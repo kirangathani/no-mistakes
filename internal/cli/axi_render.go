@@ -56,6 +56,7 @@ type activeStepRow struct {
 	RoundActiveFor string `toon:"round_active_for"`
 	LastActivity   string `toon:"last_activity"`
 	AgentPID       string `toon:"agent_pid"`
+	Agent          string `toon:"agent"`
 	Round          string `toon:"round"`
 }
 
@@ -104,6 +105,8 @@ type stepView struct {
 	LastActivityAt   *int64
 	LastActivity     string
 	AgentPID         *int
+	// Agent summarizes the step's step_agents row (stepAgentSummary).
+	Agent            string
 	RoundCount       int
 	FixRoundCount    int
 	PendingFixSource string
@@ -165,6 +168,7 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 			RoundStartedAt:   s.RoundStartedAt,
 			LastActivityAt:   s.LastActivityAt,
 			AgentPID:         s.AgentPID,
+			Agent:            stepAgentSummaryFromIPC(s.Agent),
 			RoundCount:       s.RoundCount,
 			FixRoundCount:    s.FixRoundCount,
 			PendingFixSource: s.PendingFixSource,
@@ -216,6 +220,11 @@ func runViewFromDB(r *db.Run, steps []*db.StepResult, database *db.DB) runView {
 		}
 		if s.DurationMS != nil {
 			sv.DurationMS = *s.DurationMS
+		}
+		if database != nil && (s.Status == types.StepStatusRunning || s.Status == types.StepStatusFixing) {
+			if row, err := database.GetStepAgent(s.RunID, string(s.StepName)); err == nil && row != nil {
+				sv.Agent = stepAgentSummary(row.Mode, row.Reviewers, deref(row.Model), deref(row.Effort))
+			}
 		}
 		if database != nil && s.StepName == types.StepDocument {
 			if combined, err := database.HasAgentInvocationPurpose(s.RunID, string(s.StepName), "housekeeping"); err == nil && combined {
@@ -364,6 +373,7 @@ func (rv runView) activeRows() []activeStepRow {
 			RoundActiveFor: s.roundActiveFor(),
 			LastActivity:   s.lastActivitySummary(),
 			AgentPID:       s.agentPIDString(),
+			Agent:          s.Agent,
 			Round:          s.roundSummary(),
 		})
 	}
@@ -810,4 +820,33 @@ func emitError(cmd *cobra.Command, code int, msg string, help ...string) error {
 	}
 	emitDoc(cmd, fields...)
 	return &exitError{code: code}
+}
+
+// stepAgentSummary renders a step_agents row for axi status, e.g.
+// "council of 4, model opus, effort high" or "single, model sonnet". A council
+// whose plan is not accepted yet reads "council (planning)"; an unknown model
+// or effort is left out.
+func stepAgentSummary(mode string, reviewers *int, model, effort string) string {
+	parts := []string{mode}
+	if mode == db.StepAgentCouncil {
+		if reviewers != nil {
+			parts[0] = fmt.Sprintf("council of %d", *reviewers)
+		} else {
+			parts[0] = "council (planning)"
+		}
+	}
+	if model != "" {
+		parts = append(parts, "model "+model)
+	}
+	if effort != "" {
+		parts = append(parts, "effort "+effort)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func stepAgentSummaryFromIPC(a *ipc.StepAgentInfo) string {
+	if a == nil {
+		return ""
+	}
+	return stepAgentSummary(a.Mode, a.Reviewers, a.Model, a.Effort)
 }
