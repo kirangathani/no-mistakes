@@ -39,6 +39,14 @@ var regexAfterKeyword = map[string]bool{
 // {expression} is tokenized as JavaScript.
 func tokenizeJS(src []byte, jsx bool) ([]token, error) {
 	t := jsTokenizer{src: src, jsx: jsx}
+	if bytes.HasPrefix(src, []byte("#!")) {
+		// A hashbang, valid only at byte 0, tells the system how to run the
+		// file: the whole line is a token, so changing it is a code change.
+		for t.i < len(src) && src[t.i] != '\n' {
+			t.i++
+		}
+		t.emit(string(src[:t.i]), false)
+	}
 	if err := t.code(false); err != nil {
 		return nil, err
 	}
@@ -177,6 +185,10 @@ func (t *jsTokenizer) code(inJSX bool) error {
 			if err := t.regex(); err != nil {
 				return err
 			}
+		case c == '<' && t.i+1 < len(t.src) && t.src[t.i+1] == '<':
+			// "<<" is one token, so its second "<" is not read as a JSX tag.
+			t.emit("<<", false)
+			t.i += 2
 		case c == '<' && t.jsx && t.regexAllowed() && t.jsxStarts():
 			if err := t.element(); err != nil {
 				return err

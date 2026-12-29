@@ -246,3 +246,31 @@ func TestTokenizeJS_PlainTypeScriptKeepsTypeAssertions(t *testing.T) {
 		t.Fatalf("a .ts type assertion did not tokenize: %v", err)
 	}
 }
+
+// A hashbang on the first line is an instruction to the system: it reads as
+// one token, so comments beside it may change and the line itself may not.
+func TestCheck_Hashbang(t *testing.T) {
+	src := "#!/usr/bin/env node\n// runs the job\nrun();\n"
+	if result := Check([]Change{modified("run.mjs", src, strings.Replace(src, "runs the job", "starts the job", 1))}); !result.OK() {
+		t.Fatalf("a comment edit below a hashbang was refused: %s", result.Error())
+	}
+	for name, after := range map[string]string{
+		"edited":        strings.Replace(src, "node", "deno", 1),
+		"removed":       strings.TrimPrefix(src, "#!/usr/bin/env node\n"),
+		"not on byte 0": "\n" + src,
+	} {
+		if result := Check([]Change{modified("run.mjs", src, after)}); result.OK() {
+			t.Errorf("hashbang %s: allowed", name)
+		}
+	}
+}
+
+func TestCheck_LeftShiftIsNotJSX(t *testing.T) {
+	src := "let n = 0; // the sum\nn |= (d & 31) << shift;\nn <<= k;\nconst v = <b>{1 <<k}</b>;\n"
+	if result := Check([]Change{modified("a.mjs", src, strings.Replace(src, "the sum", "the total", 1))}); !result.OK() {
+		t.Fatalf("a comment edit beside a left shift was refused: %s", result.Error())
+	}
+	if result := Check([]Change{modified("a.mjs", src, strings.Replace(src, "31) << shift", "31) < shift", 1))}); result.OK() {
+		t.Fatal("a left shift changed to a comparison was allowed")
+	}
+}
