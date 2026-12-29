@@ -138,10 +138,11 @@ type knob struct {
 	mechanism Mechanism
 	// args renders the native argv fragment. Nil for non-args mechanisms.
 	args func(value string) []string
-	// pinned reports whether raw agent_args_override args already set this
-	// knob through the mechanism this harness actually uses. Nil means a raw
-	// override can never reach the knob, so there is nothing to defer to.
-	pinned func(rawArgs []string) bool
+	// pins lists, in argument order, each raw agent_args_override occurrence
+	// that sets this knob through the mechanism this harness actually uses.
+	// Nil means a raw override can never reach the knob, so there is nothing
+	// to defer to.
+	pins func(rawArgs []string) []pin
 	// validate rejects a value this harness structurally cannot accept.
 	validate func(value string) error
 }
@@ -155,18 +156,70 @@ func flagArgs(flag string) func(string) []string {
 	return func(value string) []string { return []string{flag, value} }
 }
 
-// flagPinned matches a flag in both its `--flag value` and `--flag=value`
+// pin is one raw agent_args_override occurrence that sets a knob. ok is false
+// when its value cannot be read (a bare trailing flag, an empty value, or a
+// flag followed by another flag).
+type pin struct {
+	value string
+	ok    bool
+}
+
+// pinned reports whether raw agent_args_override args already set this knob
+// through the mechanism the harness actually uses.
+func (k knob) pinned(rawArgs []string) bool { return k.pins != nil && len(k.pins(rawArgs)) > 0 }
+
+// pinnedValue is the value the raw args give the knob: the last occurrence
+// wins, as it does on every harness's command line. ok is false when nothing
+// pins it or the winning occurrence cannot be read.
+func (k knob) pinnedValue(rawArgs []string) (string, bool) {
+	if k.pins == nil {
+		return "", false
+	}
+	found := k.pins(rawArgs)
+	if len(found) == 0 {
+		return "", false
+	}
+	last := found[len(found)-1]
+	return last.value, last.ok
+}
+
+func readPin(value string) pin {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+		value = value[1 : len(value)-1]
+	}
+	return pin{value: value, ok: value != ""}
+}
+
+// flagPinsAt reads the occurrence of one of flags at rawArgs[i], in both its
+// `--flag value` and `--flag=value` spellings.
+func flagPinsAt(rawArgs []string, i int, flags []string) (pin, bool) {
+	arg := rawArgs[i]
+	for _, flag := range flags {
+		if arg == flag {
+			if i+1 < len(rawArgs) && !strings.HasPrefix(rawArgs[i+1], "-") {
+				return readPin(rawArgs[i+1]), true
+			}
+			return pin{}, true
+		}
+		if strings.HasPrefix(arg, flag+"=") {
+			return readPin(strings.TrimPrefix(arg, flag+"=")), true
+		}
+	}
+	return pin{}, false
+}
+
+// flagPins matches a flag in both its `--flag value` and `--flag=value`
 // spellings, across every alias the harness accepts for the same knob.
-func flagPinned(flags ...string) func([]string) bool {
-	return func(rawArgs []string) bool {
-		for _, arg := range rawArgs {
-			for _, flag := range flags {
-				if arg == flag || strings.HasPrefix(arg, flag+"=") {
-					return true
-				}
+func flagPins(flags ...string) func([]string) []pin {
+	return func(rawArgs []string) []pin {
+		var out []pin
+		for i := range rawArgs {
+			if p, ok := flagPinsAt(rawArgs, i, flags); ok {
+				out = append(out, p)
 			}
 		}
-		return false
+		return out
 	}
 }
 
@@ -177,30 +230,40 @@ func codexConfigArgs(key string) func(string) []string {
 	return func(value string) []string { return []string{"-c", key + `="` + value + `"`} }
 }
 
-// codexConfigPinned reports whether a raw override already sets a codex config
-// key, in either the split `-c key=value` form or a single token containing the
-// config flag and assignment.
-func codexConfigPinned(key string, flags ...string) func([]string) bool {
-	flagMatch := flagPinned(flags...)
-	assignmentMatches := func(arg string) bool {
-		assignmentKey, _, ok := strings.Cut(strings.TrimSpace(arg), "=")
-		return ok && strings.TrimSpace(assignmentKey) == key
-	}
-	return func(rawArgs []string) bool {
-		if len(flags) > 0 && flagMatch(rawArgs) {
-			return true
+// codexConfigPins reads a raw override that sets a codex config key, in
+// either the split `-c key=value` form or a single token containing the config
+// flag and assignment, plus any of flags.
+func codexConfigPins(key string, flags ...string) func([]string) []pin {
+	assignment := func(arg string) (pin, bool) {
+		assignmentKey, value, ok := strings.Cut(strings.TrimSpace(arg), "=")
+		if !ok || strings.TrimSpace(assignmentKey) != key {
+			return pin{}, false
 		}
+		return readPin(value), true
+	}
+	return func(rawArgs []string) []pin {
+		var out []pin
 		for i, arg := range rawArgs {
-			if (arg == "-c" || arg == "--config") && i+1 < len(rawArgs) && assignmentMatches(rawArgs[i+1]) {
-				return true
+			if p, ok := flagPinsAt(rawArgs, i, flags); ok {
+				out = append(out, p)
+				continue
+			}
+			if (arg == "-c" || arg == "--config") && i+1 < len(rawArgs) {
+				if p, ok := assignment(rawArgs[i+1]); ok {
+					out = append(out, p)
+				}
+				continue
 			}
 			for _, prefix := range []string{"-c ", "--config ", "-c=", "--config="} {
-				if strings.HasPrefix(arg, prefix) && assignmentMatches(strings.TrimPrefix(arg, prefix)) {
-					return true
+				if strings.HasPrefix(arg, prefix) {
+					if p, ok := assignment(strings.TrimPrefix(arg, prefix)); ok {
+						out = append(out, p)
+					}
+					break
 				}
 			}
 		}
-		return false
+		return out
 	}
 }
 
@@ -251,26 +314,26 @@ func ServedMatchesRequested(requested, served, servedProvider string) bool {
 // harness's own `--help`, not inferred.
 var harnesses = map[types.AgentName]harness{
 	types.AgentClaude: {
-		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pinned: flagPinned("--model")},
-		effort: knob{mechanism: MechanismArgs, args: flagArgs("--effort"), pinned: flagPinned("--effort")},
+		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pins: flagPins("--model")},
+		effort: knob{mechanism: MechanismArgs, args: flagArgs("--effort"), pins: flagPins("--effort")},
 	},
 	types.AgentCodex: {
 		// codex takes the model as a real flag but reasoning depth as a TOML
 		// config override, so the two knobs use different shapes.
-		model:  knob{mechanism: MechanismArgs, args: flagArgs("-m"), pinned: codexConfigPinned("model", "-m", "--model")},
-		effort: knob{mechanism: MechanismArgs, args: codexConfigArgs("model_reasoning_effort"), pinned: codexConfigPinned("model_reasoning_effort")},
+		model:  knob{mechanism: MechanismArgs, args: flagArgs("-m"), pins: codexConfigPins("model", "-m", "--model")},
+		effort: knob{mechanism: MechanismArgs, args: codexConfigArgs("model_reasoning_effort"), pins: codexConfigPins("model_reasoning_effort")},
 	},
 	types.AgentGrok: {
-		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pinned: flagPinned("--model", "-m")},
-		effort: knob{mechanism: MechanismArgs, args: flagArgs("--reasoning-effort"), pinned: flagPinned("--reasoning-effort", "--effort")},
+		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pins: flagPins("--model", "-m")},
+		effort: knob{mechanism: MechanismArgs, args: flagArgs("--reasoning-effort"), pins: flagPins("--reasoning-effort", "--effort")},
 	},
 	types.AgentCopilot: {
-		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pinned: flagPinned("--model")},
-		effort: knob{mechanism: MechanismArgs, args: flagArgs("--effort"), pinned: flagPinned("--effort", "--reasoning-effort")},
+		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pins: flagPins("--model")},
+		effort: knob{mechanism: MechanismArgs, args: flagArgs("--effort"), pins: flagPins("--effort", "--reasoning-effort")},
 	},
 	types.AgentPi: {
-		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pinned: flagPinned("--model")},
-		effort: knob{mechanism: MechanismArgs, args: flagArgs("--thinking"), pinned: flagPinned("--thinking")},
+		model:  knob{mechanism: MechanismArgs, args: flagArgs("--model"), pins: flagPins("--model")},
+		effort: knob{mechanism: MechanismArgs, args: flagArgs("--thinking"), pins: flagPins("--thinking")},
 	},
 	types.AgentOpenCode: {
 		// `opencode serve` rejects model and variant flags outright, so raw
@@ -416,7 +479,7 @@ func NativeArgs(name types.AgentName, p Profile, rawArgs []string) []string {
 		if entry.value == "" || entry.knob.mechanism != MechanismArgs || entry.knob.args == nil {
 			continue
 		}
-		if entry.knob.pinned != nil && entry.knob.pinned(rawArgs) {
+		if entry.knob.pinned(rawArgs) {
 			continue
 		}
 		out = append(out, entry.knob.args(entry.value)...)
@@ -424,31 +487,29 @@ func NativeArgs(name types.AgentName, p Profile, rawArgs []string) []string {
 	return out
 }
 
-// EffectiveProfile is the part of p that actually reaches the harness: a knob
-// the raw agent_args_override already pins natively (so NativeArgs skips it),
-// or one the harness cannot express, is dropped, because the value launched is
-// then not the profile's. Callers record the result as what a turn runs with.
+// EffectiveProfile is what actually reaches the harness: a knob the raw
+// agent_args_override pins natively takes its value from those args (last
+// occurrence wins, as NativeArgs then skips the profile's), and is left empty
+// only when that value cannot be read; otherwise the profile's value, when the
+// harness can express it. Callers record the result as what a turn runs with.
 func EffectiveProfile(name types.AgentName, p Profile, rawArgs []string) Profile {
 	h, ok := lookup(name)
 	if !ok {
 		return Profile{}
 	}
-	reaches := func(value string, k knob) bool {
+	launched := func(value string, k knob) string {
 		switch {
-		case value == "":
-			return false
-		case k.mechanism == MechanismArgs:
-			return k.args != nil && (k.pinned == nil || !k.pinned(rawArgs))
+		case k.mechanism == MechanismArgs && k.pinned(rawArgs):
+			raw, _ := k.pinnedValue(rawArgs)
+			return raw
+		case k.mechanism == MechanismArgs && k.args != nil, k.mechanism == MechanismRequest:
+			return value
 		default:
-			return k.mechanism == MechanismRequest
+			return ""
 		}
 	}
-	var out Profile
-	if reaches(p.Model, h.model) {
-		out.Model = p.Model
+	return Profile{
+		Model:  launched(p.Model, h.model),
+		Effort: Effort(launched(string(p.Effort), h.effort)),
 	}
-	if reaches(string(p.Effort), h.effort) {
-		out.Effort = p.Effort
-	}
-	return out
 }

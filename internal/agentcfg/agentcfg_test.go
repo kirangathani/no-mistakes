@@ -358,15 +358,30 @@ func TestProfileString(t *testing.T) {
 	}
 }
 
-func TestEffectiveProfileDropsAKnobTheRawArgsPin(t *testing.T) {
+func TestEffectiveProfileReadsTheRawArgsPin(t *testing.T) {
 	p := Profile{Model: "sonnet", Effort: EffortHigh}
-	if got := EffectiveProfile(types.AgentClaude, p, nil); got != p {
-		t.Fatalf("unpinned = %+v, want %+v", got, p)
+	cases := []struct {
+		name  string
+		agent types.AgentName
+		p     Profile
+		raw   []string
+		want  Profile
+	}{
+		{"no raw pin keeps the profile", types.AgentClaude, p, nil, p},
+		// This machine's config: agent_args_override pins both knobs and
+		// agent_config sets nothing.
+		{"split form", types.AgentClaude, Profile{}, []string{"--model", "claude-opus-5", "--effort", "high"}, Profile{Model: "claude-opus-5", Effort: EffortHigh}},
+		{"equals form beats the profile", types.AgentClaude, p, []string{"--model=opus"}, Profile{Model: "opus", Effort: EffortHigh}},
+		{"last occurrence wins", types.AgentClaude, Profile{}, []string{"--model", "a", "--model=b"}, Profile{Model: "b"}},
+		{"unreadable pin is unknown", types.AgentClaude, p, []string{"--model"}, Profile{Effort: EffortHigh}},
+		{"grok alias", types.AgentGrok, Profile{}, []string{"-m", "grok-4", "--effort", "low"}, Profile{Model: "grok-4", Effort: EffortLow}},
+		{"codex config forms", types.AgentCodex, Profile{}, []string{"-c", `model="gpt-5.4"`, "-c", `model_reasoning_effort="medium"`}, Profile{Model: "gpt-5.4", Effort: EffortMedium}},
+		{"codex flag after config", types.AgentCodex, Profile{}, []string{"-c=model=a", "-m", "b"}, Profile{Model: "b"}},
+		{"request-carried model", types.AgentOpenCode, Profile{Model: "a/b"}, nil, Profile{Model: "a/b"}},
 	}
-	if got := EffectiveProfile(types.AgentClaude, p, []string{"--model=opus"}); got != (Profile{Effort: EffortHigh}) {
-		t.Fatalf("raw --model pins the model, so it is unknown: got %+v", got)
-	}
-	if got := EffectiveProfile(types.AgentOpenCode, Profile{Model: "a/b"}, nil); got.Model != "a/b" {
-		t.Fatalf("a request-carried model reaches the harness: got %+v", got)
+	for _, tc := range cases {
+		if got := EffectiveProfile(tc.agent, tc.p, tc.raw); got != tc.want {
+			t.Errorf("%s: EffectiveProfile = %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -284,7 +284,7 @@ Only a step that launches an agent (Intent, Review, Screenshots, Document, PR) g
 
 - `mode`: `single`, or `council` for the [deep first review](/no-mistakes/reference/pipeline-steps/#review). `council` is written when the deep review is chosen, before its planner starts; if it falls back to the single reviewer, the row becomes `single` before that reviewer starts.
 - `reviewers`: behavior reviewers planned. `1` for `single`; NULL for a council until its plan is accepted.
-- `model`, `effort`: what the latest turn was launched with, after `agent_config`, `review_agents` overrides, a per-run Pi pin, and any fallback agent. NULL when not known: a council's row before its planner launches, a knob the harness keeps as its default, or one an `agent_args_override` flag pins natively.
+- `model`, `effort`: what the latest turn was launched with, after `agent_config`, `review_agents` overrides, a per-run Pi pin, and any fallback agent. A knob an `agent_args_override` flag pins natively records that flag's value (`--model x` or `--model=x`, the last occurrence winning). NULL when not known: a council's row before its planner launches, a knob the harness keeps as its default, or a raw pin whose value cannot be read.
 - `updated_at`: Unix seconds of the last write.
 
 The record is best-effort: a failed write is logged and never fails the run. `no-mistakes axi status` shows it for the active step as `agent`.
