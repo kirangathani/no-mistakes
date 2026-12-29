@@ -2076,15 +2076,15 @@ func (e *Executor) ReviewConversationDir(runID string) string {
 // the review conversation on. The daemon's answer handler asks so it can
 // refuse an answer by naming the setting that would accept one, rather than
 // reporting a missing directory.
+func (e *Executor) ReviewConversationEnabled() bool {
+	return e.config != nil && e.config.Review.Conversation
+}
+
 // PRTextContext is what the daemon needs to check the coding agent's PR text
 // against the same rules the PR step applies: the run's effective config and
 // the worktree the trusted template is read from.
 func (e *Executor) PRTextContext() (*config.Config, string) {
 	return e.config, e.workDir
-}
-
-func (e *Executor) ReviewConversationEnabled() bool {
-	return e.config != nil && e.config.Review.Conversation
 }
 
 // answerRoundCarriedFindings is the outstanding set a finalize turn must

@@ -136,3 +136,28 @@ func TestPRStep_CodingAgentTextBreakingARuleIsRefused(t *testing.T) {
 		t.Fatal("a refused text stayed accepted")
 	}
 }
+
+// A run that reaches the PR step with no request recorded (the first write
+// failed, or recovery started past Document) records it there and waits, so
+// the text `axi pr-text` sends is accepted and releases the step.
+func TestPRStep_CodingAgentRecordsAMissingRequest(t *testing.T) {
+	t.Parallel()
+	sctx, _ := codingAgentPRContext(t, &mockAgent{name: "test"})
+	outcome, err := (&PRStep{}).Execute(sctx)
+	if err != nil || outcome == nil || !pipeline.HasPRTextWait(outcome.Findings) {
+		t.Fatalf("outcome = %+v, err = %v, want a PR-text wait", outcome, err)
+	}
+	text, err := sctx.DB.GetRunPRText(sctx.Run.ID)
+	if err != nil || text == nil || text.Accepted() || text.DescribedHead != sctx.Run.HeadSHA {
+		t.Fatalf("request = %+v, %v, want one recorded for the head", text, err)
+	}
+	if err := CheckPRText(sctx.Ctx, sctx.Config, sctx.WorkDir, sctx.Run.Branch, "feat: merge the base", whatChanged); err != nil {
+		t.Fatal(err)
+	}
+	if err := sctx.DB.AcceptPRText(sctx.Run.ID, "feat: merge the base", whatChanged, ""); err != nil {
+		t.Fatalf("the recorded request does not take the text: %v", err)
+	}
+	if _, resume, err := (&PRStep{}).ResumeApprovalGate(sctx, outcome.Findings); err != nil || !resume {
+		t.Fatalf("the wait did not resume: %v %v", resume, err)
+	}
+}

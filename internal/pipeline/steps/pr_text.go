@@ -122,9 +122,16 @@ func prTextWaitOutcome(reason string) *pipeline.StepOutcome {
 // rules the PR step can see (pr.template, the provider's body cap), or the
 // outcome that parks the step until it arrives.
 func codingAgentPRText(sctx *pipeline.StepContext, template string, bodyLimit int) (*db.RunPRText, *pipeline.StepOutcome, error) {
-	text, err := sctx.DB.GetRunPRText(sctx.Run.ID)
+	// The request is normally recorded as the run entered Document; record it
+	// now when it is missing, so `axi pr-text` accepts the text this step
+	// waits for. It describes the reviewed head, before Document's commit.
+	described := sctx.Run.HeadSHA
+	if stored, err := sctx.DB.GetRun(sctx.Run.ID); err == nil && stored != nil && stored.ReviewApprovedHeadSHA != nil && *stored.ReviewApprovedHeadSHA != "" {
+		described = *stored.ReviewApprovedHeadSHA
+	}
+	text, err := pipeline.RecordPRTextRequest(sctx.Ctx, sctx.DB, sctx.Run, sctx.WorkDir, described)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("record the PR text request: %w", err)
 	}
 	if !text.Accepted() {
 		sctx.Log("waiting for the coding agent's PR text")
