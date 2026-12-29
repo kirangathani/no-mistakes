@@ -48,7 +48,6 @@ type StepAgent struct {
 	UpdatedAt int64
 }
 
-
 // RecordStepAgentLaunch records the model and effort a turn of the step is
 // launched with. A step with no row yet becomes a single agent; an existing
 // row keeps its mode and reviewers.

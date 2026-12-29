@@ -52,6 +52,12 @@ The pipeline is opinionated so that "passed the gate" has a stable meaning:
 ## Why these steps, in this order
 
 - **Intent first** so downstream agent prompts and generated PR descriptions can include author intent supplied by the agent or inferred from transcripts.
+  Intent runs on its own agent and must not be handed to the coding agent.
+  The coding agent already records decisions as they are made, so Intent exists to catch the ones it forgot, and the same agent would likely miss them again.
+  A long conversation gets compressed, so the coding agent can lose a small ruling, while a separate agent rereads the original conversation.
+  Review judges the code against that list, so the coding agent would be marking its own work.
+  It is cheap: about 1.6 minutes a run on average over 63 runs (this machine, 26 to 29 December 2026).
+  Building, and resolving a merge conflict, belong to the coding agent because they need someone who knows the code.
 - **Base check next** so nothing runs on a branch that cannot merge with the latest base or that lacks commits already on its pushed branch.
   No Mistakes never merges or rebases anything into the change: the coding agent owns the branch's history and resolves any conflict itself.
   The check also stops when the branch would silently bundle commits from a local default branch that were never pushed to `origin/<default_branch>`, and the pipeline skips the rest when the branch has no diff against the base.

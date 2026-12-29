@@ -93,18 +93,18 @@ type fixRow struct {
 // stepView is a render-ready view of a single pipeline step, decoupled from
 // whether it came from the daemon (ipc) or the local database.
 type stepView struct {
-	ID               string
-	Name             string
-	Status           string
-	DurationMS       int64
-	WorkScope        string
-	FindingsJSON     string
-	FixSummaries     []string
-	StartedAt        *int64
-	RoundStartedAt   *int64
-	LastActivityAt   *int64
-	LastActivity     string
-	AgentPID         *int
+	ID             string
+	Name           string
+	Status         string
+	DurationMS     int64
+	WorkScope      string
+	FindingsJSON   string
+	FixSummaries   []string
+	StartedAt      *int64
+	RoundStartedAt *int64
+	LastActivityAt *int64
+	LastActivity   string
+	AgentPID       *int
 	// Agent summarizes the step's step_agents row (stepAgentSummary).
 	Agent            string
 	RoundCount       int
