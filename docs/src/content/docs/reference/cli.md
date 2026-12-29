@@ -347,6 +347,21 @@ Every answered question is recorded per branch, so a later cold reviewer receive
 
 Answering requires an active run, because only its executor can resume the reviewer.
 
+## no-mistakes axi pr-text
+
+Send the PR title and description the run asked the coding agent for, under [`pr_text_author: coding-agent`](/no-mistakes/reference/global-config/#pr_text_author). The run asks as it enters Document: `axi run` returns (exit 0) and `axi status` shows `pr_text_request` with `flag: PR_TEXT_REQUESTED` and the `files` the reviewed code changes, and the protocol in `help`.
+
+```sh
+no-mistakes axi pr-text --title "feat(pipeline): merge the base in the Merge step" --body-file /tmp/what-changed.md
+```
+
+| Flag          | Type     | Default | Description |
+| ------------- | -------- | ------- | ----------- |
+| `--title`     | `string` | (none)  | The PR title: conventional commit, or the bare title when `pr.title_format` is set; required |
+| `--body-file` | `string` | (none)  | A Markdown file, kept outside the repository, holding the `## What Changed` section (or the `pr.template` narrative); required |
+
+The run is the current branch's active run, with no `--run`, for the reason [`axi answer`](#no-mistakes-axi-answer) gives. The daemon checks the text against the [PR rules](/no-mistakes/reference/pipeline-steps/#pr) and stores it (`accepted: true`), or refuses with exit code 1 naming the rule and stores nothing; the text is never rewritten. It is not a gate response: a PR step waiting for the text goes on by itself. Then run `axi run` to reattach.
+
 ## no-mistakes axi change-decisions
 
 Give the current branch's run a decision taken after it started - added, changed, or withdrawn - for the run's own reviewer to judge. Works with [`review.conversation`](/no-mistakes/reference/repo-config/#reviewconversation) on or off and in the single and the [deep](/no-mistakes/reference/repo-config/#reviewdeep) review.

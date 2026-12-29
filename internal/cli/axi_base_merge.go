@@ -5,6 +5,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/basemerge"
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/spf13/cobra"
 	toon "github.com/toon-format/toon-go"
@@ -63,4 +64,25 @@ func mergeCommitField(res *branchsync.MergeCommitSync) *toon.Field {
 		row.Next = fmt.Sprintf("Your branch does NOT have %s, the merge of the base the Merge step made, so a commit made now will not contain it. Make the worktree clean and run `no-mistakes axi sync` before your next commit.", res.Commit)
 	}
 	return &toon.Field{Key: "merge_commit", Value: row}
+}
+
+// prTextRequestFields are the fields and protocol printed while a run waits
+// for the coding agent's PR text: the same handover shape as the
+// basemerge.Flag outcome (a fixed flag, the files, the whole protocol in
+// help), for a run that goes on without stopping.
+func prTextRequestFields(rv runView) []toon.Field {
+	return []toon.Field{
+		{Key: "pr_text_request", Value: prTextRequestRow{Flag: steps.PRTextFlag, Files: rv.PRTextFiles}},
+		{Key: "help", Value: steps.PRTextProtocol()},
+	}
+}
+
+type prTextRequestRow struct {
+	Flag  string   `toon:"flag"`
+	Files []string `toon:"files"`
+}
+
+// prTextRequested reports a run still waiting for the coding agent's PR text.
+func prTextRequested(rv runView) bool {
+	return rv.PRText == "requested" && !terminalStatus(rv.Status)
 }

@@ -1419,6 +1419,17 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 		return mgr.HandleAnswerReviewQuestion(p.RunID, p.QuestionID, p.Answer, p.AnsweredBy)
 	})
 
+	srv.Handle(ipc.MethodSubmitPRText, func(ctx context.Context, params json.RawMessage) (interface{}, error) {
+		if err := refuseNested(ctx, false); err != nil {
+			return nil, err
+		}
+		var p ipc.SubmitPRTextParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, fmt.Errorf("invalid params: %w", err)
+		}
+		return mgr.HandleSubmitPRText(ctx, p)
+	})
+
 	srv.Handle(ipc.MethodChangeDecisions, func(ctx context.Context, params json.RawMessage) (interface{}, error) {
 		if err := refuseNested(ctx, false); err != nil {
 			return nil, err
@@ -1541,6 +1552,13 @@ func runToInfo(d *db.DB, r *db.Run, steps []*db.StepResult) *ipc.RunInfo {
 		_, info.MainTestOverridesSupplied, _ = d.GetRunMainTestOverrides(r.ID)
 		if facts, err := d.GetRunResumeFacts(r.ID); err == nil && facts != nil {
 			info.Resume = facts.ResumeNote
+		}
+		if text, err := d.GetRunPRText(r.ID); err == nil && text != nil {
+			info.PRText = "requested"
+			if text.Accepted() {
+				info.PRText = "accepted"
+			}
+			_ = json.Unmarshal([]byte(text.FilesJSON), &info.PRTextFiles)
 		}
 	}
 	if len(steps) > 0 {

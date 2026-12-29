@@ -47,3 +47,43 @@ func TestAxiRun_BaseMergeConflictCarriesTheFlagFilesAndProtocol(t *testing.T) {
 		t.Fatalf("another Merge step failure got the flag:\n%s", other)
 	}
 }
+
+// A run that asked for the PR text is handed back to the coding agent while
+// it goes on: the request's flag, the files and the protocol, exit 0. At the
+// PR step's wait the gate says it is waiting for the text and approval is
+// not offered as the way through.
+func TestAxiRun_PRTextRequestCarriesTheFlagFilesAndProtocol(t *testing.T) {
+	run := &ipc.RunInfo{ID: "run-1", Branch: "feature/x", Status: types.RunRunning, HeadSHA: "abcdef1234567890", PRText: "requested", PRTextFiles: []string{"internal/x.go"},
+		Steps: []ipc.StepResultInfo{{StepName: types.StepDocument, Status: types.StepStatusRunning}}}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	if err := renderDriveResult(cmd, run, false); err != nil {
+		t.Fatalf("a request is not a failure: %v", err)
+	}
+	for _, want := range []string{"PR_TEXT_REQUESTED", "internal/x.go", "no-mistakes axi pr-text", "## What Changed"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if !prTextRequested(runViewFromIPC(run)) {
+		t.Fatal("the drive loop would not hand the request back")
+	}
+	run.PRText = "accepted"
+	if prTextRequested(runViewFromIPC(run)) {
+		t.Fatal("an accepted text is still handed back")
+	}
+
+	wait := `{"findings":[{"id":"pr-text","severity":"warning","action":"ask-user","description":"waiting for the PR text"}],"summary":"waiting for PR text"}`
+	run.PRText = "requested"
+	run.Steps = []ipc.StepResultInfo{{StepName: types.StepPR, Status: types.StepStatusAwaitingApproval, FindingsJSON: &wait}}
+	out.Reset()
+	if err := renderDriveResult(cmd, run, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"waiting for the PR text, not stalled or failed", "Approve is rejected", "PR_TEXT_REQUESTED"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("gate output lacks %q:\n%s", want, out.String())
+		}
+	}
+}

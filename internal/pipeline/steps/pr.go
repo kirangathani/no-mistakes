@@ -109,6 +109,11 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		return nil, err
 	}
 	bodyLimit := scm.MaxPRBodyChars(provider)
+	if codingAgentWritesPRText(sctx) {
+		if _, outcome, err := codingAgentPRText(sctx, template, bodyLimit); err != nil || outcome != nil {
+			return outcome, err
+		}
+	}
 	sctx.Log(fmt.Sprintf("checking for existing pull request on branch %s...", branch))
 	existing, err := host.FindPR(ctx, branch, "")
 	if err != nil {
@@ -430,6 +435,19 @@ func (s *PRStep) draftPRContent(sctx *pipeline.StepContext, branch, baseBranch, 
 		return prContent{}, fmt.Errorf("pipeline attestation exceeds PR body limit")
 	}
 
+	if codingAgentWritesPRText(sctx) {
+		content, err := codingAgentPRContent(sctx)
+		if err != nil {
+			return prContent{}, err
+		}
+		if bodyLimit > 0 {
+			content.Body = assemblePRBody(sctx, content.Body, riskLine, testingMD, pipelineMD, bodyLimit, provider)
+		} else {
+			content.Body = buildPRBody(content.Body, riskLine, testingMD, pipelineMD, sctx, provider)
+		}
+		return content, nil
+	}
+
 	titleRules := prTitlePromptRules(sctx)
 	scopeRules := prTitleScopeRules(sctx)
 	prompt := fmt.Sprintf(`Draft a pull request title and summary for the full branch delta.
@@ -500,6 +518,10 @@ Final diff paths and statuses:
 }
 
 func (s *PRStep) draftConfiguredPRTitle(sctx *pipeline.StepContext, branch, baseBranch, baseSHA string) (string, error) {
+	if codingAgentWritesPRText(sctx) {
+		content, err := codingAgentPRContent(sctx)
+		return content.Title, err
+	}
 	paths, err := git.Run(sctx.Ctx, sctx.WorkDir, "diff", "--name-status", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {
 		return "", fmt.Errorf("read final branch diff for PR title: %w", err)

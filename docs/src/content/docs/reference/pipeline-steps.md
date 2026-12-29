@@ -243,6 +243,8 @@ Judges the screenshots the browser tests saved, each against its one-line expect
 
 Updates matching documentation for code changes and reports only unresolved gaps. It is the one step whose agent may edit the run worktree, and what it may change is checked mechanically.
 
+With [`pr_text_author: coding-agent`](/no-mistakes/reference/global-config/#pr_text_author), the run asks the coding agent for the PR text as it enters this step and does not wait; see [PR](#pr).
+
 **Behavior:**
 
 - Diffs the base commit against head and skips the step if there are no non-ignored changed files to document
@@ -316,6 +318,8 @@ Apart from a protected-path refusal, this step never requires approval - it runs
 ## PR
 
 Creates or updates a pull request.
+
+**The coding agent's text** ([`pr_text_author: coding-agent`](/no-mistakes/reference/global-config/#pr_text_author)): the run asked for the title and narrative when it entered Document. When the accepted text is there, this step uses it in place of the drafting agent's title and narrative and starts no agent; code still builds every other part (Intent, Risk Assessment, Testing, the Pipeline section and attestation, decisions), applies `pr.title_format` and `pr.template`, and adds the docs files Document changed after the text was written (`Documentation updated by the Document step: ...`). When it is not there, the step parks on one `pr-text` finding that says it is waiting for the PR text; approval is refused, `--yes` and TUI yolo leave it alone, and the step goes on by itself once [`axi pr-text`](/no-mistakes/reference/cli/#no-mistakes-axi-pr-text) stores the text. The rules are checked when the text is sent and again here (where the provider's body cap is known): the title must be a conventional-commit title (or the bare title under `pr.title_format`), and the narrative must be the `## What Changed` section (or follow `pr.template`), within the size limits, with no home-directory path, credential, JSON, publication marker, or generated section. Text that breaks a rule is refused naming the rule, never rewritten; a refusal here reopens the request and the step waits with the rule named.
 
 **Skipped when:**
 - The branch is the [PR base branch](/no-mistakes/reference/repo-config/#prbase_branch) (the repository's forge default branch, or the trusted `pr.base_branch` when configured)

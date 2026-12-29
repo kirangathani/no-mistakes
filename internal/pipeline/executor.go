@@ -306,6 +306,9 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		}
 
 		sr := stepRecords[step.Name()]
+		if step.Name() == types.StepDocument {
+			e.requestPRText(ctx, run, repo, workDir)
+		}
 		if e.skips[step.Name()] {
 			if err := e.db.CompleteStepWithStatus(sr.ID, types.StepStatusSkipped, 0, 0, ""); err != nil {
 				return e.failRun(run, repo, fmt.Errorf("skip step %s: %w", step.Name(), err), ctx)
@@ -740,6 +743,9 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 		}
 		if index >= len(results) || results[index].StepName != e.steps[index].Name() || (results[index].Status != types.StepStatusPending && results[index].Status != types.StepStatusSkipped) {
 			return e.failRun(run, repo, fmt.Errorf("recovered step plan changed at %d", index), ctx)
+		}
+		if e.steps[index].Name() == types.StepDocument {
+			e.requestPRText(ctx, run, repo, workDir)
 		}
 		if results[index].Status == types.StepStatusSkipped {
 			continue
@@ -2068,6 +2074,13 @@ func (e *Executor) ReviewConversationDir(runID string) string {
 // the review conversation on. The daemon's answer handler asks so it can
 // refuse an answer by naming the setting that would accept one, rather than
 // reporting a missing directory.
+// PRTextContext is what the daemon needs to check the coding agent's PR text
+// against the same rules the PR step applies: the run's effective config and
+// the worktree the trusted template is read from.
+func (e *Executor) PRTextContext() (*config.Config, string) {
+	return e.config, e.workDir
+}
+
 func (e *Executor) ReviewConversationEnabled() bool {
 	return e.config != nil && e.config.Review.Conversation
 }

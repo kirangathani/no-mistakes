@@ -27,6 +27,7 @@ const (
 	MethodSubscribe               = "subscribe"
 	MethodRespond                 = "respond"
 	MethodAnswerReview            = "answer_review_question"
+	MethodSubmitPRText            = "submit_pr_text"
 	MethodChangeDecisions         = "change_decisions"
 	MethodCancelRun               = "cancel_run"
 	MethodGateContext             = "gate_context"
@@ -379,6 +380,21 @@ type AnswerReviewQuestionResult struct {
 	Note    string   `json:"note,omitempty"`
 }
 
+// SubmitPRTextParams is the coding agent's PR title and narrative for a run
+// that asked for them (pr_text_author: coding-agent). It is not a gate
+// response: the daemon checks it against the PR rules and stores it, and a PR
+// step waiting for it goes on by itself.
+type SubmitPRTextParams struct {
+	RunID string `json:"run_id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+// SubmitPRTextResult reports whether the text was accepted.
+type SubmitPRTextResult struct {
+	Accepted bool `json:"accepted"`
+}
+
 // ChangeDecisionsParams hands a run the caller's whole current decisions list
 // (`axi change-decisions`), as JSON Lines in the --decisions shape. The run is
 // the branch's active run, else its most recent one. CallerHeadSHA is the
@@ -470,6 +486,11 @@ type RunInfo struct {
 	// --main-test-overrides, so a caller can refuse an older daemon that
 	// dropped them.
 	MainTestOverridesSupplied bool `json:"main_test_overrides_supplied,omitempty"`
+	// PRText is "requested" while the run waits for the coding agent's PR
+	// text, "accepted" once it holds it, and "" when it asked for none.
+	PRText string `json:"pr_text,omitempty"`
+	// PRTextFiles are the files the requested text describes.
+	PRTextFiles []string `json:"pr_text_files,omitempty"`
 	// Resume says which run and commit this run continued from and what its
 	// review covers, or the first reason it could not (run_resume_facts).
 	Resume    string              `json:"resume,omitempty"`

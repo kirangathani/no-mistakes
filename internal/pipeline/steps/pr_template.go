@@ -94,6 +94,11 @@ func isHexObjectID(s string) bool {
 }
 
 func (s *PRStep) draftTemplateNarrative(sctx *pipeline.StepContext, branch, baseBranch, baseSHA, template string) (prContent, error) {
+	if codingAgentWritesPRText(sctx) {
+		// The PR step validated the text against this template before it
+		// got here (codingAgentPRText).
+		return codingAgentPRContent(sctx)
+	}
 	paths, err := git.Run(sctx.Ctx, sctx.WorkDir, "diff", "--name-status", baseSHA+".."+sctx.Run.HeadSHA)
 	if err != nil {
 		return prContent{}, fmt.Errorf("read final branch diff: %w", err)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -138,6 +139,11 @@ type runView struct {
 	TestOverrideReason string
 	// Resume is what the run continued from and reviews, or why it did not.
 	Resume string
+	// PRText is "requested" while the run waits for the coding agent's PR
+	// text, "accepted" once it holds it, "" otherwise; PRTextFiles are the
+	// files the text describes.
+	PRText      string
+	PRTextFiles []string
 }
 
 func runViewFromIPC(r *ipc.RunInfo) runView {
@@ -152,6 +158,8 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 		CIOverrideReason:   r.CIOverrideReason,
 		TestOverrideReason: r.TestOverrideReason,
 		Resume:             r.Resume,
+		PRText:             r.PRText,
+		PRTextFiles:        r.PRTextFiles,
 		PiProfile:          r.PiProfile,
 		VerificationPlan:   r.VerificationPlan,
 	}
@@ -201,6 +209,15 @@ func runViewFromDB(r *db.Run, steps []*db.StepResult, database *db.DB) runView {
 	}
 	if r.PRURL != nil {
 		rv.PRURL = *r.PRURL
+	}
+	if database != nil {
+		if text, err := database.GetRunPRText(r.ID); err == nil && text != nil {
+			rv.PRText = "requested"
+			if text.Accepted() {
+				rv.PRText = "accepted"
+			}
+			_ = json.Unmarshal([]byte(text.FilesJSON), &rv.PRTextFiles)
+		}
 	}
 	for _, s := range steps {
 		sv := stepView{
@@ -582,6 +599,11 @@ func gateFields(gate stepView) []toon.Field {
 			"Approve is rejected: a command ran past command_timeout, so its result is incomplete - neither a pass nor a fail.",
 			"Run `no-mistakes axi respond --action retry` to run it again; a second timeout stops the run as an infrastructure problem. Or raise command_timeout and re-attach.",
 		}
+	}
+	// The PR step waiting for the coding agent's PR text is not asking for a
+	// verdict: only the text releases it.
+	if pipeline.HasPRTextWait(gate.FindingsJSON) {
+		help = append([]string{"This PR step is waiting for the PR text, not stalled or failed. Approve is rejected."}, steps.PRTextProtocol()...)
 	}
 	return gateFieldsWithHelp(gate, append(help,
 		"Run `no-mistakes axi respond --action skip` to skip this step",

@@ -1095,6 +1095,10 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 				fmt.Fprintf(progress, "%s: a command timed out (incomplete, neither pass nor fail); --yes leaves this gate for an explicit retry\n", gate.Name)
 				return run, false, nil
 			}
+			if pipeline.HasPRTextWait(gate.FindingsJSON) {
+				fmt.Fprintf(progress, "%s: waiting for the PR text (no-mistakes axi pr-text); --yes has no answer to give\n", gate.Name)
+				return run, false, nil
+			}
 			gateKey := gate.Name + "\x00" + gate.Status
 			if pendingGate == gateKey {
 				// Duplicate or delayed events can race persistence after a response.
@@ -1117,6 +1121,11 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 			continue
 		}
 		pendingGate = ""
+		// The run asked for the PR text when Document started and goes on
+		// without it: hand control back so the coding agent writes it now.
+		if prTextRequested(rv) {
+			return run, false, nil
+		}
 		// CI readiness is established but the PR is unmerged: hand control back
 		// rather than waiting on a human merge. This holds even under autoApprove,
 		// since the agent cannot approve away a human's merge.
@@ -1250,7 +1259,15 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 	}
 
 	if gate, ok := rv.awaitingStep(); ok {
+		if pipeline.HasPRTextWait(gate.FindingsJSON) {
+			fields = append(fields, toon.Field{Key: "pr_text_request", Value: prTextRequestRow{Flag: steps.PRTextFlag, Files: rv.PRTextFiles}})
+		}
 		fields = append(fields, gateFields(gate)...)
+		emitDoc(cmd, fields...)
+		return nil
+	}
+	if prTextRequested(rv) {
+		fields = append(fields, prTextRequestFields(rv)...)
 		emitDoc(cmd, fields...)
 		return nil
 	}

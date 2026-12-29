@@ -103,6 +103,8 @@ func runAxiStatus(cmd *cobra.Command, runID string) error {
 		} else {
 			fields = append(fields, gateFields(gate)...)
 		}
+	} else if prTextRequested(rv) && runID == "" {
+		fields = append(fields, prTextRequestFields(rv)...)
 	} else if terminalStatus(rv.Status) {
 		fields = append(fields, toon.Field{Key: "outcome", Value: outcomeForRun(rv)})
 		if run.Error != nil && *run.Error != "" {
