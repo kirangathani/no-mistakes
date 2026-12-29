@@ -272,3 +272,33 @@ func TestMainTestsRoute_ACarriedReviewCarriesItsVerdicts(t *testing.T) {
 		t.Fatalf("pending = %+v, %v", pending, err)
 	}
 }
+
+// mergingStep is a Merge step that merged the base: it records tip and moves
+// the run's head to merged.
+type mergingStep struct{ tip, merged string }
+
+func (m mergingStep) Name() types.StepName { return types.StepRebase }
+func (m mergingStep) Execute(sctx *StepContext) (*StepOutcome, error) {
+	sctx.Run.HeadSHA = m.merged
+	if err := sctx.DB.UpdateRunHeadSHA(sctx.Run.ID, m.merged); err != nil {
+		return nil, err
+	}
+	return &StepOutcome{}, sctx.DB.SetRunBaseTip(sctx.Run.ID, m.tip)
+}
+
+// A head the Merge step moved closes the route, even on the same base tip:
+// the old tests ran against another commit.
+func TestMainTestsRoute_AHeadTheMergeStepMovedClosesIt(t *testing.T) {
+	t.Parallel()
+	f := stoppedRunFixture(t)
+	run := f.newRun(t, f.head, betaOverride())
+	test := newPassStep(types.StepTest)
+	cfg := &config.Config{ResumeAfterFix: true, TrustedConfigSHA: f.head}
+	e := NewExecutor(f.db, f.p, cfg, nil, []Step{mergingStep{tip: "tip", merged: "merged-head"}, newPassStep(types.StepLint), test, newPassStep(types.StepReview)}, nil)
+	if err := e.Execute(context.Background(), run, f.repo, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	if test.callCount() != 1 {
+		t.Fatalf("test ran %d time(s), want once on a moved head", test.callCount())
+	}
+}
