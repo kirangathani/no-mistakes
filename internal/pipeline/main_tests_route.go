@@ -129,6 +129,10 @@ func (e *Executor) confirmMainTestsRoute(ctx context.Context, run *db.Run) {
 		drop("the base moved since run " + r.fromRunID + " ran main's old tests")
 		return
 	}
+	if run.HeadSHA != r.record.Head {
+		drop("the Merge step moved the head since run " + r.fromRunID + " ran main's old tests")
+		return
+	}
 	body, _, err := e.db.GetRunMainTestOverrides(run.ID)
 	if err != nil {
 		drop(err.Error())

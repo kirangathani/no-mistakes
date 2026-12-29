@@ -9,15 +9,18 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kunchenguid/no-mistakes/internal/basemerge"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-// RebaseStep is the base check. It keeps its historical name (persisted step
-// rows, --skip, gate anchors) but integrates nothing: it verifies the pushed
-// head contains the push branch's remote tip and dry-merges it with the latest
-// base, failing the run on a conflict for the coding agent to resolve.
+// RebaseStep is the Merge step. It keeps its historical stored name (persisted
+// step rows, --skip, gate anchors): it verifies the pushed head contains the
+// push branch's remote tip, then merges the latest base into the branch with
+// an ordinary merge commit made by code alone when the merge is clean, and
+// stops with basemerge.Flag for the coding agent when it conflicts. It never
+// rebases or rewrites history, and no agent runs in it.
 type RebaseStep struct{}
 
 func (s *RebaseStep) Name() types.StepName { return types.StepRebase }
@@ -91,11 +94,10 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}, nil
 	}
 
-	// No Mistakes never merges or rebases anything into the change: the coding
-	// agent owns the branch's history. This step only checks that the pushed
-	// head already contains the push branch's remote tip (a fast-forward of the
-	// head to that tip is the one move it makes, and only when the head has no
-	// commit of its own beyond it) and that it merges cleanly with the base.
+	// The pushed head must already contain the push branch's remote tip (a
+	// fast-forward to that tip is allowed only when the head has no commit of
+	// its own beyond it). Then the base is merged in: by code when the merge is
+	// clean, by the coding agent when it conflicts. Nothing is ever rebased.
 	if forcePush {
 		sctx.Log("force push detected, skipping " + branchTarget + " containment check")
 	} else if branch != "" && branch != defaultBranch {
@@ -104,8 +106,8 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}
 	}
 	if branch != defaultBranch {
-		if err := checkMergesWithBase(ctx, sctx, "origin/"+defaultBranch); err != nil {
-			return nil, err
+		if outcome, err := mergeBaseIntoBranch(ctx, sctx, defaultBranch, branch); err != nil || outcome != nil {
+			return outcome, err
 		}
 	}
 	// The base tip this check verified against is a resume fence fact: a later
@@ -162,6 +164,172 @@ func checkMergesWithBase(ctx context.Context, sctx *pipeline.StepContext, baseRe
 		return nil
 	}
 	return fmt.Errorf("merge conflict with %s in %s: merge %s into your branch, resolve the conflict, commit, and re-attach", baseRef, strings.Join(conflicts, ", "), baseRef)
+}
+
+// mergeBaseIntoBranch merges origin/<base> into the head. A head that already
+// contains the base is left alone; a clean merge becomes an ordinary
+// two-parent merge commit made from git merge-tree's tree, with no agent and no
+// hook; a conflict, or a conflict marker the branch's own merges left, stops
+// the step with basemerge.Flag for the coding agent. It returns a non-nil
+// outcome only to stop.
+func mergeBaseIntoBranch(ctx context.Context, sctx *pipeline.StepContext, defaultBranch, branch string) (*pipeline.StepOutcome, error) {
+	baseRef := "origin/" + defaultBranch
+	baseTip, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", baseRef+"^{commit}")
+	if err != nil {
+		return nil, nil
+	}
+	baseTip = strings.TrimSpace(baseTip)
+	if isAncestor(ctx, sctx.WorkDir, baseTip, "HEAD") {
+		if outcome := leftoverMarkerOutcome(ctx, sctx, baseRef, baseTip); outcome != nil {
+			return outcome, nil
+		}
+		sctx.Log(fmt.Sprintf("already contains %s, nothing to merge", baseRef))
+		return nil, nil
+	}
+	tree, conflicts, err := git.MergeTree(ctx, sctx.WorkDir, "HEAD", baseTip)
+	if err != nil {
+		return nil, fmt.Errorf("merge %s: %w", baseRef, err)
+	}
+	if len(conflicts) > 0 {
+		items := make([]Finding, 0, len(conflicts))
+		for _, file := range conflicts {
+			items = append(items, Finding{
+				Severity:    types.FindingSeverityError,
+				Action:      types.ActionAutoFix,
+				Category:    types.FindingCategoryBaseMergeConflict,
+				File:        file,
+				Description: fmt.Sprintf("conflicts when %s (%s) is merged into the branch", baseRef, shortSHA(baseTip)),
+			})
+		}
+		return baseMergeStop(baseRef, items, fmt.Sprintf("merging %s into the branch conflicts in %d file(s): %s", baseRef, len(conflicts), strings.Join(conflicts, ", "))), nil
+	}
+	if outcome := leftoverMarkerOutcome(ctx, sctx, baseRef, baseTip); outcome != nil {
+		return outcome, nil
+	}
+	message := fmt.Sprintf("Merge %s into %s", baseRef, branch)
+	merged, err := git.Run(ctx, sctx.WorkDir, "commit-tree", tree, "-p", "HEAD", "-p", baseTip, "-m", message)
+	if err != nil {
+		return nil, fmt.Errorf("commit the merge of %s: %w", baseRef, err)
+	}
+	merged = strings.TrimSpace(merged)
+	if _, err := git.Run(ctx, sctx.WorkDir, "reset", "--hard", merged); err != nil {
+		return nil, fmt.Errorf("move the head to the merge of %s: %w", baseRef, err)
+	}
+	sctx.Log(fmt.Sprintf("merged %s (%s) into the branch: %s", baseRef, shortSHA(baseTip), shortSHA(merged)))
+	if sctx.Run != nil {
+		if _, err := git.Run(ctx, sctx.WorkDir, "update-ref", basemerge.Ref(sctx.Run.ID), merged); err != nil {
+			sctx.LogFile(fmt.Sprintf("warning: could not anchor the merge commit: %v", err))
+		}
+		if sctx.DB != nil {
+			if err := sctx.DB.SetRunMergedHead(sctx.Run.ID, merged); err != nil {
+				sctx.LogFile(fmt.Sprintf("warning: could not record the merge commit: %v", err))
+			}
+		}
+	}
+	return nil, nil
+}
+
+// baseMergeStop is the basemerge.Flag outcome: the step stops, the run fails
+// with that flag, and axi prints the conflicting files with the protocol.
+func baseMergeStop(baseRef string, items []Finding, what string) *pipeline.StepOutcome {
+	findingsJSON, _ := json.Marshal(Findings{Items: items, Summary: basemerge.Summary(baseRef, what)})
+	return &pipeline.StepOutcome{
+		Findings: string(findingsJSON),
+		ExitCode: 1,
+		Stop:     fmt.Sprintf("%s: %s; merge the base into your branch yourself, resolve every conflict, commit, and run again", basemerge.Flag, what),
+	}
+}
+
+// leftoverMarkerOutcome stops the step when a merge the branch made itself
+// (one on its first-parent line since the base) left a conflict marker: a
+// marker line in the head's version of a file that merge conflicted in, which
+// neither of that merge's parents has. It returns nil otherwise, and on any
+// unreadable state, since the merge itself is then re-checked.
+func leftoverMarkerOutcome(ctx context.Context, sctx *pipeline.StepContext, baseRef, baseTip string) *pipeline.StepOutcome {
+	mb, err := git.Run(ctx, sctx.WorkDir, "merge-base", baseTip, "HEAD")
+	if err != nil {
+		return nil
+	}
+	out, err := git.Run(ctx, sctx.WorkDir, "rev-list", "--first-parent", "--merges", strings.TrimSpace(mb)+"..HEAD")
+	if err != nil {
+		return nil
+	}
+	var items []Finding
+	seen := map[string]bool{}
+	for _, merge := range strings.Fields(out) {
+		conflicts, err := git.MergeConflicts(ctx, sctx.WorkDir, merge+"^1", merge+"^2")
+		if err != nil {
+			continue
+		}
+		for _, file := range conflicts {
+			if seen[file] {
+				continue
+			}
+			if line := newConflictMarker(ctx, sctx.WorkDir, file, merge); line > 0 {
+				seen[file] = true
+				items = append(items, Finding{
+					Severity:    types.FindingSeverityError,
+					Action:      types.ActionAutoFix,
+					Category:    types.FindingCategoryBaseMergeConflict,
+					File:        file,
+					Line:        line,
+					Description: fmt.Sprintf("a conflict marker is left at line %d from merge %s", line, shortSHA(merge)),
+				})
+			}
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	files := make([]string, 0, len(items))
+	for _, it := range items {
+		files = append(files, it.File)
+	}
+	return baseMergeStop(baseRef, items, fmt.Sprintf("the branch's merge of the base left conflict markers in %d file(s): %s", len(files), strings.Join(files, ", ")))
+}
+
+// newConflictMarker returns the first line (1-based) of the head's version of
+// file that is a conflict marker absent from both parents of merge, or 0.
+func newConflictMarker(ctx context.Context, dir, file, merge string) int {
+	raw, err := git.RunRaw(ctx, dir, "cat-file", "-p", "HEAD:"+file)
+	head := string(raw)
+	if err != nil || strings.ContainsRune(head, 0) {
+		return 0
+	}
+	inParents := map[string]bool{}
+	for _, parent := range []string{merge + "^1", merge + "^2"} {
+		body, err := git.RunRaw(ctx, dir, "cat-file", "-p", parent+":"+file)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(body), "\n") {
+			if isConflictMarker(line) {
+				inParents[line] = true
+			}
+		}
+	}
+	for i, line := range strings.Split(head, "\n") {
+		if isConflictMarker(line) && !inParents[line] {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// isConflictMarker matches the lines git writes around a conflict: seven
+// '<', '|', or '>' followed by a space or the end of the line, or exactly
+// seven '='.
+func isConflictMarker(line string) bool {
+	line = strings.TrimSuffix(line, "\r")
+	if line == "=======" {
+		return true
+	}
+	for _, prefix := range []string{"<<<<<<<", "|||||||", ">>>>>>>"} {
+		if rest, ok := strings.CutPrefix(line, prefix); ok && (rest == "" || rest[0] == ' ') {
+			return true
+		}
+	}
+	return false
 }
 
 // effectivePRBaseBranch resolves the branch used as the integration base for

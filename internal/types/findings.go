@@ -116,6 +116,12 @@ const FindingCategoryTestCommand = "test-command"
 // ask-captain override.
 const FindingCategoryOldMainTest = "old-main-test"
 
+// FindingCategoryBaseMergeConflict marks one file that conflicts when the
+// Merge step (the rebase step) merges the base into the branch, or one that
+// still holds a conflict marker the coding agent's merge left. It is emitted
+// only with the internal/basemerge.Flag outcome.
+const FindingCategoryBaseMergeConflict = "base-merge-conflict"
+
 // MainTest is one of main's old tests run against the branch: main's version
 // of a test file the branch changed, moved or deleted.
 type MainTest struct {

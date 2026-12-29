@@ -114,6 +114,9 @@ func runAxiStatus(cmd *cobra.Command, runID string) error {
 		if rows, ok := oldMainTestsStop(rv); ok {
 			fields = append(fields, oldMainTestsFields(rows)...)
 		}
+		if files, baseRef, ok := baseMergeStop(rv); ok {
+			fields = append(fields, baseMergeFields(files, baseRef)...)
+		}
 	}
 	emitDoc(cmd, fields...)
 	return nil

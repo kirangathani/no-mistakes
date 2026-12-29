@@ -70,6 +70,7 @@ type Executor struct {
 	// mainRoute is the direct route past Test (main_tests_route.go), and
 	// mainRouteNote what the run log says about it.
 	mainRoute     *mainTestsRoute
+	conflictRoute *mergeConflictRoute
 	mainRouteNote string
 	// interrupt holds the network-drop seams (interrupt.go); zero values
 	// mean the production probe and timings.
@@ -310,6 +311,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 				return e.failRun(run, repo, fmt.Errorf("skip step %s: %w", step.Name(), err), ctx)
 			}
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, step.Name(), string(types.StepStatusSkipped), "", "", nil)
+			continue
+		}
+		if carried, err := e.carryMergeConflictIntent(run, repo, step, sr); err != nil {
+			return e.failRun(run, repo, err, ctx)
+		} else if carried {
 			continue
 		}
 		if carried, err := e.carryMainTestsRouteStep(run, repo, step, sr); err != nil {
@@ -2132,6 +2138,7 @@ func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir strin
 	}
 	if cfgResume {
 		e.prepareMainTestsRoute(run, trusted, skips)
+		e.prepareMergeConflictRoute(ctx, run, trusted, skips)
 	}
 	resume, reason := evaluateResume(ctx, e.db, cfgResume, trusted, skips, run, workDir)
 	if resume == nil {
@@ -2164,6 +2171,13 @@ func (e *Executor) confirmResume(ctx context.Context, run *db.Run, workDir strin
 	baseTip := ""
 	if err == nil && facts != nil {
 		baseTip = facts.BaseTipSHA
+	}
+	// A run resumed on the same head that the Merge step then moved is no
+	// longer on that head: the interrupted run's progress and step results are
+	// for another commit, so it continues as a fix whose only commit is the
+	// merge.
+	if e.resume.InterruptedStep != "" && run.HeadSHA != e.resume.PrevHead {
+		e.resume.InterruptedStep = ""
 	}
 	if reason := confirmResumeScope(ctx, workDir, e.resume, baseTip, run.HeadSHA); reason != "" {
 		slog.Info("not resuming", "run_id", run.ID, "from_run_id", e.resume.FromRunID, "reason", reason)

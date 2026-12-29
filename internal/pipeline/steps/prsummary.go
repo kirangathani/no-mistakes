@@ -1796,7 +1796,7 @@ func severityEmoji(severity string) string {
 func stepDisplayName(name types.StepName) string {
 	switch name {
 	case types.StepRebase:
-		return "Rebase"
+		return "Merge"
 	case types.StepReview:
 		return "Review"
 	case types.StepTest:
