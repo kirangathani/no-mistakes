@@ -71,6 +71,10 @@ type RunOpts struct {
 	// fallback-provider attempts, after it completes. It is instrumentation
 	// only and must not change invocation behavior.
 	OnAttempt func(Attempt)
+	// OnLaunch receives the agent and profile a concrete adapter is about to
+	// be launched with, after role routing and fallback chose it (launch.go).
+	// It is instrumentation only and must not change invocation behavior.
+	OnLaunch func(Launch)
 }
 
 // IsStructuredOutputRejected reports whether an invocation completed but its

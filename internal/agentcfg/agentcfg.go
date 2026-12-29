@@ -423,3 +423,32 @@ func NativeArgs(name types.AgentName, p Profile, rawArgs []string) []string {
 	}
 	return out
 }
+
+// EffectiveProfile is the part of p that actually reaches the harness: a knob
+// the raw agent_args_override already pins natively (so NativeArgs skips it),
+// or one the harness cannot express, is dropped, because the value launched is
+// then not the profile's. Callers record the result as what a turn runs with.
+func EffectiveProfile(name types.AgentName, p Profile, rawArgs []string) Profile {
+	h, ok := lookup(name)
+	if !ok {
+		return Profile{}
+	}
+	reaches := func(value string, k knob) bool {
+		switch {
+		case value == "":
+			return false
+		case k.mechanism == MechanismArgs:
+			return k.args != nil && (k.pinned == nil || !k.pinned(rawArgs))
+		default:
+			return k.mechanism == MechanismRequest
+		}
+	}
+	var out Profile
+	if reaches(p.Model, h.model) {
+		out.Model = p.Model
+	}
+	if reaches(string(p.Effort), h.effort) {
+		out.Effort = p.Effort
+	}
+	return out
+}
