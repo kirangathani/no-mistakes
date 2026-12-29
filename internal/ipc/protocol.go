@@ -87,7 +87,7 @@ type PushReceivedParams struct {
 	// PRTextAuthor is `axi run --pr-text-author` (config.PRTextAuthor*):
 	// who writes this run's PR text, winning over the global pr_text_author.
 	// Empty follows the global setting (a rerun inherits the selected run's).
-	PRTextAuthor string `json:"pr_text_author,omitempty"`
+	PRTextAuthor        string              `json:"pr_text_author,omitempty"`
 	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
 	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 	// Gate is the absolute path to the gate bare repo.
@@ -115,12 +115,12 @@ type PushReceivedParams struct {
 // branch head. The daemon checks the gate while holding the branch lock, so a
 // caller never receives a proof for a drifting creation context.
 type StartFreshRunParams struct {
-	VerificationPlanID  string              `json:"verification_plan_id,omitempty"`
-	DecisionsID         string              `json:"decisions_id,omitempty"`
+	VerificationPlanID string `json:"verification_plan_id,omitempty"`
+	DecisionsID        string `json:"decisions_id,omitempty"`
 	// PRTextAuthor is `axi run --pr-text-author` (config.PRTextAuthor*):
 	// who writes this run's PR text, winning over the global pr_text_author.
 	// Empty follows the global setting (a rerun inherits the selected run's).
-	PRTextAuthor string `json:"pr_text_author,omitempty"`
+	PRTextAuthor        string              `json:"pr_text_author,omitempty"`
 	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
 	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
@@ -233,11 +233,11 @@ type RerunParams struct {
 	VerificationPlanID string `json:"verification_plan_id,omitempty"`
 	// DecisionsID and MainTestOverridesID name this rerun's `--decisions` and
 	// `--main-test-overrides` captures; empty inherits the selected run's.
-	DecisionsID         string              `json:"decisions_id,omitempty"`
+	DecisionsID string `json:"decisions_id,omitempty"`
 	// PRTextAuthor is `axi run --pr-text-author` (config.PRTextAuthor*):
 	// who writes this run's PR text, winning over the global pr_text_author.
 	// Empty follows the global setting (a rerun inherits the selected run's).
-	PRTextAuthor string `json:"pr_text_author,omitempty"`
+	PRTextAuthor        string              `json:"pr_text_author,omitempty"`
 	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
 	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
