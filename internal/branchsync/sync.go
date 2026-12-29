@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/basemerge"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/custody"
 	"github.com/kunchenguid/no-mistakes/internal/db"
@@ -2660,4 +2661,106 @@ func blockedPlan(state State, resultState, safety, message string) State {
 	state.NextAction = nil
 	state.Error = message
 	return state
+}
+
+// Results of TakeMergeCommit.
+const (
+	MergeCommitTaken    = "taken"
+	MergeCommitPresent  = "already_present"
+	MergeCommitNotTaken = "not_taken"
+)
+
+// MergeCommitSync reports whether the invoking worktree holds the merge
+// commit a run's Merge step made of the base.
+type MergeCommitSync struct {
+	Status string
+	Commit string
+	Reason string
+}
+
+// TakeMergeCommit fast-forwards the invoking worktree's branch to the merge
+// commit run's Merge step made, so a commit made next sits on top of it. It
+// changes nothing unless every condition holds: the worktree is the run's
+// branch, attached to one worktree only, completely clean, and its head is an
+// ancestor of the merge commit; the move is a strict `git merge --ff-only`.
+// It returns nil when the run made no merge commit.
+func (s *Service) TakeMergeCommit(ctx context.Context, runID string) *MergeCommitSync {
+	facts, err := s.DB.GetRunResumeFacts(runID)
+	if err != nil || facts == nil || facts.MergedHead == "" {
+		return nil
+	}
+	run, err := s.DB.GetRun(runID)
+	if err != nil || run == nil {
+		return nil
+	}
+	merged := facts.MergedHead
+	out := &MergeCommitSync{Status: MergeCommitNotTaken, Commit: merged}
+	notTaken := func(reason string) *MergeCommitSync {
+		out.Reason = reason + "; nothing was changed"
+		return out
+	}
+	root, err := git.FindGitRoot(s.workDir())
+	if err != nil {
+		return notTaken("the invoking directory is not a Git worktree")
+	}
+	if mainRoot, err := git.FindMainRepoRoot(root); err != nil || !samePath(mainRoot, s.Repo.WorkingPath) {
+		return notTaken("the invoking worktree does not belong to the registered repository")
+	}
+	branch, err := git.CurrentBranch(ctx, root)
+	if err != nil || branch != strings.TrimPrefix(run.Branch, "refs/heads/") {
+		return notTaken(fmt.Sprintf("the checked-out branch is not %s", strings.TrimPrefix(run.Branch, "refs/heads/")))
+	}
+	head, err := git.HeadSHA(ctx, root)
+	if err != nil {
+		return notTaken("could not resolve HEAD")
+	}
+	if head == merged || (objectExists(ctx, root, merged) && isAncestor(ctx, root, merged, head)) {
+		out.Status, out.Reason = MergeCommitPresent, ""
+		return out
+	}
+	if clean, reason := worktreeClean(ctx, root); !clean {
+		return notTaken("the worktree is not clean (" + reason + "), and uncommitted work is never touched")
+	}
+	if duplicateBranchCheckout(ctx, root, branch) {
+		return notTaken("the branch is checked out in more than one worktree")
+	}
+	if err := git.FetchRemoteRef(ctx, root, s.GateDir, basemerge.Ref(runID), merged); err != nil {
+		return notTaken(fmt.Sprintf("could not fetch it from the local gate: %v", err))
+	}
+	if !isAncestor(ctx, root, head, merged) {
+		return notTaken("your branch has commits the merge commit does not contain")
+	}
+	if _, err := git.Run(ctx, root, "merge", "--ff-only", "--no-edit", merged); err != nil {
+		return notTaken(fmt.Sprintf("git merge --ff-only failed: %v", err))
+	}
+	if now, err := git.HeadSHA(ctx, root); err != nil || now != merged {
+		out.Reason = "the fast-forward did not land on the merge commit; inspect `git status`"
+		return out
+	}
+	out.Status = MergeCommitTaken
+	return out
+}
+
+// TakeLatestMergeCommit is TakeMergeCommit for the newest run on the invoking
+// worktree's branch, or nil when that run made no merge commit or published.
+func (s *Service) TakeLatestMergeCommit(ctx context.Context) *MergeCommitSync {
+	branch, err := git.CurrentBranch(ctx, s.workDir())
+	if err != nil || branch == "" || branch == "HEAD" {
+		return nil
+	}
+	runs, err := s.DB.GetRunsByRepo(s.Repo.ID)
+	if err != nil {
+		return nil
+	}
+	for _, run := range runs {
+		if strings.TrimPrefix(run.Branch, "refs/heads/") == branch {
+			// A published run is synchronized by its push binding (Apply),
+			// which carries the merge commit and any later pipeline commit.
+			if run.LastPushedSHA != nil && *run.LastPushedSHA != "" {
+				return nil
+			}
+			return s.TakeMergeCommit(ctx, run.ID)
+		}
+	}
+	return nil
 }

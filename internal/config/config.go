@@ -1079,7 +1079,7 @@ func warnRetiredAutoFix(raw AutoFixRaw, source string) {
 // warnRetiredRebase reports a set rebase.strategy once at load time.
 func warnRetiredRebase(raw RebaseRaw, source string) {
 	if strings.TrimSpace(raw.Strategy) != "" {
-		slog.Warn("rebase.strategy is retired: no-mistakes never rebases or merges into a change and this setting has no effect", "config", source)
+		slog.Warn("rebase.strategy is retired: the Merge step always merges the base with an ordinary merge commit and never rebases, and this setting has no effect", "config", source)
 	}
 }
 

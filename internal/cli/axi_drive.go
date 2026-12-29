@@ -15,6 +15,7 @@ import (
 	toon "github.com/toon-format/toon-go"
 
 	"github.com/kunchenguid/no-mistakes/internal/agentcfg"
+	"github.com/kunchenguid/no-mistakes/internal/basemerge"
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
 	"github.com/kunchenguid/no-mistakes/internal/cimonitor"
 	"github.com/kunchenguid/no-mistakes/internal/conversation"
@@ -110,6 +111,9 @@ func outcomeFor(status string) string {
 func outcomeForRun(rv runView) string {
 	if _, ok := oldMainTestsStop(rv); ok {
 		return maintests.Flag
+	}
+	if _, _, ok := baseMergeStop(rv); ok {
+		return basemerge.Flag
 	}
 	word := outcomeFor(rv.Status)
 	if word == "passed" && (rv.CIOverrideReason != "" || rv.TestOverrideReason != "") {
@@ -1207,6 +1211,10 @@ func sendRespond(client *ipc.Client, runID string, step types.StepName, action t
 func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error {
 	rv := runViewFromIPC(run)
 	fields := []toon.Field{runObjectField(rv)}
+	// Taken before branch_sync is read, so that reflects the moved head.
+	if mergeField := takeMergeCommitField(cmd, run.ID); mergeField != nil {
+		fields = append(fields, *mergeField)
+	}
 	hasBranchSync := false
 	if syncField := cachedBranchSyncField(cmd, run.ID); syncField != nil {
 		fields = append(fields, *syncField)
@@ -1289,6 +1297,11 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 
 	if rows, ok := oldMainTestsStop(rv); ok {
 		fields = append(fields, oldMainTestsFields(rows)...)
+		emitDoc(cmd, fields...)
+		return &exitError{code: 1}
+	}
+	if files, baseRef, ok := baseMergeStop(rv); ok {
+		fields = append(fields, baseMergeFields(files, baseRef)...)
 		emitDoc(cmd, fields...)
 		return &exitError{code: 1}
 	}

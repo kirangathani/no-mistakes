@@ -522,6 +522,16 @@ func confirmResumeScope(ctx context.Context, workDir string, r *ResumeContext, b
 	if baseTip == "" {
 		return "this run's base check recorded no base tip"
 	}
+	// The Merge step may have merged the base since the fence was evaluated:
+	// that merge is on the first-parent line now and is reviewed by its
+	// resolution only, like any other merge of the base.
+	if head != r.PrevHead {
+		merges, reason := fixMergeCommits(ctx, workDir, r.PrevHead, head)
+		if reason != "" {
+			return reason
+		}
+		r.MergeCommits = merges
+	}
 	if baseTip != r.BaseTip && !r.Certified {
 		if len(r.MergeCommits) == 0 {
 			return "base moved and the fix did not merge it"

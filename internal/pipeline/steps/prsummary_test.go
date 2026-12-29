@@ -256,7 +256,7 @@ func TestBuildPipelineSummary_IncludesAllPipelineSteps(t *testing.T) {
 	md, _ := BuildPipelineSummary(steps, rounds, testPipelineHeadSHA)
 
 	for _, want := range []string{
-		"<summary>✅ **Rebase** - passed</summary>",
+		"<summary>✅ **Merge** - passed</summary>",
 		"<summary>✅ **Review** - passed</summary>",
 		"<summary>✅ **Test** - passed</summary>",
 		"<summary>✅ **Document** - passed</summary>",
@@ -347,7 +347,7 @@ func TestBuildPipelineSummary_RebaseWithConflicts(t *testing.T) {
 	}
 	md, _ := BuildPipelineSummary(steps, rounds, testPipelineHeadSHA)
 
-	if !strings.Contains(md, "**Rebase**") {
+	if !strings.Contains(md, "**Merge**") {
 		t.Errorf("expected Rebase in output, got:\n%s", md)
 	}
 	if !strings.Contains(md, "conflict") {

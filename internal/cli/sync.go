@@ -472,6 +472,19 @@ func runAxiSync(cmd *cobra.Command, check, recover, keepLocal, adoptPublished bo
 	}
 	defer closeFn()
 
+	// The Merge step's merge commit comes first: while the run that made it
+	// has not published, it is the one head the branch should take.
+	if bindArchiveRef == "" && !check && !recover && !adoptPublished {
+		if res := service.TakeLatestMergeCommit(cmd.Context()); res != nil && res.Status != branchsync.MergeCommitPresent {
+			emitDoc(cmd, *mergeCommitField(res))
+			if res.Status == branchsync.MergeCommitTaken {
+				result = "applied"
+				return nil
+			}
+			result = "refused"
+			return &exitError{code: 1}
+		}
+	}
 	switch {
 	case bindArchiveRef != "":
 		state = service.BindRecoveryArchive(cmd.Context(), bindArchiveRef)

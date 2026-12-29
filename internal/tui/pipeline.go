@@ -86,7 +86,7 @@ func stepLabel(name types.StepName) string {
 	case types.StepIntent:
 		return "Intent"
 	case types.StepRebase:
-		return "Rebase"
+		return "Merge"
 	case types.StepReview:
 		return "Review"
 	case types.StepTest:

@@ -42,7 +42,10 @@ func migrateForkResumeFacts(sqlDB *sql.DB) error {
 	// completes, so a later run on any branch continues from it
 	// (pipeline.evaluateCertifiedResume). resume_note: what this run
 	// continued from and reviews, or why it did not, for axi status.
-	for _, col := range []string{"certified_head_sha", "resume_note"} {
+	// merged_head_sha: the merge commit the run's Merge step (the rebase
+	// step) made of the base into the branch, so the worker's copy can take
+	// it and gate admission knows the run holds no work of its own there.
+	for _, col := range []string{"certified_head_sha", "resume_note", "merged_head_sha"} {
 		if _, err := sqlDB.Exec(`ALTER TABLE run_resume_facts ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil && !isDuplicateColumnErr(err) {
 			return err
 		}
@@ -70,6 +73,9 @@ type RunResumeFacts struct {
 	CertifiedHead string
 	// ResumeNote says what the run continued from and reviews, or why not.
 	ResumeNote string
+	// MergedHead is the clean merge commit of the base the run's Merge step
+	// made, or "" when it made none.
+	MergedHead string
 }
 
 // RecordRunResumeFacts stores the facts known when the run starts.
@@ -114,6 +120,14 @@ func (d *DB) SetRunCertifiedHead(runID, head string) error {
 func (d *DB) AdvanceRunCertifiedHead(runID, head string) error {
 	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET certified_head_sha = ? WHERE run_id = ? AND certified_head_sha != ''`, head, runID); err != nil {
 		return fmt.Errorf("advance certified head: %w", err)
+	}
+	return nil
+}
+
+// SetRunMergedHead records the merge commit the run's Merge step made.
+func (d *DB) SetRunMergedHead(runID, head string) error {
+	if _, err := d.sql.Exec(`UPDATE run_resume_facts SET merged_head_sha = ? WHERE run_id = ?`, head, runID); err != nil {
+		return fmt.Errorf("record merged head: %w", err)
 	}
 	return nil
 }
@@ -187,8 +201,8 @@ UPDATE run_resume_facts SET interrupted_step = (
 func (d *DB) GetRunResumeFacts(runID string) (*RunResumeFacts, error) {
 	var f RunResumeFacts
 	err := d.sql.QueryRow(
-		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, decisions_checked_run_id, certified_head_sha, resume_note FROM run_resume_facts WHERE run_id = ?`, runID,
-	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.DecisionsCheckedRunID, &f.CertifiedHead, &f.ResumeNote)
+		`SELECT run_id, trusted_config_sha, skips_json, base_tip_sha, resumed_from_run_id, interrupted_step, decisions_checked_run_id, certified_head_sha, resume_note, merged_head_sha FROM run_resume_facts WHERE run_id = ?`, runID,
+	).Scan(&f.RunID, &f.TrustedConfig, &f.SkipsJSON, &f.BaseTipSHA, &f.ResumedFromRunID, &f.InterruptedStep, &f.DecisionsCheckedRunID, &f.CertifiedHead, &f.ResumeNote, &f.MergedHead)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

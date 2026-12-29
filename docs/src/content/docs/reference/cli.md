@@ -45,7 +45,7 @@ If the repo still contains a vendored skill copy written by an older no-mistakes
 The gate advertises Git push-option support, so you can skip steps for one push with `git push -o no-mistakes.skip=test,lint no-mistakes <branch>`.
 
 For GitHub fork contributions, keep `origin` pointed at the parent repository and pass `--fork-url` with your fork remote URL.
-The Push step and the base check's pushed-branch containment check use the fork, while GitHub PR and CI commands stay scoped to the parent repository and create PRs with `--head <fork-owner>:<branch>`.
+The Push step and the Merge step's pushed-branch containment check use the fork, while GitHub PR and CI commands stay scoped to the parent repository and create PRs with `--head <fork-owner>:<branch>`.
 Fork routing currently requires both `origin` and `--fork-url` to be GitHub remotes with owner/repo paths.
 
 Without `--fork-url`, `init` best-effort detects the opposite (and common) fork layout `gh repo fork --clone` leaves behind - `origin` is your own fork and a separate `upstream` remote names the parent - and refuses with guidance instead of silently treating your fork as the parent, which would open PRs and bind attestations inside your fork rather than the project you're contributing to. Detection only fires with positive proof (a GitHub API answer confirming `origin` is a fork of exactly what `upstream` names) and fails open whenever it cannot get that proof - no `upstream` remote, either remote off GitHub, or `gh` unavailable/unauthenticated/offline - so it never blocks a repo that merely happens to have an unrelated `upstream` remote. Fix a refusal by pointing `origin` back at the parent and passing your fork as `--fork-url`, per [CONTRIBUTING.md](https://github.com/kunchenguid/no-mistakes/blob/main/CONTRIBUTING.md).
@@ -218,7 +218,7 @@ no-mistakes axi run --intent "the dispatch brief" --conversation /path/to/conver
 
 ### Other run options
 
-`--base-branch` is persisted on the run so the base check, Push's dry merge, PR, and CI honor it after resume.
+`--base-branch` is persisted on the run so the Merge step, Push's dry merge, PR, and CI honor it after resume.
 Reattaching with a `--base-branch` that differs from the active run's stored target is refused rather than silently discarded; omit the flag to reattach, or abort the active run first.
 `--no-publish-intent` is likewise persisted on the run, and reattaching with it against an active run started without it is refused rather than silently discarded; omit the flag to reattach, or abort the active run first.
 Before starting a run that may omit the section (this flag set, the global `intent.publish_intent` default `false`, or a global config that cannot be read), `axi run` probes the running daemon for the capability and refuses to start anything when that daemon is too old to honor it (an older daemon would silently drop the field, never read the global default, and publish); restart the daemon with the current binary. Only a run that cannot omit (flag unset, global default `true`) may reuse an older daemon. `rerun` always probes, because it inherits omission from the selected prior run and only the daemon knows that selection.
@@ -247,6 +247,8 @@ Successful outcomes (`checks-passed`, `passed`, `passed-with-override`, and `pas
 `passed-with-override` is a completed run with an explicitly approved Test exception or a CI approval over still-failing checks.
 It stays a success but is distinct from a clean `passed`.
 `OLD_MAIN_TESTS_ONLY` is a failed run whose branch tests all passed and whose Test step stopped on [main's old tests](/no-mistakes/concepts/main-tests/#the-old_main_tests_only-outcome) alone: the output lists them as `old_main_tests` and its `help` is the whole protocol for the coding agent. No other failure carries it.
+`BASE_MERGE_CONFLICT` is a failed run whose [Merge step](/no-mistakes/reference/pipeline-steps/#merge) could not merge the base into the branch: the merge conflicts, or the branch's own merge left a conflict marker. The output lists the files as `base_merge_conflicts` and its `help` is the whole protocol for the coding agent; the next run on the resolved head goes on from the Merge step without repeating Intent. No other failure carries it.
+When the run's Merge step made a merge commit, `axi run` fast-forwards the caller's clean branch to it and reports `merge_commit` (`status` `taken`, `already_present`, or `not_taken` with the `reason` and the `next` action); `axi sync` takes it the same way first while the branch's newest run has not published.
 A Test exception is an approval past a failing configured test command or a `no-go` verdict (or an `inconclusive` one an older daemon recorded); any other Test approval records its reason but completes as `passed`.
 `run.test_override_reason` preserves the Test exception explanation in drive and status output, including at the `checks-passed` stopping point; CI overrides retain their separate reason.
 Report those exceptions rather than describing Test as clean.
@@ -370,7 +372,7 @@ From then on every step of the run reads its decisions with the newest version o
 **What happens.**
 
 - **Active run.** The reviewer gives every stored version a verdict before Review completes: a single reviewer may read it at its checkpoints, a deep review's lead gets every change stored before it starts, and any change still without a verdict when Review would complete resumes the reviewer's session with exactly that change. A change stored after Review completed holds the run before its next push, PR or CI outcome for the same verdict. See [Review](/no-mistakes/reference/pipeline-steps/#decision-changes).
-- **Completed run.** Reopened straight at Review with the same reviewer, without repeating intent, base check, lint or tests, when its code is unchanged apart from the Document step's commit (the run's head contains the caller's `HEAD`) and its PR is open. Every verdict unaffected completes the run again; anything else fails it at Review.
+- **Completed run.** Reopened straight at Review with the same reviewer, without repeating intent, the Merge step, lint or tests, when its code is unchanged apart from the Document step's commit (the run's head contains the caller's `HEAD`) and its PR is open. Every verdict unaffected completes the run again; anything else fails it at Review.
 - **Failed or cancelled run, or none.** Refused: start a run with the decisions file instead.
 
 **Output** (TOON on stdout):

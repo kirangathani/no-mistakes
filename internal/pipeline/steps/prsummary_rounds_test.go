@@ -144,7 +144,7 @@ func TestBuildPipelineSummary_AutoFixRetainsExplicitNoChangeSummary(t *testing.T
 	if !strings.Contains(md, "🔧 No changes applied.") {
 		t.Errorf("expected explicit no-change result, got:\n%s", md)
 	}
-	if !strings.Contains(md, "🔧 **Rebase** - 1 issue found → no changes applied ✅") {
+	if !strings.Contains(md, "🔧 **Merge** - 1 issue found → no changes applied ✅") {
 		t.Errorf("expected explicit no-change result in status line, got:\n%s", md)
 	}
 	if strings.Contains(md, "auto-fixed") {

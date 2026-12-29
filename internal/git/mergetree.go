@@ -19,6 +19,14 @@ import (
 // merge is clean. merge-tree exits 1 for a conflicted merge, which is a result
 // here rather than an error; any other failure is returned.
 func MergeConflicts(ctx context.Context, dir, base, head string) ([]string, error) {
+	_, conflicts, err := MergeTree(ctx, dir, base, head)
+	return conflicts, err
+}
+
+// MergeTree is MergeConflicts that also returns the merged tree, which is
+// written to the object store only (never the worktree, index, or a ref). The
+// tree is set only when the merge is clean.
+func MergeTree(ctx context.Context, dir, base, head string) (string, []string, error) {
 	args := []string{"merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", base, head}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
@@ -29,11 +37,15 @@ func MergeConflicts(ctx context.Context, dir, base, head string) ([]string, erro
 	shellenv.ConfigureShellCommand(cmd)
 	out, err := shellenv.OutputShellCommand(cmd)
 	if err == nil {
-		return nil, nil
+		tree := strings.TrimSpace(strings.Split(string(out), "\x00")[0])
+		if tree == "" {
+			return "", nil, fmt.Errorf("git merge-tree wrote no tree")
+		}
+		return tree, nil, nil
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, safeurl.RedactText(strings.TrimSpace(stderr.String())))
+		return "", nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, safeurl.RedactText(strings.TrimSpace(stderr.String())))
 	}
 	// Output: <tree>\0<path>\0<path>\0... A path conflicting in several
 	// stages is listed once with --name-only.
@@ -45,7 +57,7 @@ func MergeConflicts(ctx context.Context, dir, base, head string) ([]string, erro
 		}
 	}
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("git merge-tree reported a conflict but named no path: %s", safeurl.RedactText(strings.TrimSpace(stderr.String())))
+		return "", nil, fmt.Errorf("git merge-tree reported a conflict but named no path: %s", safeurl.RedactText(strings.TrimSpace(stderr.String())))
 	}
-	return paths, nil
+	return "", paths, nil
 }

@@ -28,6 +28,12 @@ func refuseWhileUnpublished(database *db.DB, repoID string, updates []ipc.PushRe
 		if run == nil || !holdsUnpublishedPipelineCommits(run) {
 			continue
 		}
+		// A head the Merge step moved only by its clean merge of the base
+		// holds no work of the pipeline's own: a push without it loses
+		// nothing, and the next run merges the base again.
+		if facts, err := database.GetRunResumeFacts(run.ID); err == nil && facts != nil && facts.MergedHead != "" && facts.MergedHead == run.HeadSHA {
+			continue
+		}
 		return fmt.Errorf("run %s on %s holds pipeline commits it has not published yet (the Document step's edits); wait for it to publish, or run `no-mistakes axi abort`, before pushing again", run.ID, branch)
 	}
 	return nil
