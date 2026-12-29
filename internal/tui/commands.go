@@ -109,6 +109,9 @@ func (m Model) maybeAutoApproveCmd() tea.Cmd {
 	// consent to give - exactly as --yes does not. A human's own approve
 	// keypress stays allowed, which is why the guard is here and not in
 	// respondCmd.
+	if pipeline.HasPRTextWait(m.stepFindings[step.StepName]) {
+		return nil
+	}
 	if pipeline.HasUnansweredReviewQuestion(m.stepFindings[step.StepName]) {
 		return nil
 	}

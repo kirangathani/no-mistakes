@@ -89,6 +89,8 @@ func approvalRefusal(step types.StepName, findingsJSON string) string {
 		return fmt.Sprintf("cannot approve a protected-path refusal: resolve the reported edit, then use retry to re-run %s; approval would skip unfinished work", step)
 	case HasCommandTimeout(findingsJSON):
 		return fmt.Sprintf("cannot approve %s: a command timed out, so its result is incomplete - neither a pass nor a fail; use retry to run it again, or abort", step)
+	case HasPRTextWait(findingsJSON):
+		return fmt.Sprintf("cannot approve %s: it is waiting for the PR text; send it with `no-mistakes axi pr-text` and the step goes on by itself", step)
 	}
 	return ""
 }
@@ -99,6 +101,17 @@ func approvalRefusal(step types.StepName, findingsJSON string) string {
 // Everywhere else the coding agent fixes, commits, and re-attaches.
 func RetryAllowed(findingsJSON string) bool {
 	return HasProtectedPathRefusal(findingsJSON) || HasCommandTimeout(findingsJSON)
+}
+
+// PRTextFindingID marks a PR step waiting for the PR text the coding agent
+// writes (pr_text_author: coding-agent; steps/pr_text.go). Only the text
+// releases it, so approval is refused and every automatic resolver stands
+// aside.
+const PRTextFindingID = "pr-text"
+
+// HasPRTextWait identifies a PR step parked waiting for the PR text.
+func HasPRTextWait(findingsJSON string) bool {
+	return hasFindingID(findingsJSON, PRTextFindingID)
 }
 
 // CommandTimeoutFindingID marks a configured command that ran past

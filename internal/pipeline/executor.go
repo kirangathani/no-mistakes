@@ -259,6 +259,7 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 // the cause message is preserved as the run's error in the DB.
 func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, workDir string) error {
 	e.workDir = workDir
+	e.applyRunPRTextAuthor(run)
 	ctx = e.runContext(ctx)
 	// Mark run as running. Route write failures through failRun so the
 	// in-memory lifecycle and subscriber stream still become terminal instead
@@ -306,6 +307,9 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		}
 
 		sr := stepRecords[step.Name()]
+		if step.Name() == types.StepDocument {
+			e.requestPRText(ctx, run, repo, workDir)
+		}
 		if e.skips[step.Name()] {
 			if err := e.db.CompleteStepWithStatus(sr.ID, types.StepStatusSkipped, 0, 0, ""); err != nil {
 				return e.failRun(run, repo, fmt.Errorf("skip step %s: %w", step.Name(), err), ctx)
@@ -455,6 +459,7 @@ func ValidateRecoveredRun(database *db.DB, run *db.Run, steps []Step) error {
 // daemon stopped. It only accepts a fully recorded gate and otherwise returns
 // an error so startup recovery can fail the run rather than guessing.
 func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workDir string) error {
+	e.applyRunPRTextAuthor(run)
 	e.workDir = workDir
 	ctx = e.runContext(ctx)
 	if repo == nil {
@@ -740,6 +745,9 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 		}
 		if index >= len(results) || results[index].StepName != e.steps[index].Name() || (results[index].Status != types.StepStatusPending && results[index].Status != types.StepStatusSkipped) {
 			return e.failRun(run, repo, fmt.Errorf("recovered step plan changed at %d", index), ctx)
+		}
+		if e.steps[index].Name() == types.StepDocument {
+			e.requestPRText(ctx, run, repo, workDir)
 		}
 		if results[index].Status == types.StepStatusSkipped {
 			continue
@@ -2070,6 +2078,13 @@ func (e *Executor) ReviewConversationDir(runID string) string {
 // reporting a missing directory.
 func (e *Executor) ReviewConversationEnabled() bool {
 	return e.config != nil && e.config.Review.Conversation
+}
+
+// PRTextContext is what the daemon needs to check the coding agent's PR text
+// against the same rules the PR step applies: the run's effective config and
+// the worktree the trusted template is read from.
+func (e *Executor) PRTextContext() (*config.Config, string) {
+	return e.config, e.workDir
 }
 
 // answerRoundCarriedFindings is the outstanding set a finalize turn must

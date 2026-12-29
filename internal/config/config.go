@@ -61,6 +61,10 @@ const (
 	// tests, gates, prepare, format). A command that runs past it is
 	// incomplete: never a pass and never a fail (NM-G).
 	DefaultCommandTimeout = 60 * time.Minute
+	// PRTextAuthorAgent and PRTextAuthorCodingAgent are the values of
+	// pr_text_author.
+	PRTextAuthorAgent       = "agent"
+	PRTextAuthorCodingAgent = "coding-agent"
 	// DefaultNetworkWait bounds how long a run waits for the network to come
 	// back before failing a step that failed while it was down (NM-I1).
 	DefaultNetworkWait = 12 * time.Hour
@@ -174,6 +178,11 @@ type GlobalConfig struct {
 	// validating from the start. The fence and the
 	// carry rules are owned by internal/pipeline/resume_after_fix.go.
 	ResumeAfterFix bool `yaml:"-"`
+	// PRTextAuthor (fork-only, global pr_text_author) chooses who writes the
+	// PR title and What Changed text: PRTextAuthorAgent (default, a fresh
+	// pipeline agent at the PR step) or PRTextAuthorCodingAgent (the coding
+	// agent, asked when Document starts; steps/pr_text.go).
+	PRTextAuthor string `yaml:"-"`
 	// NetworkWait (fork-only) bounds how long a run waits on a step that
 	// failed while the network was down before it fails the run (NM-I1).
 	NetworkWait time.Duration `yaml:"-"`
@@ -230,6 +239,7 @@ type globalConfigRaw struct {
 	LogLevel                string                     `yaml:"log_level"`
 	SessionReuse            *bool                      `yaml:"session_reuse"`
 	ResumeAfterFix          *bool                      `yaml:"resume_after_fix"`
+	PRTextAuthor            string                     `yaml:"pr_text_author"`
 	NetworkWait             string                     `yaml:"network_wait"`
 	NetworkProbeHosts       *[]string                  `yaml:"network_probe_hosts"`
 	AutoFix                 AutoFixRaw                 `yaml:"auto_fix"`
@@ -715,6 +725,7 @@ type Config struct {
 	LogLevel              string
 	SessionReuse          bool
 	ResumeAfterFix        bool
+	PRTextAuthor          string
 	NetworkWait           time.Duration
 	NetworkProbeHosts     []string
 	Eval                  Eval
@@ -2112,6 +2123,7 @@ func DefaultGlobalConfig() *GlobalConfig {
 		LogLevel:                "info",
 		SessionReuse:            true,
 		ResumeAfterFix:          true,
+		PRTextAuthor:            PRTextAuthorAgent,
 		NetworkWait:             DefaultNetworkWait,
 		Eval:                    evalDefaults(),
 	}
@@ -2427,6 +2439,13 @@ func LoadGlobalFromBytes(data []byte) (*GlobalConfig, error) {
 	}
 	if raw.ResumeAfterFix != nil {
 		cfg.ResumeAfterFix = *raw.ResumeAfterFix
+	}
+	switch author := strings.TrimSpace(raw.PRTextAuthor); author {
+	case "":
+	case PRTextAuthorAgent, PRTextAuthorCodingAgent:
+		cfg.PRTextAuthor = author
+	default:
+		return nil, fmt.Errorf("pr_text_author must be %q or %q, got %q", PRTextAuthorAgent, PRTextAuthorCodingAgent, author)
 	}
 	if raw.ForgeProfiles != nil {
 		profiles, err := normalizeForgeProfiles(raw.ForgeProfiles)
@@ -3248,6 +3267,7 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		LogLevel:              global.LogLevel,
 		SessionReuse:          global.SessionReuse,
 		ResumeAfterFix:        global.ResumeAfterFix,
+		PRTextAuthor:          global.PRTextAuthor,
 		NetworkWait:           global.NetworkWait,
 		NetworkProbeHosts:     global.NetworkProbeHosts,
 		// Eval is global-only by design (see GlobalConfig.Eval), so it is

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -219,6 +220,7 @@ func newAxiRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&launchNonce, "launch-nonce", "", "opaque nonce for a daemon-bound pre-drive launch receipt")
 	cmd.Flags().StringVar(&validationGeneration, "validation-generation", "", "opaque generation bound to --launch-nonce proof mode")
 	cmd.Flags().StringVar(&baseBranch, "base-branch", "", "integration branch to open the PR against for this run only (overrides pr.base_branch)")
+	cmd.Flags().String("pr-text-author", "", "who writes this run's PR title and description: coding-agent (you, asked when Document starts) or agent (the pipeline's drafting agent); overrides the global pr_text_author for this run, kept on re-attach and rerun")
 	cmd.Flags().BoolVar(&noPublishIntent, "no-publish-intent", false, "keep the generated Intent section out of the PR body for this run (tighten-only; full intent still reaches every step prompt except PR drafting)")
 	cmd.Flags().String("verification-plan", "", "capture a nonempty UTF-8 verification plan as separate run evidence (new runs only)")
 	cmd.Flags().String("conversation", "", "JSON Lines file of captain/dispatcher turns the intent step reconciles --intent with (new runs only)")
@@ -253,6 +255,13 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		decisionsPath, _ = cmd.Flags().GetString("decisions")
 		if strings.TrimSpace(decisionsPath) == "" {
 			return emitError(cmd, 2, "--decisions requires a file path")
+		}
+	}
+	prTextAuthor := ""
+	if cmd.Flags().Lookup("pr-text-author") != nil && cmd.Flags().Changed("pr-text-author") {
+		prTextAuthor, _ = cmd.Flags().GetString("pr-text-author")
+		if prTextAuthor = strings.TrimSpace(prTextAuthor); prTextAuthor != config.PRTextAuthorAgent && prTextAuthor != config.PRTextAuthorCodingAgent {
+			return emitError(cmd, 2, fmt.Sprintf("--pr-text-author must be %q or %q", config.PRTextAuthorAgent, config.PRTextAuthorCodingAgent))
 		}
 	}
 	overridesPath := ""
@@ -349,6 +358,10 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 			if err := conflictingActiveRunOmitIntent(active, omitIntent); err != nil {
 				return emitError(cmd, 2, err.Error(),
 					"Omit --no-publish-intent to reattach, or abort the active run before starting a new one")
+			}
+			if err := conflictingActiveRunPRTextAuthor(active, prTextAuthor, env.cfg); err != nil {
+				return emitError(cmd, 2, err.Error(),
+					"Omit --pr-text-author to reattach, or abort the active run before starting a new one")
 			}
 			runID = active.ID
 		}
@@ -461,15 +474,15 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		}
 		var err error
 		if launchNonce != "" {
-			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, runCaptures{decisionsID, overridesID}, profile)
+			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, runCaptures{decisionsID, overridesID, prTextAuthor}, profile)
 			if err == nil {
 				runID = launchReceipt.RunID
 			}
 		} else {
-			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, runCaptures{decisionsID, overridesID}, profile)
+			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, runCaptures{decisionsID, overridesID, prTextAuthor}, profile)
 		}
-		if err == nil && (decisionsID != "" || overridesID != "") {
-			err = requireRunRecordedInputs(env.client, runID, runCaptures{decisionsID, overridesID})
+		if err == nil && (decisionsID != "" || overridesID != "" || prTextAuthor != "") {
+			err = requireRunRecordedInputs(env.client, runID, runCaptures{decisionsID, overridesID, prTextAuthor})
 		}
 		if err == nil && planID != "" && runID != planID {
 			err = fmt.Errorf("launched run does not own the captured verification plan")
@@ -727,6 +740,9 @@ func requireRunRecordedInputs(client *ipc.Client, runID string, captures runCapt
 	if captures.overridesID != "" && !result.Run.MainTestOverridesSupplied {
 		return fmt.Errorf("run %s did not record its --main-test-overrides: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
 	}
+	if captures.prTextAuthor != "" && result.Run.PRTextAuthor != captures.prTextAuthor {
+		return fmt.Errorf("run %s did not record its --pr-text-author: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
+	}
 	return nil
 }
 
@@ -822,6 +838,7 @@ func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, sk
 	params.VerificationPlanID = planID
 	params.MainTestOverridesID = captures.overridesID
 	params.DecisionsID = captures.decisionsID
+	params.PRTextAuthor = captures.prTextAuthor
 	params.CallerHeadSHA, err = rerunCallerHead(ctx)
 	if err != nil {
 		return "", err
@@ -886,7 +903,7 @@ func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, s
 	var result ipc.StartFreshRunResult
 	if err := env.client.Call(ipc.MethodStartFreshRun, &ipc.StartFreshRunParams{
 		RepoID: env.repo.ID, Branch: branch, HeadSHA: headSHA, SkipSteps: skipSteps,
-		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID, DecisionsID: captures.decisionsID, MainTestOverridesID: captures.overridesID,
+		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID, DecisionsID: captures.decisionsID, MainTestOverridesID: captures.overridesID, PRTextAuthor: captures.prTextAuthor,
 	}, &result); err != nil {
 		return nil, fmt.Errorf("start fresh run: %w", err)
 	}
@@ -1012,6 +1029,26 @@ func conflictingActiveRunOmitIntent(run *ipc.RunInfo, requested bool) error {
 	return fmt.Errorf("active run %s is already in progress without --no-publish-intent", run.ID)
 }
 
+// conflictingActiveRunPRTextAuthor refuses an attach whose --pr-text-author
+// differs from what the active run already uses: its own choice, else the
+// global pr_text_author. Omitting the flag always reattaches.
+func conflictingActiveRunPRTextAuthor(run *ipc.RunInfo, requested string, global *config.GlobalConfig) error {
+	if requested == "" || run == nil {
+		return nil
+	}
+	current := run.PRTextAuthor
+	if current == "" {
+		current = config.PRTextAuthorAgent
+		if global != nil && global.PRTextAuthor != "" {
+			current = global.PRTextAuthor
+		}
+	}
+	if current == requested {
+		return nil
+	}
+	return fmt.Errorf("active run %s already has --pr-text-author %s; it cannot change to %s on attach", run.ID, current, requested)
+}
+
 // emitLaunchReceipt writes the proof before driveRun subscribes, so callers
 // retain the daemon-authored binding even if later driving blocks or fails.
 func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
@@ -1096,6 +1133,10 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 				fmt.Fprintf(progress, "%s: a command timed out (incomplete, neither pass nor fail); --yes leaves this gate for an explicit retry\n", gate.Name)
 				return run, false, nil
 			}
+			if pipeline.HasPRTextWait(gate.FindingsJSON) {
+				fmt.Fprintf(progress, "%s: waiting for the PR text (no-mistakes axi pr-text); --yes has no answer to give\n", gate.Name)
+				return run, false, nil
+			}
 			gateKey := gate.Name + "\x00" + gate.Status
 			if pendingGate == gateKey {
 				// Duplicate or delayed events can race persistence after a response.
@@ -1118,6 +1159,11 @@ func driveRunWithReconciler(ctx context.Context, progress io.Writer, client *ipc
 			continue
 		}
 		pendingGate = ""
+		// The run asked for the PR text when Document started and goes on
+		// without it: hand control back so the coding agent writes it now.
+		if prTextRequested(rv) {
+			return run, false, nil
+		}
 		// CI readiness is established but the PR is unmerged: hand control back
 		// rather than waiting on a human merge. This holds even under autoApprove,
 		// since the agent cannot approve away a human's merge.
@@ -1251,7 +1297,15 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 	}
 
 	if gate, ok := rv.awaitingStep(); ok {
+		if pipeline.HasPRTextWait(gate.FindingsJSON) {
+			fields = append(fields, toon.Field{Key: "pr_text_request", Value: prTextRequestRow{Flag: steps.PRTextFlag, Files: rv.PRTextFiles}})
+		}
 		fields = append(fields, gateFields(gate)...)
+		emitDoc(cmd, fields...)
+		return nil
+	}
+	if prTextRequested(rv) {
+		fields = append(fields, prTextRequestFields(rv)...)
 		emitDoc(cmd, fields...)
 		return nil
 	}
