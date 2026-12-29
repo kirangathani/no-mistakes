@@ -51,7 +51,7 @@ const body = `
 # no-mistakes
 
 ` + "`no-mistakes`" + ` is a local gate that validates your code changes through a pipeline
-(intent, merge (stored as `+"`rebase`"+`), lint, test, review, screenshots, document, push, PR, CI) before they reach
+(intent, merge (stored as ` + "`rebase`" + `), lint, test, review, screenshots, document, push, PR, CI) before they reach
 the configured push target. You drive it through the ` + "`no-mistakes axi`" + ` command family, which prints
 machine-readable [TOON](https://toonformat.dev) to stdout and progress to stderr.
 
