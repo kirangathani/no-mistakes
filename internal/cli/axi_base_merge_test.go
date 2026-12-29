@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kunchenguid/no-mistakes/internal/basemerge"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -85,5 +86,32 @@ func TestAxiRun_PRTextRequestCarriesTheFlagFilesAndProtocol(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("gate output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// --pr-text-author rides the push as one validated option, and an attach
+// asking for a different author than the active run's (its own choice, else
+// the global one) is refused; omitting the flag always reattaches.
+func TestPRTextAuthorPushOptionAndAttachConflict(t *testing.T) {
+	c := runCaptures{prTextAuthor: config.PRTextAuthorCodingAgent}
+	if got, err := parsePRTextAuthorPushOptions(c.pushOptions()); err != nil || got != config.PRTextAuthorCodingAgent {
+		t.Fatalf("round trip = %q, %v", got, err)
+	}
+	if _, err := parsePRTextAuthorPushOptions([]string{prTextAuthorPushOptionPrefix + "someone"}); err == nil {
+		t.Fatal("accepted an invalid author")
+	}
+	global := &config.GlobalConfig{PRTextAuthor: config.PRTextAuthorAgent}
+	run := &ipc.RunInfo{ID: "r1", PRTextAuthor: config.PRTextAuthorCodingAgent}
+	if err := conflictingActiveRunPRTextAuthor(run, "", global); err != nil {
+		t.Fatalf("a plain reattach was refused: %v", err)
+	}
+	if err := conflictingActiveRunPRTextAuthor(run, config.PRTextAuthorCodingAgent, global); err != nil {
+		t.Fatalf("the same author was refused: %v", err)
+	}
+	if err := conflictingActiveRunPRTextAuthor(run, config.PRTextAuthorAgent, global); err == nil || !strings.Contains(err.Error(), "already has --pr-text-author coding-agent") {
+		t.Fatalf("the other author: err = %v", err)
+	}
+	if err := conflictingActiveRunPRTextAuthor(&ipc.RunInfo{ID: "r2"}, config.PRTextAuthorCodingAgent, global); err == nil {
+		t.Fatal("a run following the global agent accepted coding-agent on attach")
 	}
 }

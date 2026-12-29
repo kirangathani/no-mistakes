@@ -680,7 +680,7 @@ A resumed run re-checks only what the new commits affect, as below; a published 
 
 ### pr_text_author
 
-Who writes the PR title and description narrative. Default `agent`: a fresh pipeline agent drafts them at the [PR](/no-mistakes/reference/pipeline-steps/#pr) step, as upstream does. Set `coding-agent` to have the coding agent that built the change write them:
+Who writes the PR title and description narrative, machine-wide; a run started with [`axi run --pr-text-author`](/no-mistakes/reference/cli/#no-mistakes-axi-run) uses its own choice instead. Default `agent`: a fresh pipeline agent drafts them at the [PR](/no-mistakes/reference/pipeline-steps/#pr) step, as upstream does. Set `coding-agent` to have the coding agent that built the change write them:
 
 ```yaml
 pr_text_author: coding-agent

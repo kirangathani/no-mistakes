@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"strings"
 
 	"github.com/oklog/ulid/v2"
@@ -16,6 +17,9 @@ const (
 // runCaptures are the IDs of the inputs `axi run` captured before the push.
 type runCaptures struct {
 	decisionsID, overridesID string
+	// prTextAuthor is `axi run --pr-text-author`, or "" to follow the
+	// global pr_text_author.
+	prTextAuthor string
 }
 
 func (c runCaptures) pushOptions() []string {
@@ -23,7 +27,33 @@ func (c runCaptures) pushOptions() []string {
 	if c.overridesID != "" {
 		opts = append(opts, mainTestOverridesPushOptionPrefix+c.overridesID)
 	}
+	if c.prTextAuthor != "" {
+		opts = append(opts, prTextAuthorPushOptionPrefix+c.prTextAuthor)
+	}
 	return opts
+}
+
+// prTextAuthorPushOptionPrefix carries `axi run --pr-text-author` through a
+// git push; the daemon validates the value.
+const prTextAuthorPushOptionPrefix = "no-mistakes.pr-text-author="
+
+// parsePRTextAuthorPushOptions reads the per-run PR text author, or "".
+func parsePRTextAuthorPushOptions(options []string) (string, error) {
+	author := ""
+	for _, option := range options {
+		value, ok := strings.CutPrefix(option, prTextAuthorPushOptionPrefix)
+		if !ok {
+			continue
+		}
+		if author != "" {
+			return "", fmt.Errorf("duplicate pr-text-author push option")
+		}
+		if value != config.PRTextAuthorAgent && value != config.PRTextAuthorCodingAgent {
+			return "", fmt.Errorf("invalid pr-text-author push option %q", value)
+		}
+		author = value
+	}
+	return author, nil
 }
 
 // parseMainTestOverridesPushOptions reads the --main-test-overrides capture

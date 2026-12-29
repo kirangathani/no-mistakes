@@ -210,7 +210,8 @@ Run the pipeline and decide on its findings as they come up:
     - `--step <name>` responds to a specific step instead of the one currently
       awaiting approval. You rarely need this; omit it to answer the active gate.
    When the output has a `pr_text_request` (flag `PR_TEXT_REQUESTED`, only when
-   the machine sets `pr_text_author: coding-agent`), the run passed Review and is
+   the machine sets `pr_text_author: coding-agent` or the run was started with
+   `--pr-text-author coding-agent`), the run passed Review and is
    running Document without waiting for you: write the PR title and description
    as its `help` says, send them with
    `no-mistakes axi pr-text --title "..." --body-file <file>`, then run

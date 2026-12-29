@@ -136,6 +136,7 @@ no-mistakes axi run --intent "the user's goal" --no-publish-intent
 | `--skip`        | `string` | (none)  | Comma-separated pipeline steps to skip                                                               |
 | `--base-branch` | `string` | (none)  | Integration branch for this run only; overrides [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) |
 | `--no-publish-intent` | `bool` | `false` | Keep the generated `## Intent` section out of the PR body for this run; tighten-only, see below |
+| `--pr-text-author` | `string` | (global [`pr_text_author`](/no-mistakes/reference/global-config/#pr_text_author)) | `coding-agent` or `agent`: who writes this run's PR title and description. Stored with the run and wins over the global setting; a re-attach without the flag keeps it, a rerun (including the one a re-attach starts after a daemon restart) inherits it, and an attach asking for the other value is refused with exit code 2 |
 | `--model` | `string` | (none) | Pi provider/model ID for an immutable [per-run profile](/no-mistakes/reference/global-config/#per-run-pi-profiles) |
 | `--effort` | `string` | (none) | Pi reasoning effort for that profile; omitted fields inherit `agent_config.pi` |
 | `--wait`        | `duration` | `8m`    | Maximum time for active-run lookup and run driving before the caller must reattach |

@@ -75,3 +75,23 @@ func describedCode(ctx context.Context, workDir, base, head string) (string, []s
 	}
 	return hex.EncodeToString(sum[:]), files, nil
 }
+
+// applyRunPRTextAuthor makes the run's own `axi run --pr-text-author`, when
+// it recorded one, win over the global pr_text_author for every step and for
+// `axi pr-text` (Executor.PRTextContext). It reads the run's record, so a
+// recovered run keeps its choice across a daemon restart.
+func (e *Executor) applyRunPRTextAuthor(run *db.Run) {
+	if e.db == nil || run == nil {
+		return
+	}
+	author, err := e.db.GetRunPRTextAuthor(run.ID)
+	if err != nil || author == "" {
+		return
+	}
+	cfg := config.Config{}
+	if e.config != nil {
+		cfg = *e.config
+	}
+	cfg.PRTextAuthor = author
+	e.config = &cfg
+}

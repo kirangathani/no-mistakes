@@ -828,6 +828,9 @@ func (m *RunManager) HandlePushReceived(ctx context.Context, params *ipc.PushRec
 	if err != nil {
 		return "", err
 	}
+	if in.prTextAuthor, err = validPRTextAuthor(params.PRTextAuthor); err != nil {
+		return "", err
+	}
 	if params.LaunchNonce != "" {
 		receipt, err := m.startFreshLaunch(ctx, repo, branch, params.New, baseSHA, params.Gate, params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "push", params.VerificationPlanID, in, params.PiProfile)
 		if err != nil {
@@ -850,6 +853,9 @@ func (m *RunManager) HandleStartFreshRun(ctx context.Context, params *ipc.StartF
 	}
 	in, err := m.resolveRunInputs(params.DecisionsID, params.MainTestOverridesID, repo.ID, params.Branch, params.HeadSHA)
 	if err != nil {
+		return ipc.LaunchReceipt{}, err
+	}
+	if in.prTextAuthor, err = validPRTextAuthor(params.PRTextAuthor); err != nil {
 		return ipc.LaunchReceipt{}, err
 	}
 	return m.startFreshLaunch(ctx, repo, params.Branch, params.HeadSHA, "", m.paths.RepoDir(repo.ID), params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "fresh", params.VerificationPlanID, in, params.PiProfile)
@@ -1187,6 +1193,15 @@ func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRu
 			return "", fmt.Errorf("read the selected run's main-test overrides: %w", err)
 		}
 	}
+	// The PR text author is the rerun's own choice, else the selected run's.
+	if in.prTextAuthor, err = validPRTextAuthor(captures.prTextAuthor); err != nil {
+		return "", err
+	}
+	if in.prTextAuthor == "" {
+		if in.prTextAuthor, err = m.db.GetRunPRTextAuthor(selectedRun.ID); err != nil {
+			return "", err
+		}
+	}
 	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, "rerun", skipSteps, intent, intentSource, storedPRBaseBranch, selectedRun.OmitIntent || omitIntent, inheritablePRURL(selectedRun), planID, in, profiles...)
 }
 
@@ -1330,6 +1345,9 @@ func (m *RunManager) startRun(ctx context.Context, repo *db.Repo, branch, headSH
 // runCaptureIDs name the captures a rerun was given.
 type runCaptureIDs struct {
 	decisions, overrides string
+	// prTextAuthor is the rerun's --pr-text-author; "" inherits the
+	// selected run's.
+	prTextAuthor string
 }
 
 // runInputs are what the caller supplied beside --intent: the decisions
@@ -1338,6 +1356,9 @@ type runCaptureIDs struct {
 type runInputs struct {
 	dec       *decisions.Record
 	overrides []types.MainTestOverride
+	// prTextAuthor is the run's own --pr-text-author, or "" to follow the
+	// global pr_text_author.
+	prTextAuthor string
 }
 
 // resolveRunInputs loads both captures for exactly this submission: one that
@@ -1506,6 +1527,13 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 			m.db.UpdateRunError(run.ID, fmt.Sprintf("record main-test overrides: %s", err))
 			trackStartFailure("record_main_test_overrides")
 			return "", fmt.Errorf("record main-test overrides: %w", err)
+		}
+	}
+	if in.prTextAuthor != "" {
+		if err := m.db.SetRunPRTextAuthor(run.ID, in.prTextAuthor); err != nil {
+			m.db.UpdateRunError(run.ID, fmt.Sprintf("record PR text author: %s", err))
+			trackStartFailure("record_pr_text_author")
+			return "", fmt.Errorf("record PR text author: %w", err)
 		}
 	}
 

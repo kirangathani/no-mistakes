@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 )
@@ -40,4 +41,14 @@ func (m *RunManager) HandleSubmitPRText(ctx context.Context, p ipc.SubmitPRTextP
 		return nil, err
 	}
 	return &ipc.SubmitPRTextResult{Accepted: true}, nil
+}
+
+// validPRTextAuthor checks a per-run --pr-text-author; "" follows the global
+// setting.
+func validPRTextAuthor(author string) (string, error) {
+	switch author = strings.TrimSpace(author); author {
+	case "", config.PRTextAuthorAgent, config.PRTextAuthorCodingAgent:
+		return author, nil
+	}
+	return "", fmt.Errorf("--pr-text-author must be %q or %q, got %q", config.PRTextAuthorAgent, config.PRTextAuthorCodingAgent, author)
 }

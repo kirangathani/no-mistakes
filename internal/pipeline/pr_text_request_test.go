@@ -23,11 +23,16 @@ func TestRequestPRText_AtDocumentAndReusedForTheSameCode(t *testing.T) {
 	execGit(t, f.dir, "commit", "-m", "code")
 	head := strings.TrimSpace(gitOutput(t, f.dir, "rev-parse", "HEAD"))
 
-	execute := func(author string) string {
+	execute := func(author string, perRun ...string) string {
 		t.Helper()
 		run, err := f.db.InsertRun(f.repo.ID, "feature", head, "base")
 		if err != nil {
 			t.Fatal(err)
+		}
+		for _, a := range perRun {
+			if err := f.db.SetRunPRTextAuthor(run.ID, a); err != nil {
+				t.Fatal(err)
+			}
 		}
 		doc := newPassStep(types.StepDocument)
 		cfg := &config.Config{PRTextAuthor: author}
@@ -44,7 +49,11 @@ func TestRequestPRText_AtDocumentAndReusedForTheSameCode(t *testing.T) {
 	if id := execute(config.PRTextAuthorAgent); mustPRText(t, f, id) != nil {
 		t.Fatal("the default author asked for PR text")
 	}
-	first := execute(config.PRTextAuthorCodingAgent)
+	// The run's own --pr-text-author wins over the global setting both ways.
+	if id := execute(config.PRTextAuthorCodingAgent, config.PRTextAuthorAgent); mustPRText(t, f, id) != nil {
+		t.Fatal("a run choosing agent asked for PR text")
+	}
+	first := execute(config.PRTextAuthorAgent, config.PRTextAuthorCodingAgent)
 	text := mustPRText(t, f, first)
 	if text == nil || text.Accepted() || text.DescribedHead != head || !strings.Contains(text.FilesJSON, "code.go") {
 		t.Fatalf("request = %+v", text)

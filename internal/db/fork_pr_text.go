@@ -29,7 +29,10 @@ CREATE INDEX IF NOT EXISTS idx_run_pr_texts_branch ON run_pr_texts(repo_id, bran
 `
 
 func migrateForkPRText(sqlDB *sql.DB) error {
-	_, err := sqlDB.Exec(forkPRTextSQL)
+	if _, err := sqlDB.Exec(forkPRTextSQL); err != nil {
+		return err
+	}
+	_, err := sqlDB.Exec(forkPRTextAuthorSQL)
 	return err
 }
 
@@ -108,4 +111,36 @@ func (d *DB) RefusePRText(runID string) error {
 		return fmt.Errorf("refuse PR text: %w", err)
 	}
 	return nil
+}
+
+// forkPRTextAuthorSQL is the per-run choice of who writes the PR text
+// (`axi run --pr-text-author`), which wins over the global pr_text_author. A
+// run without a row follows the global setting.
+const forkPRTextAuthorSQL = `
+CREATE TABLE IF NOT EXISTS run_pr_text_authors (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    author TEXT NOT NULL
+);
+`
+
+// SetRunPRTextAuthor records a run's own choice of PR text author.
+func (d *DB) SetRunPRTextAuthor(runID, author string) error {
+	if _, err := d.sql.Exec(`INSERT INTO run_pr_text_authors (run_id, author) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET author = excluded.author`, runID, author); err != nil {
+		return fmt.Errorf("record PR text author: %w", err)
+	}
+	return nil
+}
+
+// GetRunPRTextAuthor returns a run's own choice, or "" when it follows the
+// global setting.
+func (d *DB) GetRunPRTextAuthor(runID string) (string, error) {
+	var author string
+	err := d.sql.QueryRow(`SELECT author FROM run_pr_text_authors WHERE run_id = ?`, runID).Scan(&author)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read PR text author: %w", err)
+	}
+	return author, nil
 }
