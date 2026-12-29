@@ -349,7 +349,8 @@ func newConfiguredAgent(ctx context.Context, cfg *config.Config, evidenceRoot st
 			}
 			return nil, fmt.Errorf("create agent %s: %w", name, err)
 		}
-		created = append(created, agent.WithSteering(next, evidenceRoot))
+		launch := agent.Launch{Agent: name, Profile: agentcfg.EffectiveProfile(name, cfg.AgentProfileFor(name), cfg.AgentArgsFor(name))}
+		created = append(created, agent.WithLaunchReport(agent.WithSteering(next, evidenceRoot), launch))
 	}
 	ag := agent.NewFallback(created)
 	// Fail closed ONLY under the trusted opt-out (see startRun): refuse an

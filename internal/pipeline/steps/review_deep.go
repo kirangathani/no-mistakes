@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -290,6 +291,8 @@ type deepReviewInput struct {
 // context is done.
 func (s *ReviewStep) deepReview(sctx *pipeline.StepContext, in deepReviewInput) (Findings, bool, error) {
 	cfg := sctx.Config.Review.Deep
+	// Recorded before the planner starts; reviewers follow the plan.
+	pipeline.RecordStepAgentMode(sctx, types.StepReview, db.StepAgentCouncil, nil)
 	sctx.Log(fmt.Sprintf("deep first review: %d reviewable file(s), %d changed line(s); planning up to %d behavior assignment(s)", len(in.reviewable), workloadLines(in.opts.Workload), cfg.MaxReviewers))
 	fallback := func(reason string) (Findings, bool, error) {
 		if err := sctx.Ctx.Err(); err != nil {
@@ -321,6 +324,8 @@ func (s *ReviewStep) deepReview(sctx *pipeline.StepContext, in deepReviewInput) 
 	if len(assignments) < 2 {
 		return fallback("the planner found a single behavior")
 	}
+	planned := len(assignments)
+	pipeline.RecordStepAgentMode(sctx, types.StepReview, db.StepAgentCouncil, &planned)
 	for _, a := range assignments {
 		sctx.Log(fmt.Sprintf("deep first review: %s: %s", a.ID, a.Behavior))
 	}
