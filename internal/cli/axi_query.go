@@ -111,6 +111,9 @@ func runAxiStatus(cmd *cobra.Command, runID string) error {
 		if rv.CIOverrideReason != "" {
 			fields = append(fields, toon.Field{Key: "ci_override_reason", Value: rv.CIOverrideReason})
 		}
+		if rows, ok := oldMainTestsStop(rv); ok {
+			fields = append(fields, oldMainTestsFields(rows)...)
+		}
 	}
 	emitDoc(cmd, fields...)
 	return nil

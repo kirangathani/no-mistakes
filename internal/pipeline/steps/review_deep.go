@@ -9,6 +9,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 // The deep first review (review.deep) replaces the single review turn of a
@@ -278,6 +279,10 @@ type deepReviewInput struct {
 	// verdicts receives the lead's decision verdicts: the lead writes the
 	// final result, so it owns them (review_decision_changes.go).
 	verdicts *[]decisionVerdictWire
+	// mainPending are the main-test overrides the lead judges; finalOutput
+	// receives the lead's raw output, which carries those verdicts.
+	mainPending []types.MainTest
+	finalOutput *json.RawMessage
 }
 
 // deepReview runs the deep first review. ok=false means "use the single
@@ -351,6 +356,11 @@ func (s *ReviewStep) deepReview(sctx *pipeline.StepContext, in deepReviewInput) 
 		leadPrompt += decisionChangesPromptSection(pending, "")
 		leadOpts.JSONSchema = withDecisionVerdicts(leadOpts.JSONSchema)
 	}
+	// The lead owns the main-test verdicts, as it owns the decision verdicts.
+	if len(in.mainPending) > 0 {
+		leadPrompt += mainTestsPromptSection(sctx, in.mainPending)
+		leadOpts.JSONSchema = withMainTestVerdicts(leadOpts.JSONSchema)
+	}
 	leadOpts.Prompt = leadPrompt
 	var lead Findings
 	for attempt := 1; ; attempt++ {
@@ -363,6 +373,9 @@ func (s *ReviewStep) deepReview(sctx *pipeline.StepContext, in deepReviewInput) 
 			if err == nil {
 				if in.verdicts != nil {
 					*in.verdicts = parseDecisionVerdicts(result.Output)
+				}
+				if in.finalOutput != nil {
+					*in.finalOutput = result.Output
 				}
 				break
 			}

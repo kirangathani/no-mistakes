@@ -9,6 +9,10 @@
 commands:
   lint: "make lint"
   test: "go test ./..."
+  # Main's old tests (docs/src/content/docs/concepts/main-tests.md): main's
+  # version of each _test.go the branch changed, moved or deleted, one file at
+  # a time, reported as `go test -json` events.
+  test_main: "sh scripts/test-main-file.sh {files}"
   format: "gofmt -w ."
 
 # Documentation ownership map for the document step's placement policy.

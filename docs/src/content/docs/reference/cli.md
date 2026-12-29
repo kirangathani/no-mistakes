@@ -169,8 +169,16 @@ no-mistakes axi run --intent "the task text" --decisions /path/to/decisions.json
 - Every step reads one decisions list: the record, then the decisions the [Intent step](/no-mistakes/reference/pipeline-steps/#intent) added from the conversation. An addition whose key the record already holds is left out, so handing additions back never repeats one. A decision an earlier run's record on the branch held and this run's record no longer does counts as withdrawn by the caller: an addition with that key stays out, and the Intent step does not add it again in any wording. A run started without `--decisions` withdraws nothing. Every review prompt, the deep review's turns included, and the Document step's prompt get it as a separate Decisions section stating that the decisions override the task text wherever they conflict, with each conversation decision's words and each superseded decision marked as not standing. It replaces the review's settled-questions list when the caller supplied a record. The PR body's `## Intent` section shows the task text and the whole list word for word, each conversation decision marked as found in the conversation, under the same publication rules as the intent.
 - **Resuming.** The [resume check](/no-mistakes/reference/global-config/#resume_after_fix) refuses neither changed decisions nor a changed `--intent`. The resumed review covers the new commits as usual, and also checks the whole branch, from its merge base, against the decisions added, changed (text or outcome), or withdrawn since a review last checked them, a decision the Intent step added in this run included, and against an `--intent` that differs from the one a review last checked; what the branch does not satisfy becomes an ask-user finding, even when no commit touches it.
 - A decision stays owed until a review that was asked to check it completes or parks, so a review that fails part-way passes it to the next run.
-- Reattaching to an active run ignores the flag with a note; give a running or completed run a decision taken after it started with [`axi change-decisions`](#no-mistakes-axi-change-decisions). A rerun inherits the selected run's decisions with its intent.
+- Reattaching to an active run ignores the flag with a note; give a running or completed run a decision taken after it started with [`axi change-decisions`](#no-mistakes-axi-change-decisions). A rerun (what `axi run` falls back to when the push changes nothing, as on the same head) takes the decisions file it is given, and otherwise inherits the selected run's decisions with its intent.
 - Support can be detected from `no-mistakes axi run --help`, which lists `--decisions`. A daemon older than the flag would drop the capture, so `axi run` refuses to drive a run that was given `--decisions` and did not record them.
+
+### Main-test overrides
+
+```sh
+no-mistakes axi run --intent "the task text" --decisions /path/to/decisions.jsonl --main-test-overrides /path/to/overrides.jsonl
+```
+
+After a run stopped with `outcome: OLD_MAIN_TESTS_ONLY`, the coding agent proposes an override for each of main's old tests the task or a decision made outdated: JSON Lines, one object per test, with `file`, `name`, `status` (`failing` or `missing`) and `main_blob` copied from the run's `old_main_tests`, a `reason`, and exactly one of `decision` (a decision key) or `task` (words quoted from `--intent`). [Main's Old Tests](/no-mistakes/concepts/main-tests/#overrides) owns the rules. The file is validated and captured before the push like `--decisions`, and an invalid one refuses the run with exit code 2 and pushes nothing. Code refuses an override for a test the run did not report, one that cites a decision the run does not hold, or one quoting words the task text lacks, and voids one whose `main_blob` is not main's current version. With no code change and every stopped-on test covered, the run goes straight to Review. Reattaching to an active run ignores the flag with a note; a rerun with no file inherits the selected run's. A daemon older than the flag would drop the capture, so `axi run` refuses to drive a run that was given the file and did not record it.
 
 ### Verification plan attachment
 
@@ -238,6 +246,7 @@ After that monitor ends, see [`no-mistakes rerun`](#no-mistakes-rerun) for the r
 Successful outcomes (`checks-passed`, `passed`, `passed-with-override`, and `passed-with-skips`) also carry `help` instructions telling the agent to summarize the run.
 `passed-with-override` is a completed run with an explicitly approved Test exception or a CI approval over still-failing checks.
 It stays a success but is distinct from a clean `passed`.
+`OLD_MAIN_TESTS_ONLY` is a failed run whose branch tests all passed and whose Test step stopped on [main's old tests](/no-mistakes/concepts/main-tests/#the-old_main_tests_only-outcome) alone: the output lists them as `old_main_tests` and its `help` is the whole protocol for the coding agent. No other failure carries it.
 A Test exception is an approval past a failing configured test command or a `no-go` verdict (or an `inconclusive` one an older daemon recorded); any other Test approval records its reason but completes as `passed`.
 `run.test_override_reason` preserves the Test exception explanation in drive and status output, including at the `checks-passed` stopping point; CI overrides retain their separate reason.
 Report those exceptions rather than describing Test as clean.
@@ -528,6 +537,27 @@ no-mistakes axi decisions --run <id>
 | `--run` | `string` | current-branch run | Run ID to inspect |
 
 The output is JSON Lines in exactly the shape `--decisions` accepts, one decision per line, with `source` `intent-conversation`, a stable `key`, the `quote`, the `role` of the turn it came from (`captain` or `dispatcher`), and `supersedes` when it reverses a decision. Append the lines to the decisions file to keep them: no-mistakes never writes to a file outside its own state. A decision whose key the run's record already holds is not printed, and the same key arriving through `--decisions` is never listed twice, so a round trip never duplicates one. Nor is a decision the caller withdrew from its record after taking it. The output is readable as soon as the Intent step ends, includes what earlier runs on the branch found, and is empty when there is nothing to add. The run is resolved like [`axi logs`](#no-mistakes-axi-logs). It is a read-only query and emits no telemetry.
+
+## no-mistakes axi main-tests
+
+Print the record of [main's old tests](/no-mistakes/concepts/main-tests/) the run's Test step ran, and the overrides its Review approved, as JSON Lines.
+
+```sh
+no-mistakes axi main-tests
+no-mistakes axi main-tests --run <id>
+```
+
+| Flag    | Type     | Default            | Description       |
+| ------- | -------- | ------------------ | ----------------- |
+| `--run` | `string` | current-branch run | Run ID to inspect |
+
+Every line has `type`, `run_id`, `head` and `base_tip`, the head and base tip the record holds for, and `ran_in`, the run whose Test step ran the tests (another run on the direct route).
+
+- `{"type":"record",...,"branch_tests_passed":true,"note":"..."}` first. A run whose Test step stored no record prints only this line, with `note` set.
+- `{"type":"old-test",...,"file","name","status","main_blob","branch_file","browser","detail"}` per test run; `status` is `pass`, `failing`, `missing`, `fails-on-main`, `skipped` or `not-run` (`detail` says why).
+- `{"type":"override",...,"file","name","status","main_blob","reason","decision"|"task","review_reason","approved_by"}` per approved override: `approved_by` is `reviewer`, or `captain` when the run's Review completed by a human approving its gate over a rejected or ask-captain override.
+
+The run is resolved like [`axi logs`](#no-mistakes-axi-logs). It is a read-only query and emits no telemetry.
 
 ## no-mistakes axi abort
 

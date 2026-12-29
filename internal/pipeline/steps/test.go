@@ -117,7 +117,8 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		unitCmd = relatedCmd
 	}
 	browserCmd := strings.TrimSpace(sctx.Config.Commands.TestBrowser)
-	if unitCmd == "" && browserCmd == "" {
+	mainCmd := strings.TrimSpace(sctx.Config.Commands.TestMain)
+	if unitCmd == "" && browserCmd == "" && mainCmd == "" {
 		reason := "no test command configured (commands.test, commands.test_browser); the Test step runs configured commands only"
 		if delegatedSuite != "" {
 			reason = withDelegatedSuiteNote(delegatedSuite, "no other test command configured (commands.test_related, commands.test_browser)")
@@ -128,7 +129,7 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	var product []string
 	if sctx.Resume != nil {
 		product = fixCommitProductFiles(sctx, sctx.Resume.ScopeFiles)
-		if sctx.Resume.StepPassed(types.StepTest) && len(product) == 0 {
+		if sctx.Resume.StepPassed(types.StepTest) && len(product) == 0 && carryMainTestRecord(sctx) {
 			carryTestRecords(sctx)
 			reason := fmt.Sprintf("carried from run %s: the fix commit changed no product file (documentation or whitespace only)", sctx.Resume.FromRunID)
 			sctx.Log(reason)
@@ -151,6 +152,25 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	if browserCmd != "" {
 		if outcome, err := runBrowserTests(sctx, r, browserCmd, product); outcome != nil || err != nil {
 			return outcome, err
+		}
+	}
+	// Main's old tests run only once every branch test passed (test_main.go).
+	if len(r.findings.Items) == 0 && sctx.DB != nil {
+		rec, outcome, err := runMainTests(sctx)
+		if outcome != nil || err != nil {
+			return outcome, err
+		}
+		if err := applyMainTestOverrides(sctx, rec); err != nil {
+			return nil, err
+		}
+		// Best effort: a run with no stored record gets no direct route and
+		// `axi main-tests` reports none, so both fail toward running tests.
+		if err := saveMainTestRecord(sctx, rec); err != nil {
+			sctx.Log(fmt.Sprintf("warning: could not record main's old tests: %v", err))
+		}
+		addMainTestFindings(r, rec)
+		if len(rec.Uncovered()) > 0 {
+			return oldMainTestsOutcome(r, rec), nil
 		}
 	}
 	r.findings.TestingSummary = withDelegatedSuiteNote(delegatedSuite, strings.Join(r.summaries, ". ")+".")

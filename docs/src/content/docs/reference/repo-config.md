@@ -440,6 +440,23 @@ commands:
   test_browser: npx playwright test
 ```
 
+### commands.test_main
+
+Command that runs ONE test file and reports each test's result, for [main's old tests](/no-mistakes/concepts/main-tests/). `{files}` is replaced by the one file, shell-quoted; it must write a per-test report to the file named by `NO_MISTAKES_TEST_REPORT`: JUnit XML (`vitest --reporter=junit --outputFile`, `pytest --junit-xml`, jest-junit, gotestsum) or `go test -json` events. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.
+
+| | |
+| --- | --- |
+| Type | `string` |
+| Default | Empty (main's old test files are recorded as not run) |
+
+The Test step runs it in the run's worktree with main's version of a test file written over the branch's, and, for a file with a test that did not pass, in a fresh checkout of the base tip, which [`commands.prepare`](#commandsprepare) prepares when set; like every configured command it must provision what it needs. A test the report does not name is not run, never a pass. Under `test.mode: weak` it runs as in full mode: no CI runs main's old tests.
+
+```yaml
+commands:
+  test: pnpm test
+  test_main: pnpm exec vitest run --reporter=junit --outputFile="$NO_MISTAKES_TEST_REPORT" {files}
+```
+
 ### commands.lint_program
 
 Whole-program lint command, the first of the [Lint step](/no-mistakes/reference/pipeline-steps/#lint)'s two prongs: a check that needs the whole program, such as a type check or a build. Run via the platform shell - `sh -c` on POSIX, `cmd.exe /c` on Windows.

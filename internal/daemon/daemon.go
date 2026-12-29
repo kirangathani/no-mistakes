@@ -1369,7 +1369,7 @@ func registerHandlers(srv *ipc.Server, mgr *RunManager, d *db.DB, shutdown func(
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("invalid params: %w", err)
 		}
-		runID, err := mgr.HandleRerun(ctx, p.RepoID, p.Branch, p.PreviousRunID, p.SkipSteps, p.Intent, p.PRBaseBranch, p.OmitIntent, p.CallerHeadSHA, p.VerificationPlanID, p.PiProfile)
+		runID, err := mgr.HandleRerun(ctx, p.RepoID, p.Branch, p.PreviousRunID, p.SkipSteps, p.Intent, p.PRBaseBranch, p.OmitIntent, p.CallerHeadSHA, p.VerificationPlanID, runCaptureIDs{decisions: p.DecisionsID, overrides: p.MainTestOverridesID}, p.PiProfile)
 		if err != nil {
 			return nil, err
 		}
@@ -1538,6 +1538,7 @@ func runToInfo(d *db.DB, r *db.Run, steps []*db.StepResult) *ipc.RunInfo {
 	}
 	if d != nil {
 		_, info.DecisionsSupplied, _ = d.GetRunDecisions(r.ID)
+		_, info.MainTestOverridesSupplied, _ = d.GetRunMainTestOverrides(r.ID)
 		if facts, err := d.GetRunResumeFacts(r.ID); err == nil && facts != nil {
 			info.Resume = facts.ResumeNote
 		}

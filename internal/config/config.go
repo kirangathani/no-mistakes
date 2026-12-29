@@ -620,7 +620,14 @@ type Commands struct {
 	// worktree where each visual check saves its image beside a one-line
 	// <name>.txt expectation for the Screenshots step to judge.
 	TestBrowser string `yaml:"test_browser"`
-	Format      string `yaml:"format"`
+	// TestMain runs ONE test file, named by {files}, and writes its per-test
+	// report (JUnit XML or `go test -json` events) to the file named by
+	// NO_MISTAKES_TEST_REPORT. The Test step runs main's version of each test
+	// file the branch changed, moved or deleted with it, against the branch and
+	// in a checkout of main (concepts/main-tests.md). Unset, those files are
+	// recorded as not run.
+	TestMain string `yaml:"test_main"`
+	Format   string `yaml:"format"`
 }
 
 // filesPlaceholder in commands.lint and commands.test is replaced with the

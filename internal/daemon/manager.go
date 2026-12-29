@@ -24,6 +24,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
+	"github.com/kunchenguid/no-mistakes/internal/maintests"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
@@ -822,18 +823,18 @@ func (m *RunManager) HandlePushReceived(ctx context.Context, params *ipc.PushRec
 	}
 	// Decisions are resolved before anything starts: a capture that does not
 	// belong to this exact submission refuses the run.
-	dec, err := decisions.Resolve(m.paths.DecisionsDir(), params.DecisionsID, repo.ID, branch, params.New)
+	in, err := m.resolveRunInputs(params.DecisionsID, params.MainTestOverridesID, repo.ID, branch, params.New)
 	if err != nil {
 		return "", err
 	}
 	if params.LaunchNonce != "" {
-		receipt, err := m.startFreshLaunch(ctx, repo, branch, params.New, baseSHA, params.Gate, params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "push", params.VerificationPlanID, dec, params.PiProfile)
+		receipt, err := m.startFreshLaunch(ctx, repo, branch, params.New, baseSHA, params.Gate, params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "push", params.VerificationPlanID, in, params.PiProfile)
 		if err != nil {
 			return "", err
 		}
 		return receipt.RunID, nil
 	}
-	return m.startRunWithDecisions(ctx, repo, branch, params.New, baseSHA, "push", params.SkipSteps, params.Intent, params.PRBaseBranch, params.OmitIntent, params.VerificationPlanID, dec, params.PiProfile)
+	return m.startRunWithDecisions(ctx, repo, branch, params.New, baseSHA, "push", params.SkipSteps, params.Intent, params.PRBaseBranch, params.OmitIntent, params.VerificationPlanID, in, params.PiProfile)
 }
 
 // HandleStartFreshRun creates or replays a proof-mode launch only after
@@ -846,17 +847,17 @@ func (m *RunManager) HandleStartFreshRun(ctx context.Context, params *ipc.StartF
 	if repo == nil {
 		return ipc.LaunchReceipt{}, fmt.Errorf("unknown repo %s", params.RepoID)
 	}
-	dec, err := decisions.Resolve(m.paths.DecisionsDir(), params.DecisionsID, repo.ID, params.Branch, params.HeadSHA)
+	in, err := m.resolveRunInputs(params.DecisionsID, params.MainTestOverridesID, repo.ID, params.Branch, params.HeadSHA)
 	if err != nil {
 		return ipc.LaunchReceipt{}, err
 	}
-	return m.startFreshLaunch(ctx, repo, params.Branch, params.HeadSHA, "", m.paths.RepoDir(repo.ID), params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "fresh", params.VerificationPlanID, dec, params.PiProfile)
+	return m.startFreshLaunch(ctx, repo, params.Branch, params.HeadSHA, "", m.paths.RepoDir(repo.ID), params.SkipSteps, params.Intent, params.LaunchNonce, params.ValidationGeneration, params.PRBaseBranch, params.OmitIntent, "fresh", params.VerificationPlanID, in, params.PiProfile)
 }
 
 // startFreshLaunch owns proof identity under the branch lock. A nonce may
 // replay only its immutable submitted-head, generation, and persisted-intent
 // digest. It must never fall back to ordinary same-head reattachment.
-func (m *RunManager) startFreshLaunch(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, gateDir string, skipSteps []types.StepName, intent, launchNonce, validationGeneration, prBaseBranch string, omitIntent bool, trigger, planID string, dec *decisions.Record, profiles ...*agentcfg.PiProfile) (ipc.LaunchReceipt, error) {
+func (m *RunManager) startFreshLaunch(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, gateDir string, skipSteps []types.StepName, intent, launchNonce, validationGeneration, prBaseBranch string, omitIntent bool, trigger, planID string, in runInputs, profiles ...*agentcfg.PiProfile) (ipc.LaunchReceipt, error) {
 	request := agentcfg.OptionalPiProfile(profiles)
 	if err := request.ValidateRequest(); err != nil {
 		return ipc.LaunchReceipt{}, err
@@ -954,7 +955,7 @@ func (m *RunManager) startFreshLaunch(ctx context.Context, repo *db.Repo, branch
 				inheritedPRURL = inheritablePRURL(runs[0])
 			}
 		}
-		runID, err := m.startRunWithIntentSourceLocked(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, persistedIntent, db.RunIntentSourceAgent, launchNonce, validationGeneration, requestDigest, storedPRBaseBranch, omitIntent, inheritedPRURL, planID, dec, request)
+		runID, err := m.startRunWithIntentSourceLocked(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, persistedIntent, db.RunIntentSourceAgent, launchNonce, validationGeneration, requestDigest, storedPRBaseBranch, omitIntent, inheritedPRURL, planID, in, request)
 		if err != nil {
 			return "", err
 		}
@@ -1077,7 +1078,7 @@ func receiptForRun(run *db.Run, created bool) (ipc.LaunchReceipt, error) {
 // retarget can prove it is moving the same still-open review object.
 // A supplied clean caller head must match the selected head before any run
 // starts or is superseded. It never changes head selection.
-func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRunID string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, callerHeadSHA, planID string, profiles ...*agentcfg.PiProfile) (string, error) {
+func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRunID string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, callerHeadSHA, planID string, captures runCaptureIDs, profiles ...*agentcfg.PiProfile) (string, error) {
 	repo, err := m.db.GetRepo(repoID)
 	if err != nil {
 		return "", fmt.Errorf("get repo: %w", err)
@@ -1158,17 +1159,34 @@ func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRu
 	// selected run's decision is inherited and this rerun can only add to it.
 	// The locked start then folds in the operator's live global default, which
 	// likewise can only add omission, never remove it.
-	// Decisions are inherited with the intent: a rerun validates against what
-	// the selected run was given.
-	var dec *decisions.Record
-	if body, supplied, err := m.db.GetRunDecisions(selectedRun.ID); err != nil {
+	// Decisions are inherited with the intent - a rerun validates against what
+	// the selected run was given - unless this rerun was given its own.
+	var in runInputs
+	if captures.decisions != "" {
+		if in.dec, err = decisions.Resolve(m.paths.DecisionsDir(), captures.decisions, repoID, branch, headSHA); err != nil {
+			return "", err
+		}
+	} else if body, supplied, err := m.db.GetRunDecisions(selectedRun.ID); err != nil {
 		return "", fmt.Errorf("read the selected run's decisions: %w", err)
 	} else if supplied {
-		if dec, err = decisions.Parse([]byte(body)); err != nil {
+		if in.dec, err = decisions.Parse([]byte(body)); err != nil {
 			return "", fmt.Errorf("read the selected run's decisions: %w", err)
 		}
 	}
-	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, "rerun", skipSteps, intent, intentSource, storedPRBaseBranch, selectedRun.OmitIntent || omitIntent, inheritablePRURL(selectedRun), planID, dec, profiles...)
+	// Main-test overrides given with this rerun are its own; without them
+	// the selected run's are inherited like its decisions.
+	if captures.overrides != "" {
+		if in.overrides, err = maintests.Resolve(m.paths.MainTestOverridesDir(), captures.overrides, repoID, branch, headSHA); err != nil {
+			return "", err
+		}
+	} else if body, supplied, err := m.db.GetRunMainTestOverrides(selectedRun.ID); err != nil {
+		return "", fmt.Errorf("read the selected run's main-test overrides: %w", err)
+	} else if supplied {
+		if in.overrides, err = maintests.ParseOverrides([]byte(body)); err != nil {
+			return "", fmt.Errorf("read the selected run's main-test overrides: %w", err)
+		}
+	}
+	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, "rerun", skipSteps, intent, intentSource, storedPRBaseBranch, selectedRun.OmitIntent || omitIntent, inheritablePRURL(selectedRun), planID, in, profiles...)
 }
 
 func inheritablePRURL(run *db.Run) string {
@@ -1305,21 +1323,48 @@ func loadRepoConfigAtSHA(ctx context.Context, dir, sha string) *config.RepoConfi
 // A non-empty intent is stamped onto the run as agent-supplied, so the intent
 // step uses it instead of inferring from transcripts.
 func (m *RunManager) startRun(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, planID string, profiles ...*agentcfg.PiProfile) (string, error) {
-	return m.startRunWithDecisions(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, prBaseBranch, omitIntent, planID, nil, profiles...)
+	return m.startRunWithDecisions(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, prBaseBranch, omitIntent, planID, runInputs{}, profiles...)
+}
+
+// runCaptureIDs name the captures a rerun was given.
+type runCaptureIDs struct {
+	decisions, overrides string
+}
+
+// runInputs are what the caller supplied beside --intent: the decisions
+// (nil when --decisions was not given) and the main-test overrides (nil when
+// --main-test-overrides was not given).
+type runInputs struct {
+	dec       *decisions.Record
+	overrides []types.MainTestOverride
+}
+
+// resolveRunInputs loads both captures for exactly this submission: one that
+// does not belong to it refuses the run.
+func (m *RunManager) resolveRunInputs(decisionsID, overridesID, repoID, branch, head string) (runInputs, error) {
+	dec, err := decisions.Resolve(m.paths.DecisionsDir(), decisionsID, repoID, branch, head)
+	if err != nil {
+		return runInputs{}, err
+	}
+	ovs, err := maintests.Resolve(m.paths.MainTestOverridesDir(), overridesID, repoID, branch, head)
+	if err != nil {
+		return runInputs{}, err
+	}
+	return runInputs{dec: dec, overrides: ovs}, nil
 }
 
 // startRunWithDecisions is startRun for a run started with `axi run
-// --decisions`; dec is nil when the flag was not given.
-func (m *RunManager) startRunWithDecisions(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, planID string, dec *decisions.Record, profiles ...*agentcfg.PiProfile) (string, error) {
-	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, db.RunIntentSourceAgent, prBaseBranch, omitIntent, "", planID, dec, profiles...)
+// --decisions` or `--main-test-overrides`.
+func (m *RunManager) startRunWithDecisions(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, planID string, in runInputs, profiles ...*agentcfg.PiProfile) (string, error) {
+	return m.startRunWithIntentSource(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, db.RunIntentSourceAgent, prBaseBranch, omitIntent, "", planID, in, profiles...)
 }
 
 // startRunWithIntentSource is the common run-creation path. source is empty
 // when no intent is supplied, RunIntentSourceAgent for a new explicit
 // override, and RunIntentSourceRerun for inherited explicit intent.
-func (m *RunManager) startRunWithIntentSource(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, source, prBaseBranch string, omitIntent bool, inheritedPRURL, planID string, dec *decisions.Record, profiles ...*agentcfg.PiProfile) (string, error) {
+func (m *RunManager) startRunWithIntentSource(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, source, prBaseBranch string, omitIntent bool, inheritedPRURL, planID string, in runInputs, profiles ...*agentcfg.PiProfile) (string, error) {
 	return m.withBranchLock(repo.ID, branch, func() (string, error) {
-		return m.startRunWithIntentSourceLocked(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, source, "", "", "", prBaseBranch, omitIntent, inheritedPRURL, planID, dec, profiles...)
+		return m.startRunWithIntentSourceLocked(ctx, repo, branch, headSHA, baseSHA, trigger, skipSteps, intent, source, "", "", "", prBaseBranch, omitIntent, inheritedPRURL, planID, in, profiles...)
 	})
 }
 
@@ -1334,7 +1379,7 @@ func (m *RunManager) withBranchLock(repoID, branch string, action func() (string
 
 // startRunWithIntentSourceLocked performs run creation while the caller owns
 // the repository/branch lock. Proof fields are empty for ordinary launches.
-func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, source, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, inheritedPRURL, planID string, dec *decisions.Record, profiles ...*agentcfg.PiProfile) (string, error) {
+func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *db.Repo, branch, headSHA, baseSHA, trigger string, skipSteps []types.StepName, intent, source, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, inheritedPRURL, planID string, in runInputs, profiles ...*agentcfg.PiProfile) (string, error) {
 	branchRole := telemetryBranchRole(branch, repo.DefaultBranch)
 	trackStartFailure := func(stage string) {
 		telemetry.Track("run", telemetry.Fields{
@@ -1448,11 +1493,18 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		}
 		run.PRURL = &inherited
 	}
-	if dec != nil {
-		if err := m.db.RecordRunDecisions(run.ID, string(dec.Encode())); err != nil {
+	if in.dec != nil {
+		if err := m.db.RecordRunDecisions(run.ID, string(in.dec.Encode())); err != nil {
 			m.db.UpdateRunError(run.ID, fmt.Sprintf("record decisions: %s", err))
 			trackStartFailure("record_decisions")
 			return "", fmt.Errorf("record decisions: %w", err)
+		}
+	}
+	if in.overrides != nil {
+		if err := m.db.RecordRunMainTestOverrides(run.ID, string(maintests.EncodeOverrides(in.overrides))); err != nil {
+			m.db.UpdateRunError(run.ID, fmt.Sprintf("record main-test overrides: %s", err))
+			trackStartFailure("record_main_test_overrides")
+			return "", fmt.Errorf("record main-test overrides: %w", err)
 		}
 	}
 

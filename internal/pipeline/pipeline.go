@@ -169,6 +169,10 @@ type StepOutcome struct {
 	Skipped           bool   // mark the step as skipped without failing the run
 	SkipReason        string // automatic PR/CI skip cause; explicit per-run skips leave it empty
 	SkipRemaining     bool   // skip all subsequent steps (e.g. empty diff after rebase)
+	// Stop, when non-empty, fails the step and the run with this message after
+	// its findings are stored: a result, not an infrastructure failure, that
+	// the next run answers (the Test step's maintests.Flag outcome).
+	Stop string
 	// FixSummary, when non-empty, records the result of a fix attempt.
 	FixSummary      string
 	RepairPublished bool

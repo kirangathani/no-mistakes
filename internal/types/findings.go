@@ -109,6 +109,49 @@ const FindingCategoryReviewQuestion = "review-question"
 // recorded as an override rather than a silent green completion.
 const FindingCategoryTestCommand = "test-command"
 
+// FindingCategoryOldMainTest marks one of main's old tests that passes on main
+// and fails, or is missing, against the branch while the branch's own tests
+// all pass (internal/maintests). It is emitted only with the
+// OLD_MAIN_TESTS_ONLY outcome, and by the Review step for a rejected or
+// ask-captain override.
+const FindingCategoryOldMainTest = "old-main-test"
+
+// MainTest is one of main's old tests run against the branch: main's version
+// of a test file the branch changed, moved or deleted.
+type MainTest struct {
+	File string `json:"file"`
+	// Name is empty for a file nothing could name a test in (not-run only).
+	Name   string `json:"name,omitempty"`
+	Status string `json:"status"`
+	// MainBlob is the git blob of main's version of File, which an override
+	// must quote: a different blob voids it.
+	MainBlob string `json:"main_blob,omitempty"`
+	// BranchFile is the branch's version of File (moved files differ), or ""
+	// when the branch deleted it.
+	BranchFile string `json:"branch_file,omitempty"`
+	// BranchBlob is the branch's version's blob, "" when deleted. An approval
+	// carries to a later run only for the same MainBlob and BranchBlob.
+	BranchBlob string `json:"branch_blob,omitempty"`
+	Browser    bool   `json:"browser,omitempty"`
+	// Detail says why a test was not run.
+	Detail string `json:"detail,omitempty"`
+	// Override is the caller's override that covers this test in this run.
+	Override *MainTestOverride `json:"override,omitempty"`
+}
+
+// MainTestOverride is one line of an `axi run --main-test-overrides` file:
+// the coding agent's proposal that one old test is outdated. Exactly one of
+// Decision (a decision key) and Task (words quoted from --intent) is set.
+type MainTestOverride struct {
+	File     string `json:"file"`
+	Name     string `json:"name"`
+	Status   string `json:"status"`
+	MainBlob string `json:"main_blob"`
+	Reason   string `json:"reason"`
+	Decision string `json:"decision,omitempty"`
+	Task     string `json:"task,omitempty"`
+}
+
 // Test scenario results. The Test step records one scenario per configured
 // command it ran and the Screenshots step one per judged screenshot, each pass
 // or fail. ScenarioResultUntested is only ever read from a payload an older
@@ -246,6 +289,9 @@ type Findings struct {
 	RiskLevel         string             `json:"risk_level"`
 	RiskRationale     string             `json:"risk_rationale"`
 	RiskScope         string             `json:"risk_scope,omitempty"`
+	// MainTests are main's old tests the Test step ran against the branch
+	// (internal/maintests): on the Test step's payload only, and bounded there.
+	MainTests []MainTest `json:"main_tests,omitempty"`
 }
 
 type findingsWire struct {
@@ -263,6 +309,7 @@ type findingsWire struct {
 	RiskLevel         string             `json:"risk_level"`
 	RiskRationale     string             `json:"risk_rationale"`
 	RiskScope         string             `json:"risk_scope"`
+	MainTests         []MainTest         `json:"main_tests"`
 	// A new field must be added here and copied in ParseFindingsJSON below,
 	// or it is silently dropped on every parse.
 }
@@ -292,6 +339,7 @@ func ParseFindingsJSON(raw string) (Findings, error) {
 		RiskLevel:         wire.RiskLevel,
 		RiskRationale:     wire.RiskRationale,
 		RiskScope:         wire.RiskScope,
+		MainTests:         wire.MainTests,
 	}, nil
 }
 

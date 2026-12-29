@@ -69,6 +69,11 @@ func (e *Executor) carryInterruptedRunStep(run *db.Run, repo *db.Repo, step Step
 		if gerr != nil || prevRun == nil || prevRun.ReviewApprovedHeadSHA == nil || *prevRun.ReviewApprovedHeadSHA != run.HeadSHA {
 			return false, nil
 		}
+		// The verdicts on main-test overrides go with the review that gave
+		// them, or the completion refuses on the carried record's overrides.
+		if err = e.db.CopyMainTestVerdicts(r.FromRunID, run.ID); err != nil {
+			return false, fmt.Errorf("carry step %s: %w", name, err)
+		}
 		err = e.db.CompleteReviewStep(sr.ID, run.ID, run.HeadSHA, exitCode, 0, "")
 		// A review that passed cleanly stays a pass when it is carried.
 		if prevFacts, ferr := e.db.GetRunResumeFacts(r.FromRunID); err == nil && ferr == nil && prevFacts != nil && prevFacts.CertifiedHead == run.HeadSHA {
@@ -130,6 +135,9 @@ func (e *Executor) carryStepRecords(run *db.Run, name types.StepName, r *ResumeC
 		return
 	}
 	copyRow(e.db.GetBrowserCoverage, func(raw string) error { return e.db.PutBrowserCoverage(run.ID, raw) })
+	// Main's old tests and the overrides applied to them: Review judges those
+	// overrides from this run's own record.
+	copyRow(e.db.GetMainTestRecord, func(raw string) error { return e.db.PutMainTestRecord(run.ID, raw) })
 	if r.PrevEvidenceDir != "" && thisEvidence != "" {
 		if err := copyTree(filepath.Join(r.PrevEvidenceDir, "screenshots"), filepath.Join(thisEvidence, "screenshots")); err != nil {
 			slog.Warn("failed to carry the screenshots", "run_id", run.ID, "error", err)

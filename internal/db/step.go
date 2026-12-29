@@ -337,6 +337,11 @@ func (d *DB) CompleteReviewStep(id, runID, approvedHeadSHA string, exitCode int,
 	if err := refuseWhileDecisionsPending(tx, runID); err != nil {
 		return err
 	}
+	// Nor while an override of main's old tests has no verdict
+	// (fork_main_tests.go).
+	if err := refuseWhileMainTestVerdictsPending(tx, runID); err != nil {
+		return err
+	}
 	ts := now()
 	result, err := tx.Exec(
 		`UPDATE step_results SET status = ?, exit_code = ?, duration_ms = ?, log_path = ?, completed_at = ?, last_activity_at = ?, last_activity = ?, agent_pid = NULL WHERE id = ?`,

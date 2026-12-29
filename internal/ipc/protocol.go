@@ -80,8 +80,11 @@ type PushReceivedParams struct {
 	VerificationPlanID string `json:"verification_plan_id,omitempty"`
 	// DecisionsID names the `axi run --decisions` capture this push starts
 	// its run with (internal/decisions); empty when the flag was not given.
-	DecisionsID string              `json:"decisions_id,omitempty"`
-	PiProfile   *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	DecisionsID string `json:"decisions_id,omitempty"`
+	// MainTestOverridesID names the `axi run --main-test-overrides` capture
+	// (internal/maintests); empty when the flag was not given.
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 	// Gate is the absolute path to the gate bare repo.
 	Gate                 string           `json:"gate"`
 	Ref                  string           `json:"ref"`
@@ -107,9 +110,10 @@ type PushReceivedParams struct {
 // branch head. The daemon checks the gate while holding the branch lock, so a
 // caller never receives a proof for a drifting creation context.
 type StartFreshRunParams struct {
-	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
-	DecisionsID        string              `json:"decisions_id,omitempty"`
-	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	VerificationPlanID  string              `json:"verification_plan_id,omitempty"`
+	DecisionsID         string              `json:"decisions_id,omitempty"`
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	RepoID               string           `json:"repo_id"`
 	Branch               string           `json:"branch"`
@@ -217,8 +221,12 @@ type GetActiveRunParams struct {
 // the daemon inherits authoritative intent from the selected prior run or
 // leaves the new run to perform fresh inference.
 type RerunParams struct {
-	VerificationPlanID string              `json:"verification_plan_id,omitempty"`
-	PiProfile          *agentcfg.PiProfile `json:"pi_profile,omitempty"`
+	VerificationPlanID string `json:"verification_plan_id,omitempty"`
+	// DecisionsID and MainTestOverridesID name this rerun's `--decisions` and
+	// `--main-test-overrides` captures; empty inherits the selected run's.
+	DecisionsID         string              `json:"decisions_id,omitempty"`
+	MainTestOverridesID string              `json:"main_test_overrides_id,omitempty"`
+	PiProfile           *agentcfg.PiProfile `json:"pi_profile,omitempty"`
 
 	RepoID        string           `json:"repo_id"`
 	Branch        string           `json:"branch"`
@@ -458,6 +466,10 @@ type RunInfo struct {
 	// DecisionsSupplied reports that the run was started with --decisions,
 	// so the CLI can refuse a daemon that dropped them.
 	DecisionsSupplied bool `json:"decisions_supplied,omitempty"`
+	// MainTestOverridesSupplied reports that the run was started with
+	// --main-test-overrides, so a caller can refuse an older daemon that
+	// dropped them.
+	MainTestOverridesSupplied bool `json:"main_test_overrides_supplied,omitempty"`
 	// Resume says which run and commit this run continued from and what its
 	// review covers, or the first reason it could not (run_resume_facts).
 	Resume    string              `json:"resume,omitempty"`

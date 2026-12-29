@@ -33,6 +33,7 @@ export default defineConfig({
               label: "The Review Conversation",
               slug: "concepts/review-conversation",
             },
+            { label: "Main's Old Tests", slug: "concepts/main-tests" },
             { label: "Daemon & Worktrees", slug: "concepts/daemon" },
           ],
         },

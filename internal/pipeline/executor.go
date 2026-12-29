@@ -67,6 +67,10 @@ type Executor struct {
 	resumeConfirmed bool
 	// resumeNote says what this run continued from, or why it did not.
 	resumeNote string
+	// mainRoute is the direct route past Test (main_tests_route.go), and
+	// mainRouteNote what the run log says about it.
+	mainRoute     *mainTestsRoute
+	mainRouteNote string
 	// interrupt holds the network-drop seams (interrupt.go); zero values
 	// mean the production probe and timings.
 	interrupt interruptSeams
@@ -308,6 +312,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, step.Name(), string(types.StepStatusSkipped), "", "", nil)
 			continue
 		}
+		if carried, err := e.carryMainTestsRouteStep(run, repo, step, sr); err != nil {
+			return e.failRun(run, repo, err, ctx)
+		} else if carried {
+			continue
+		}
 		if carried, err := e.carryInterruptedRunStep(run, repo, step, sr); err != nil {
 			return e.failRun(run, repo, err, ctx)
 		} else if carried {
@@ -337,6 +346,10 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		}
 		if step.Name() == types.StepRebase {
 			e.confirmResume(ctx, run, workDir)
+			e.confirmMainTestsRoute(ctx, run)
+			if e.mainRouteNote != "" {
+				e.setResumeNote(run, strings.TrimPrefix(e.resumeNote+"; "+e.mainRouteNote, "; "))
+			}
 		}
 		if skipRemaining {
 			// Mark all subsequent steps as skipped
@@ -1169,6 +1182,19 @@ rounds:
 		if outcome.PRURL != "" {
 			run.PRURL = &outcome.PRURL
 			e.emitRunEvent(ipc.EventRunUpdated, run, repo)
+		}
+
+		// A stop is a result the next run answers: the findings above stay
+		// with the failed step.
+		if outcome.Stop != "" {
+			durationMS := executionMS + roundDuration
+			stop := safeurl.RedactText(outcome.Stop)
+			fmt.Fprintf(logFile, "\n%s\n", stop)
+			if dbErr := e.db.FailStep(sr.ID, stop, durationMS); dbErr != nil {
+				slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
+			}
+			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), effectiveFindings, stop, &durationMS)
+			return false, fmt.Errorf("step %s failed: %s", stepName, stop)
 		}
 
 		if !outcome.NeedsApproval && !hasAskUserFindingsJSON(effectiveFindings) && !hasBlockingFindingsJSON(effectiveFindings) && (!carryFindings || !hasSelectedFindingsJSON(effectiveFindings, selectedOutstandingIDs)) {
@@ -2103,6 +2129,9 @@ func (e *Executor) prepareResume(ctx context.Context, run *db.Run, workDir strin
 	if err := e.db.RecordRunResumeFacts(run.ID, trusted, skips); err != nil {
 		slog.Warn("failed to record resume facts", "run_id", run.ID, "error", err)
 		return
+	}
+	if cfgResume {
+		e.prepareMainTestsRoute(run, trusted, skips)
 	}
 	resume, reason := evaluateResume(ctx, e.db, cfgResume, trusted, skips, run, workDir)
 	if resume == nil {

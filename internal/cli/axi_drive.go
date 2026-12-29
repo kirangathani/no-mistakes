@@ -24,6 +24,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
+	"github.com/kunchenguid/no-mistakes/internal/maintests"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
@@ -107,6 +108,9 @@ func outcomeFor(status string) string {
 // or whose publication/verification automatically skipped. Explicit per-run
 // skips carry no automatic cause and retain their existing outcome.
 func outcomeForRun(rv runView) string {
+	if _, ok := oldMainTestsStop(rv); ok {
+		return maintests.Flag
+	}
 	word := outcomeFor(rv.Status)
 	if word == "passed" && (rv.CIOverrideReason != "" || rv.TestOverrideReason != "") {
 		return "passed-with-override"
@@ -215,6 +219,7 @@ func newAxiRunCmd() *cobra.Command {
 	cmd.Flags().String("verification-plan", "", "capture a nonempty UTF-8 verification plan as separate run evidence (new runs only)")
 	cmd.Flags().String("conversation", "", "JSON Lines file of captain/dispatcher turns the intent step reconciles --intent with (new runs only)")
 	cmd.Flags().String("decisions", "", "JSON Lines file of the human decisions taken since --intent was written; they override it (new runs only)")
+	cmd.Flags().String("main-test-overrides", "", "JSON Lines file of main's old tests the task or a decision made outdated, one entry per test (new runs only; see OLD_MAIN_TESTS_ONLY)")
 	bindAxiWaitFlag(cmd, &wait)
 	bindPiProfileFlags(cmd, &model, &effort)
 	return cmd
@@ -244,6 +249,13 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		decisionsPath, _ = cmd.Flags().GetString("decisions")
 		if strings.TrimSpace(decisionsPath) == "" {
 			return emitError(cmd, 2, "--decisions requires a file path")
+		}
+	}
+	overridesPath := ""
+	if cmd.Flags().Lookup("main-test-overrides") != nil && cmd.Flags().Changed("main-test-overrides") {
+		overridesPath, _ = cmd.Flags().GetString("main-test-overrides")
+		if strings.TrimSpace(overridesPath) == "" {
+			return emitError(cmd, 2, "--main-test-overrides requires a file path")
 		}
 	}
 	planPath := ""
@@ -349,6 +361,9 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	if runID != "" && decisionsPath != "" {
 		fmt.Fprintln(cmd.ErrOrStderr(), "note: --decisions ignored: reattaching to an active run")
 	}
+	if runID != "" && overridesPath != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), "note: --main-test-overrides ignored: reattaching to an active run")
+	}
 	if runID == "" {
 		if err := configErrorForFreshAxiRun(env, runID); err != nil {
 			return emitError(cmd, 1, err.Error(), repoInitHelp(err)...)
@@ -407,6 +422,19 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 			decisionsID = snap.ID
 			fmt.Fprintf(cmd.ErrOrStderr(), "captured decisions: %d\n", snap.Count)
 		}
+		overridesID := ""
+		if overridesPath != "" {
+			source, err := filepath.Abs(overridesPath)
+			if err != nil {
+				return emitError(cmd, 2, err.Error())
+			}
+			snap, err := maintests.Capture(env.p.MainTestOverridesDir(), source, env.repo.ID, branch, strings.TrimSpace(headSHA))
+			if err != nil {
+				return emitError(cmd, 2, fmt.Sprintf("--main-test-overrides: %v", err), "Refusing to push; fix the overrides file")
+			}
+			overridesID = snap.ID
+			fmt.Fprintf(cmd.ErrOrStderr(), "captured main-test overrides: %d\n", snap.Count)
+		}
 		planID := ""
 		if planRequested {
 			source, err := filepath.Abs(planPath)
@@ -429,15 +457,15 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		}
 		var err error
 		if launchNonce != "" {
-			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, decisionsID, profile)
+			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, runCaptures{decisionsID, overridesID}, profile)
 			if err == nil {
 				runID = launchReceipt.RunID
 			}
 		} else {
-			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, decisionsID, profile)
+			runID, err = triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, runCaptures{decisionsID, overridesID}, profile)
 		}
-		if err == nil && decisionsID != "" {
-			err = requireRunRecordedDecisions(env.client, runID)
+		if err == nil && (decisionsID != "" || overridesID != "") {
+			err = requireRunRecordedInputs(env.client, runID, runCaptures{decisionsID, overridesID})
 		}
 		if err == nil && planID != "" && runID != planID {
 			err = fmt.Errorf("launched run does not own the captured verification plan")
@@ -665,13 +693,19 @@ func freshRunBranchOwnershipState(ctx context.Context, env *axiEnv) *branchsync.
 // no-op (the gate already had this commit). Callers must check for an existing
 // active run first (see activeRunID) and apply pre-flight guards.
 func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, profiles ...*agentcfg.PiProfile) (string, error) {
-	return triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, "", profiles...)
+	return triggerRunWithDecisions(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, runCaptures{}, profiles...)
 }
 
 // requireRunRecordedDecisions refuses to drive a run that was given
 // --decisions but holds none: a daemon older than the flag ignores the push
 // option, and decisions must never be dropped silently.
 func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
+	return requireRunRecordedInputs(client, runID, runCaptures{decisionsID: "given"})
+}
+
+// requireRunRecordedInputs refuses to drive a run that dropped a capture it
+// was given: the running daemon predates the flag.
+func requireRunRecordedInputs(client *ipc.Client, runID string, captures runCaptures) error {
 	// get_run replies with the ipc.GetRunResult envelope ({"run": {...}}).
 	// Decoding it as a bare RunInfo reads every field as zero and refused
 	// every fresh launch.
@@ -682,17 +716,20 @@ func requireRunRecordedDecisions(client *ipc.Client, runID string) error {
 	if result.Run == nil {
 		return fmt.Errorf("confirm the run recorded its decisions: daemon returned no run for %s", runID)
 	}
-	if !result.Run.DecisionsSupplied {
+	if captures.decisionsID != "" && !result.Run.DecisionsSupplied {
 		return fmt.Errorf("run %s did not record its --decisions: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
+	}
+	if captures.overridesID != "" && !result.Run.MainTestOverridesSupplied {
+		return fmt.Errorf("run %s did not record its --main-test-overrides: the running daemon predates the flag; restart it with the installed no-mistakes, then abort this run and start again", runID)
 	}
 	return nil
 }
 
-func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID, decisionsID string, profiles ...*agentcfg.PiProfile) (string, error) {
+func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, captures runCaptures, profiles ...*agentcfg.PiProfile) (string, error) {
 	profile := agentcfg.OptionalPiProfile(profiles)
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
-	pushOptions = append(pushOptions, formatDecisionsPushOptions(decisionsID)...)
+	pushOptions = append(pushOptions, captures.pushOptions()...)
 	if opt := formatIntentPushOption(intent); opt != "" {
 		pushOptions = append(pushOptions, opt)
 	}
@@ -778,6 +815,8 @@ func triggerRunWithDecisions(ctx context.Context, env *axiEnv, branch string, sk
 	params.OmitIntent = omitIntent
 	params.PiProfile = profile
 	params.VerificationPlanID = planID
+	params.MainTestOverridesID = captures.overridesID
+	params.DecisionsID = captures.decisionsID
 	params.CallerHeadSHA, err = rerunCallerHead(ctx)
 	if err != nil {
 		return "", err
@@ -808,11 +847,11 @@ func claimLaunchReceipt(client *ipc.Client, repoID, branch, launchNonce, submitt
 // triggerProofRun captures the immutable submitted commit and waits only for
 // the matching nonce-bound receipt. Ordinary active-run heuristics never prove
 // strict launch identity.
-func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID, decisionsID string, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
+func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID string, captures runCaptures, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
 	profile := agentcfg.OptionalPiProfile(profiles)
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
-	pushOptions = append(pushOptions, formatDecisionsPushOptions(decisionsID)...)
+	pushOptions = append(pushOptions, captures.pushOptions()...)
 	pushOptions = append(pushOptions,
 		formatIntentPushOption(intent),
 		formatLaunchNoncePushOption(launchNonce),
@@ -842,7 +881,7 @@ func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, s
 	var result ipc.StartFreshRunResult
 	if err := env.client.Call(ipc.MethodStartFreshRun, &ipc.StartFreshRunParams{
 		RepoID: env.repo.ID, Branch: branch, HeadSHA: headSHA, SkipSteps: skipSteps,
-		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID, DecisionsID: decisionsID,
+		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID, DecisionsID: captures.decisionsID, MainTestOverridesID: captures.overridesID,
 	}, &result); err != nil {
 		return nil, fmt.Errorf("start fresh run: %w", err)
 	}
@@ -1248,6 +1287,11 @@ func renderDriveResult(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool) error
 		return nil
 	}
 
+	if rows, ok := oldMainTestsStop(rv); ok {
+		fields = append(fields, oldMainTestsFields(rows)...)
+		emitDoc(cmd, fields...)
+		return &exitError{code: 1}
+	}
 	help := []string{preservePipelineCommitsGuidance}
 	if hasBranchSync {
 		help = append(help, branchSyncAgentGuidance)
