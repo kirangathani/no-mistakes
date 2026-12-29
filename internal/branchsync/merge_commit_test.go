@@ -144,3 +144,25 @@ func TestTakeMergeCommit_NoMergeReportsNothing(t *testing.T) {
 		t.Fatalf("result = %+v, want nil", res)
 	}
 }
+
+// A run parked after its Merge step's clean merge holds no pipeline work:
+// once the worker has the merge commit, branch custody lets a fix committed on
+// top start the next run. A head moved by any other commit still blocks.
+func TestInspect_HeadThatIsOnlyTheMergeCommitHoldsNoPipelineWork(t *testing.T) {
+	t.Parallel()
+	f := newMergeCommitFixture(t)
+	if res := f.service.TakeMergeCommit(context.Background(), f.run.ID); res == nil || res.Status != MergeCommitTaken {
+		t.Fatalf("take = %+v", res)
+	}
+	state := f.service.InspectCached(context.Background())
+	if state.State != StatePipelineOwned || !state.Pipeline.OnlyMergeCommit || !RunHoldsNoPipelineWork(state) {
+		t.Fatalf("state = %+v, want an active run that holds no pipeline work", state)
+	}
+	if err := f.db.UpdateRunHeadSHA(f.run.ID, "docs-commit"); err != nil {
+		t.Fatal(err)
+	}
+	state = f.service.InspectCached(context.Background())
+	if state.Pipeline.OnlyMergeCommit || RunHoldsNoPipelineWork(state) {
+		t.Fatalf("state = %+v, want a head moved by another commit to hold pipeline work", state)
+	}
+}
